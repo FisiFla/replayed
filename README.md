@@ -376,7 +376,7 @@ this yet: the payloads are canned fixtures and the servers are mocks in the test
 ## Prerequisites (target: Windows 10 1903+ / Windows 11)
 
 - **Rust** stable (MSVC toolchain)
-- **Node.js** 20+ and npm
+- **Node.js** 22.x (22.22.2 or newer in that series, as required by the frontend tests) and npm
 - **WebView2 Runtime** (preinstalled on Win11, evergreen on Win10)
 - A GPU with a hardware encoder: NVIDIA (NVENC), Intel (QuickSync), or AMD (AMF)
 - `ffmpeg`/`ffprobe` — either install them on `PATH`, **or fetch the pinned sidecars**
@@ -395,11 +395,13 @@ it must serve live in `xtask/sidecars.toml`; `fetch` verifies the archive agains
 and extracts only the two binaries it lists, into `binaries/` (gitignored):
 
 ```sh
-cargo xtask sidecars record    # download, print and record each archive's sha256 (once)
 cargo xtask sidecars fetch     # verify the recorded hash, then extract
 # a Windows sidecar can be fetched and inspected from macOS or Linux:
 cargo xtask sidecars fetch --target x86_64-pc-windows-msvc
 ```
+
+Only maintainers updating the pin need `cargo xtask sidecars record`. It rewrites
+the SHA-256 in the manifest. Use `fetch` alone for a normal build.
 
 `record` writes a **trust-on-first-use** pin: it cannot attest who served the archive, only
 the bytes to expect from then on, so the URL and the hash are meant to be reviewed in the
@@ -520,7 +522,7 @@ subset of the Lucide icons (ISC); their licence texts are in
 
 ### A note on the `ffmpeg` build
 
-replayed only ever uses **hardware** encoders (`nvenc`/`qsv`/`amf`) and stream copy,
-so it never requires `libx264`. That means an **LGPL** `ffmpeg` build is sufficient,
-and shipping it does not pull the GPL `libx264`/`libx265` obligations into this
-project.
+Release builds use **hardware** encoders (`nvenc`/`qsv`/`amf`) and stream copy.
+The bundled **LGPL** `ffmpeg` is sufficient for those operations. The
+[software-encoder tests](CONTRIBUTING.md#build-and-test) need a separate ffmpeg
+with `libx264`.

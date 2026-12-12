@@ -29,10 +29,9 @@
 #   - `cargo clippy` over the workspace and over the desktop shell, with warnings fatal, once
 #     with the test-only encoder features (as the tests build) and once in the production
 #     configuration (as the release builds: `--lib --bins`, no features);
-#   - `cargo check` *and* `cargo clippy` of the cross-checkable crates for
-#     `x86_64-pc-windows-msvc`: type / API / ownership checking and linting of the
-#     Windows-only code, from macOS. Neither links, so no MSVC toolchain is required,
-#     only the target's std;
+#   - `cargo clippy --all-targets` for `x86_64-pc-windows-msvc` type-checks
+#     and lints the Windows-only code and tests without linking. The target's
+#     std is enough for the cross-checkable crates;
 #   - the desktop frontend: clean install, typecheck (`svelte-check`), unit tests
 #     (`vitest`) and a production build; and then the desktop shell's own Rust tests;
 #   - the verification harness, in software-encoder mode, as a *report* rather than as a
@@ -165,7 +164,7 @@ jobs:
           # with "is not installed for the toolchain".
           components: rustfmt, clippy
           # Add the cross-check target's std here; no MSVC linker is needed because
-          # `cargo check` and `cargo clippy` both stop before linking.
+          # Clippy stops before linking.
           targets: x86_64-pc-windows-msvc
 
       - name: Cache the Rust builds
@@ -223,26 +222,18 @@ jobs:
         # through `REPLAYED_REAL_SOURCES=1`.
         run: cargo test --locked --workspace --features replayed-encoder/test-encoders,replayed-cli/test-encoders
 
-      - name: Windows cross-check (cross-checkable crates only)
-        # Type / API / ownership checking of the Windows-only code from macOS. The
-        # store, recorder, CLI and desktop shell are excluded on purpose: rusqlite's
-        # bundled SQLite C cannot be built for MSVC here, and the CLI/desktop add
-        # nothing to the API-shape gate.
-        #
-        # `--tests` as well as the libraries, because the point of this gate is code that
-        # cannot be *built* for Windows and the test modules are where that has actually
-        # happened: `replayed-encoder`'s tests stopped compiling for this target, and
-        # stayed that way, because a library-only check never looks at them (§10.7). The
-        # feature flag is the one the workspace suite uses — without it
-        # `EncodeConfig::for_tests_software` does not exist, so `crates/encoder/tests/
-        # stream_output.rs` cannot be checked either.
+      - name: Windows cross-check and Clippy (cross-checkable crates only)
+        # --all-targets includes integration tests. They need test-encoders for
+        # EncodeConfig::for_tests_software. The Windows job covers the crates
+        # that require the native MSVC toolchain for bundled SQLite.
         run: >-
-          cargo check --locked
+          cargo clippy --locked
           -p replayed-capture -p replayed-encoder -p replayed-events
           -p replayed-replay -p replayed-media -p xtask
           --features replayed-encoder/test-encoders
-          --tests
+          --all-targets
           --target x86_64-pc-windows-msvc
+          -- -D warnings
 
       - name: Frontend — install, typecheck, unit tests, production build
         # `npm ci` installs from the committed lockfile into a clean tree. `npm run
@@ -324,31 +315,6 @@ jobs:
         run: |
           cargo clippy --locked --workspace --lib --bins -- -D warnings
           cd apps/desktop/src-tauri && cargo clippy --locked -- -D warnings
-
-      - name: Clippy (Windows target; cross-checkable crates only)
-        # The crates the cross-check above covers, *linted* instead of merely
-        # type-checked. `cargo check` applies no lints at all, so without this the
-        # `#[cfg(windows)]` code — 52 blocks across 16 files, the WASAPI and WGC
-        # backends among them — is compiled out on a macOS host and never linted
-        # anywhere: the only Windows runner ran no clippy either. Clippy does not
-        # link, so this needs the target's std and no MSVC toolchain, exactly like the
-        # check above.
-        #
-        # `replayed-recorder`, `replayed-store` and `replayed-cli` are NOT in this
-        # list: rusqlite's `bundled` SQLite is compiled from C source, and building it
-        # for the MSVC target needs the MSVC C toolchain, which a macOS host does not
-        # have. They are not left unlinted — the `windows` job below lints the whole
-        # workspace natively, those three included, which is how the recorder's
-        # `frame_gaps` dead-code finding was found. This step is the fast pre-check
-        # for the crates that *can* be checked from here.
-        run: >-
-          cargo clippy --locked
-          -p replayed-capture -p replayed-encoder -p replayed-events
-          -p replayed-replay -p replayed-media -p xtask
-          --features replayed-encoder/test-encoders
-          --all-targets
-          --target x86_64-pc-windows-msvc
-          -- -D warnings
 
       - name: Verification harness (software encoder; report, not a gate)
         # The harness drives the real clip path and writes a report a human can read and
@@ -640,7 +606,7 @@ jobs:
           test -n "$pin" || { echo "no recorded sha256 for x86_64-pc-windows-msvc"; exit 1; }
 
           # The archive the fetch step downloaded, hashed again and compared with the pin.
-          archive=$(ls target/sidecars/x86_64-pc-windows-msvc.* 2>/dev/null | head -1 || true)
+          archive=$(find target/sidecars -maxdepth 1 -type f -name 'x86_64-pc-windows-msvc.*' -print -quit)
           test -n "$archive" || { echo "the fetch left no archive behind"; exit 1; }
           actual=$(shasum -a 256 "$archive" | cut -d' ' -f1)
           test "$actual" = "$pin" || {

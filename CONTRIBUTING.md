@@ -1,12 +1,18 @@
 # Contributing
 
 ## Build and test
-```
-cargo fmt --check
-cargo test --workspace --features replayed-encoder/test-encoders,replayed-cli/test-encoders   # needs ffmpeg on PATH
-cargo clippy --workspace --all-targets --features replayed-encoder/test-encoders,replayed-cli/test-encoders -- -A clippy::unwrap_used -A clippy::chunks_exact_to_as_chunks -D warnings
-cd apps/desktop && npm ci && npm run check && npm test && npm run build
-cd apps/desktop/src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test   # separate workspace
+
+Run from the repository root in a POSIX shell. Put ffmpeg with libx264 and
+ffprobe on PATH. The Windows release sidecar lacks libx264 and takes precedence
+over PATH if present in `binaries/`, so use a separate checkout for testing.
+
+```sh
+cargo fmt --all -- --check
+cargo test --locked --workspace --features replayed-encoder/test-encoders,replayed-cli/test-encoders
+cargo clippy --locked --workspace --all-targets --features replayed-encoder/test-encoders,replayed-cli/test-encoders -- -D warnings
+cargo clippy --locked --workspace --lib --bins -- -D warnings
+(cd apps/desktop && npm ci && npm run check && npm test && npm run build)
+(cd apps/desktop/src-tauri && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo clippy --locked -- -D warnings && cargo test --locked)
 scripts/check-forbidden-apis.sh                                      # anti-cheat guard (source)
 python3 -I -m unittest discover -s scripts -p 'test_*.py'            # tests of the guards and release scripts
 bash scripts/test-check-forbidden-apis.sh
@@ -14,8 +20,7 @@ bash scripts/test-check-forbidden-apis.sh
 On macOS the capture path is a synthetic stub: green tests prove nothing about Windows capture.
 Read `docs/verification-status.md` for what has actually run on Windows hardware.
 
-CI (`.github/workflows/ci.yml`) is the reference for the exact commands, and every cargo command in it
-is `--locked`. Details that have caught people out:
+See [CI](.github/workflows/ci.yml) for the full set of checks.
 
 - **The Windows cross-check needs the test feature.** From macOS, lint the Windows-only code with
   `cargo clippy --locked -p replayed-capture -p replayed-encoder -p replayed-events -p replayed-replay -p replayed-media -p xtask --features replayed-encoder/test-encoders --all-targets --target x86_64-pc-windows-msvc -- -D warnings`.

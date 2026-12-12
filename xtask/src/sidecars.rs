@@ -1890,20 +1890,28 @@ binaries = [\"bin/ffmpeg\"]
 
     /// Run with `cargo test -p xtask -- --ignored --nocapture`.
     ///
-    /// Downloads the real Windows archive twice (record, then fetch), records its hash in
-    /// `xtask/sidecars.toml` and extracts the two binaries into the gitignored `<repo>/binaries/`.
-    /// A test cannot check that a Windows `.exe` runs on this host; `fetch` says it did not check.
+    /// Check the real Windows archive against the reviewed pin in a scratch directory.
+    /// Keep the checkout's sidecars and manifest intact.
     #[test]
-    #[ignore = "downloads ~120 MB from gyan.dev and writes <repo>/binaries; run deliberately"]
+    #[ignore = "downloads the Windows ffmpeg archive twice (record and fetch)"]
     fn real_windows_sidecar_records_then_fetches() {
         const TARGET: &str = "x86_64-pc-windows-msvc";
-        let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("xtask lives in the repository root")
-            .to_path_buf();
-        let manifest = repo.join("xtask/sidecars.toml");
-        let work = repo.join("target/sidecars");
-        let binaries = repo.join("binaries");
+        let tmp = TempDir::new().expect("temp dir");
+        let manifest = tmp.path().join("sidecars.toml");
+        let work = tmp.path().join("sidecars");
+        let binaries = tmp.path().join("binaries");
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("sidecars.toml"),
+            &manifest,
+        )
+        .expect("copy the reviewed manifest");
+        let pinned = load_manifest(&manifest)
+            .expect("reading the manifest")
+            .platform
+            .into_iter()
+            .find(|e| e.target == TARGET)
+            .expect("the Windows entry")
+            .sha256;
 
         record(&manifest, &binaries, &work, Some(TARGET))
             .expect("recording the Windows sidecar hash");
@@ -1915,8 +1923,7 @@ binaries = [\"bin/ffmpeg\"]
             .find(|e| e.target == TARGET)
             .expect("the Windows entry")
             .sha256;
-        assert_eq!(recorded.len(), 64, "record wrote a sha256: {recorded}");
-        assert_ne!(recorded, UNRECORDED);
+        assert_eq!(recorded, pinned, "download differs from the reviewed pin");
 
         fetch(
             &manifest,

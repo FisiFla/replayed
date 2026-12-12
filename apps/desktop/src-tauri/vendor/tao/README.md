@@ -1,4 +1,4 @@
-<img src=".github/splash.png" alt="TAO - Window Creation Library" />
+<img src="https://raw.githubusercontent.com/tauri-apps/tao/37b7e8bc90a050e93be988df636f322c3ef147b6/.github/splash.png" alt="TAO - Window Creation Library" />
 
 [![](https://img.shields.io/crates/v/tao?style=flat-square)](https://crates.io/crates/tao)
 [![](https://img.shields.io/docsrs/tao?style=flat-square)](https://docs.rs/tao/)
@@ -70,7 +70,7 @@ In the future, we want to make these features more modular as separate crates. S
     <tr>
       <td align="center" valign="middle">
         <a href="https://crabnebula.dev" target="_blank">
-          <img src=".github/sponsors/crabnebula.svg" alt="CrabNebula" width="283">
+          <img src="https://raw.githubusercontent.com/tauri-apps/tao/37b7e8bc90a050e93be988df636f322c3ef147b6/.github/sponsors/crabnebula.svg" alt="CrabNebula" width="283">
         </a>
       </td>
     </tr>

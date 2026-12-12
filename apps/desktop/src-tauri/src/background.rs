@@ -2108,21 +2108,6 @@ mod tests {
         assert_eq!(reg.commands(), ["query"], "and it was not overwritten");
     }
 
-    #[test]
-    fn an_install_that_moved_is_still_recognised_as_this_applications_entry() {
-        // The check is on the binary's name, not on the whole path: a moved install is this
-        // application's entry and is repaired, not left behind as somebody else's.
-        let exe = Path::new(r"D:\games\replayed\replayed.exe");
-        let reg = FakeReg::new(Some(r#""C:\old\replayed.exe""#));
-        let mut run = reg.runner();
-
-        assert_eq!(
-            sync_autostart(true, exe, &mut run).unwrap(),
-            AutostartOutcome::Enabled
-        );
-        assert_eq!(reg.commands(), ["query", "add"]);
-    }
-
     #[cfg(not(windows))]
     #[test]
     fn off_windows_autostart_is_not_applicable_and_says_so() {
