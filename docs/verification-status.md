@@ -2111,7 +2111,11 @@ described. The old wording was stronger than the code; this is the correction, a
 recorded here rather than quietly edited.
 
 
-### A residual: the archive is unpacked with a crate that has three open advisories
+### Historical updater review for zip 4.6.1
+
+> The current desktop lockfile resolves `tauri-plugin-updater` 2.14.1 and `zip` 9.5.1.
+> Both dependency audits pass without the three exceptions described below.
+> The original review records why they were used with 4.6.1.
 
 `tauri-plugin-updater` unpacks the downloaded installer with `zip`'s `ZipArchive::extract`
 — the exact API behind **RUSTSEC-2026-0367**, **RUSTSEC-2026-0368** and
