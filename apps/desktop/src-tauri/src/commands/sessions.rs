@@ -9,7 +9,7 @@ use replayed_media::edit::trim_lossless;
 use replayed_media::probe::MediaInfo;
 use replayed_store::Session;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 // ---------------------------------------------------------------------------------------
 // Sessions
@@ -284,14 +284,7 @@ pub fn delete_session(
         orphaned: Vec::new(),
     };
 
-    // The recorded file is removed before the scratch directory. They are separate locations in
-    // the normal layout (segments in the session's scratch directory, the concatenated file in the
-    // sessions output directory) but nothing enforces it: the store takes both as caller-supplied
-    // strings, so a layout placing the file among the segments would otherwise have its removal
-    // reported as a failure because `remove_dir_all` had already taken it. File first is correct
-    // for the nested case too.
-    //
-    // A buffer-mode session has no file, which is not a failure.
+    // The recording and the scratch directory are independently validated.
     if let Some(final_path) = paths.final_path {
         let final_path = PathBuf::from(final_path);
         // The row is user-writable: a recorded path that is not a session artifact costs the user the
@@ -327,7 +320,10 @@ pub fn delete_session(
         }
     }
 
-    // The store hands these back as strings (from the database), so they become paths once, here.
+    // Buffer recordings and shared directories have no session-owned segments to remove.
+    if paths.scratch_dir.is_empty() {
+        return Ok(outcome);
+    }
     let scratch_dir = PathBuf::from(&paths.scratch_dir);
     if let Err(why) = session_artifact_ok(&scratch_dir, false, deps.paths) {
         tracing::warn!(
@@ -340,9 +336,8 @@ pub fn delete_session(
             .push(scratch_dir.to_string_lossy().into_owned());
         return Ok(outcome);
     }
-    let scratch = dir_size(&scratch_dir);
-    match std::fs::remove_dir_all(&scratch_dir) {
-        Ok(()) => {
+    match replayed_store::roots::remove_session_files(&scratch_dir) {
+        Ok(scratch) => {
             outcome.scratch_removed = true;
             outcome.bytes_reclaimed += scratch;
         }
@@ -476,31 +471,11 @@ pub fn extract_clip(
     Ok(inherit_metadata(deps, new, session.game.as_deref(), &[]))
 }
 
-/// Total bytes of every file under `dir`, or 0 when it cannot be walked.
-///
-/// Used only to report what a deletion freed, so an unreadable directory is 0 rather than an
-/// error: the deletion reports its own failure, and refusing to delete because the measurement
-/// failed would be backwards.
-pub(super) fn dir_size(dir: &Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .map(|e| {
-            let path = e.path();
-            match e.file_type() {
-                Ok(t) if t.is_dir() => dir_size(&path),
-                _ => std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
-            }
-        })
-        .sum()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::commands::test_support::*;
+    use std::path::Path;
 
     // -- sessions ------------------------------------------------------------------------
 
@@ -742,13 +717,7 @@ mod tests {
         // A second row naming a file that does not exist: the fixture always writes
         // `session-1.mp4`, so the phantom is built by hand rather than by deleting the kept
         // session's own file.
-        let missing_path = f
-            .paths
-            .clips_dir
-            .parent()
-            .unwrap()
-            .join("sessions-out")
-            .join("session-2.mp4");
+        let missing_path = f.paths.sessions_dir.join("session-2.mp4");
         let gone = f
             .store
             .start_session(
@@ -906,9 +875,10 @@ mod tests {
     /// not play it, and deleting it dropped the row and then refused to unlink the file.
     #[test]
     fn a_clip_extracted_from_a_session_elsewhere_lands_in_the_clips_directory_and_can_be_deleted() {
-        let f = Fixture::new();
+        let mut f = Fixture::new();
         // The session's recorded file lives outside the library, as a configured sessions_dir allows.
         let elsewhere = tempfile::tempdir().unwrap();
+        f.paths.sessions_dir = elsewhere.path().to_owned();
         let src = elsewhere.path().join("session-7.mp4");
         write_test_video(&f.bins, &src, 4);
         let id = f
@@ -1062,6 +1032,7 @@ mod tests {
 
         let outcome = delete_session(&f.deps(), id).unwrap();
         assert!(!outcome.scratch_removed);
+        assert!(f.paths.db_path.is_file(), "the index itself is protected");
         assert!(
             f.paths.clips_dir.is_dir() && app_data.is_dir(),
             "the library survives"
@@ -1069,9 +1040,61 @@ mod tests {
     }
 
     #[test]
-    fn a_session_shaped_directory_in_a_custom_sessions_dir_is_still_removed() {
+    fn a_session_name_is_not_permission_to_delete_outside_the_sessions_directory() {
         let f = Fixture::new();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let scratch = elsewhere.path().join("session-123");
+        std::fs::create_dir(&scratch).unwrap();
+        let file = elsewhere.path().join("session-123.mp4");
+        std::fs::write(&file, b"").unwrap();
+        let id = add_session_row(&f, &scratch, Some(&file));
+
+        assert_eq!(
+            extract_clip(&f.deps(), id, 0, 500).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+        let outcome = delete_session(&f.deps(), id).unwrap();
+        assert!(outcome.row_deleted);
+        assert_eq!(outcome.orphaned.len(), 2);
+        assert!(scratch.is_dir() && file.is_file());
+    }
+
+    #[test]
+    fn a_buffer_row_never_removes_shared_scratch_or_reports_a_blank_orphan() {
+        let f = Fixture::new();
+        let (id, dir) = f.add_running_session(replayed_store::SESSION_MODE_BUFFER);
+        f.store
+            .end_session(id, WALL_START_MS + 1000, None, 0, 0)
+            .unwrap();
+        let outcome = delete_session(&f.deps(), id).unwrap();
+        assert!(outcome.row_deleted && !outcome.scratch_removed);
+        assert!(outcome.orphaned.is_empty());
+        assert!(dir.is_dir());
+    }
+
+    #[test]
+    fn deleting_a_session_never_recurses_into_unrelated_files() {
+        let f = Fixture::new();
+        let dir = f.paths.sessions_dir.join("session-123");
+        let nested = dir.join("photos");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("keep.png"), b"keep").unwrap();
+        std::fs::write(dir.join("seg-000000.mp4"), b"recorded").unwrap();
+        let id = add_session_row(&f, &dir, None);
+
+        let outcome = delete_session(&f.deps(), id).unwrap();
+        assert!(outcome.row_deleted && !outcome.scratch_removed);
+        assert_eq!(outcome.orphaned, vec![dir.to_string_lossy()]);
+        assert_eq!(outcome.bytes_reclaimed, 0);
+        assert!(nested.join("keep.png").is_file());
+        assert!(dir.join("seg-000000.mp4").is_file());
+    }
+
+    #[test]
+    fn a_session_shaped_directory_in_a_custom_sessions_dir_is_still_removed() {
+        let mut f = Fixture::new();
         let custom = tempfile::tempdir().unwrap();
+        f.paths.sessions_dir = custom.path().to_owned();
         let scratch = custom.path().join("session-1700000000");
         std::fs::create_dir_all(&scratch).unwrap();
         std::fs::write(scratch.join("seg-000001.mp4"), b"x").unwrap();

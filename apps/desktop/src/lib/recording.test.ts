@@ -27,6 +27,8 @@ import type { AppStatus, RecordedClip, RecordingStatus } from "./types";
 function status(overrides: Partial<RecordingStatus> = {}): RecordingStatus {
   return {
     running: true,
+    saving_session: false,
+    pending_clips: 0,
     frames: 480,
     segments: 12,
     bytes: 41_943_040,

@@ -19,12 +19,12 @@
  *   file fails that check and nothing is installed.
  *
  * The module is a thin wrapper rather than a call site, so that the panel does not have
- * to know about the plugin's `Update` resource, its download events, or the fact that
+ * to know about the shell's update resource, its download events, or the fact that
  * a resource has to be released when the user does not want the update after all.
  */
 
-import { check, type DownloadEvent, type Update } from '@tauri-apps/plugin-updater';
-import { errorCode, prepareForUpdate } from './ipc';
+import { Channel, Resource } from '@tauri-apps/api/core';
+import { checkUpdate, errorCode, installUpdate, prepareForUpdate, type CheckedUpdate } from './ipc';
 
 /** What the update check found, in the words the panel shows. */
 export interface UpdateOffer {
@@ -59,38 +59,34 @@ export interface UpdateOffer {
  * build understands); the caller shows the reason.
  */
 export async function checkForUpdate(): Promise<UpdateOffer | null> {
-  const update = await check();
+  const update = await checkUpdate();
   if (!update) return null;
   return offerOf(update);
 }
 
 /** The panel's view of one update. */
-function offerOf(update: Update): UpdateOffer {
+function offerOf(update: CheckedUpdate): UpdateOffer {
+  const resource = new Resource(update.rid);
   return {
-    currentVersion: update.currentVersion,
+    currentVersion: update.current_version,
     version: update.version,
-    notes: update.body ?? '',
-    date: update.date ?? null,
-    install: (onProgress) => installUpdate(update, onProgress),
-    discard: () => update.close(),
+    notes: update.notes ?? '',
+    date: update.date,
+    install: (onProgress) => installOffer(resource.rid, onProgress),
+    discard: () => resource.close(),
   };
 }
 
 /** Download an update and install it, reporting the progress as it goes. */
-async function installUpdate(
-  update: Update,
+async function installOffer(
+  rid: number,
   onProgress?: (downloaded: number, total: number | null) => void,
 ): Promise<void> {
-  let downloaded = 0;
-  let total: number | null = null;
-  await update.downloadAndInstall((event: DownloadEvent) => {
-    if (event.event === 'Started') {
-      total = event.data.contentLength ?? null;
-    } else if (event.event === 'Progress') {
-      downloaded += event.data.chunkLength;
-      onProgress?.(downloaded, total);
-    }
-  });
+  // The webview has no permission to invoke the plugin's install commands.
+  // The shell checks the recording again after the download, right at handoff.
+  const progress = new Channel<[number, number | null]>();
+  progress.onmessage = ([done, total]) => onProgress?.(done, total);
+  await installUpdate(rid, progress);
 }
 
 /** What the shell said about installing now. */

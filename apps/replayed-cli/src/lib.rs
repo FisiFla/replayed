@@ -60,7 +60,9 @@ use config::Config;
 use replayed_capture::stub::StubConfig;
 use replayed_events::hotkey;
 use replayed_media::FfmpegBinaries;
-use replayed_recorder::event_driver::{act_on_burst, start_event_sources, EventSources, Policy};
+use replayed_recorder::event_driver::{
+    act_on_burst_until, start_event_sources, EventSources, Policy,
+};
 #[cfg(feature = "test-encoders")]
 use replayed_recorder::STUB_CAPTURE_SIZE;
 use replayed_recorder::{Recorder, RecorderConfig, RecorderOptions, RecordingMode, Sources};
@@ -89,6 +91,7 @@ replayed — Phase 1 headless replay buffer
 usage:
   replayed-cli buffer [OPTIONS]
   replayed-cli displays
+  replayed-cli --version
 
 subcommands:
   displays
@@ -224,6 +227,9 @@ fn parse_self_test_seconds(value: &str) -> Result<u64> {
     if seconds == 0 {
         bail!("--self-test-clip-after must be at least 1 second");
     }
+    if seconds.checked_mul(1000).is_none() {
+        bail!("--self-test-clip-after is too large to represent in milliseconds");
+    }
     Ok(seconds)
 }
 
@@ -233,7 +239,9 @@ fn parse_self_test_seconds(value: &str) -> Result<u64> {
 /// before the pre-roll is complete would say nothing about the configured window, so the wait
 /// is never shorter than one full pre-roll plus post-roll. Pure, so a unit test pins the rule.
 pub fn self_test_need_ms(after_seconds: u64, pre_seconds: u64, post_seconds: u64) -> u64 {
-    (after_seconds * 1000).max((pre_seconds + post_seconds) * 1000)
+    after_seconds
+        .max(pre_seconds.saturating_add(post_seconds))
+        .saturating_mul(1000)
 }
 
 /// The `displays` subcommand: list the displays the capture can target.
@@ -314,16 +322,24 @@ pub fn run_buffer_with(opts: BufferOptions) -> Result<()> {
     run_buffer_with_shutdown(opts, &Shutdown::new())
 }
 
+fn load_buffer_config(path: &Path) -> Result<Config> {
+    match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Config::from_toml(include_str!("../../../config.example.toml"))
+        }
+        Err(err) => Err(err).with_context(|| format!("checking {}", path.display())),
+        Ok(meta) if !meta.is_file() && !path.is_file() => {
+            bail!("expected a config file at {}", path.display())
+        }
+        Ok(_) => Config::load(path),
+    }
+}
+
 /// [`run_buffer_with`], stoppable: once `shutdown` is requested the loop stops the recorder
 /// (finishing a clip already in flight, closing a session) and returns `Ok(())`.
 pub fn run_buffer_with_shutdown(opts: BufferOptions, shutdown: &Shutdown) -> Result<()> {
     let app_dir = opts.app_dir;
-    let cfg_path = app_dir.join("config.toml");
-    let cfg = if cfg_path.is_file() {
-        Config::load(&cfg_path)?
-    } else {
-        Config::from_toml(include_str!("../../../config.example.toml"))?
-    };
+    let cfg = load_buffer_config(&app_dir.join("config.toml"))?;
     let Config {
         recorder,
         buffer,
@@ -386,7 +402,7 @@ pub fn run_buffer_with_shutdown(opts: BufferOptions, shutdown: &Shutdown) -> Res
             encode,
             storage,
             capture,
-            // The `[audio]` section's only parser is the CLI, so it carries the values across: `enabled`
+            // Pass the configured audio choices to the shared recorder. `enabled`
             // and `bitrate_kbps` are honoured (video-only recording, ffmpeg's `-b:a`); `codec` and
             // `source` are refused in `Config::validate`, each having one implemented value.
             audio_bitrate_kbps: Some(audio.bitrate_kbps),
@@ -508,9 +524,19 @@ pub fn run_buffer_with_shutdown(opts: BufferOptions, shutdown: &Shutdown) -> Res
         // Anything the integrations derived, one at a time. A highlight is a clip through the call the
         // hotkey just made; a marker is recorded and takes no footage. `try_recv` rather than `recv`,
         // so a quiet game cannot make the hotkey wait.
-        while let Ok(event) = sources.events.try_recv() {
-            if let Err(err) = act_on_burst(&recorder, event, &sources.events, &policy) {
-                note_failure(&recorder, "the game event could not be acted on", &err);
+        // Return to the hotkey and shutdown checks between bursts, even under a
+        // continuous stream of markers. Stop coalescing when shutdown is requested.
+        if !shutdown.is_requested() {
+            if let Ok(event) = sources.events.try_recv() {
+                if let Err(err) = act_on_burst_until(
+                    &recorder,
+                    event,
+                    &sources.events,
+                    &policy,
+                    shutdown.request_flag(),
+                ) {
+                    note_failure(&recorder, "the game event could not be acted on", &err);
+                }
             }
         }
 
@@ -518,6 +544,10 @@ pub fn run_buffer_with_shutdown(opts: BufferOptions, shutdown: &Shutdown) -> Res
             // The engine stopped on its own (failed capture, scratch cap violation) and kept the reason in
             // its status; `stop()` reports it.
             recorder.stop()?;
+            if let Some(reason) = recorder.status().ended {
+                tracing::info!("recording ended: {reason}");
+                return Ok(());
+            }
             bail!("the recorder stopped; see the log above");
         }
     }
@@ -828,6 +858,15 @@ mod tests {
     }
 
     #[test]
+    fn only_a_missing_config_uses_recording_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert!(load_buffer_config(&path).is_ok());
+        std::fs::create_dir(&path).unwrap();
+        assert!(load_buffer_config(&path).is_err());
+    }
+
+    #[test]
     fn the_legacy_data_is_adopted_even_when_the_new_directory_already_exists() {
         // The regression this whole function exists for: the installer creates the new directory
         // before the application has ever run, so a rule of "adopt the old one only if the new one
@@ -1039,6 +1078,7 @@ mod tests {
             args(&["--self-test-clip-after", "0"]),
             args(&["--self-test-clip-after", "five"]),
             args(&["--self-test-clip-after=-1"]),
+            args(&["--self-test-clip-after=18446744073709551615"]),
         ] {
             let err = parse_buffer_args(&bad)
                 .expect_err("a bad value must be refused, never defaulted")
@@ -1097,6 +1137,7 @@ mod tests {
         // Requested hold below it: a full pre-roll plus post-roll is the floor.
         assert_eq!(self_test_need_ms(2, 5, 3), 8_000);
         assert_eq!(self_test_need_ms(8, 5, 3), 8_000);
+        assert_eq!(self_test_need_ms(8, u64::MAX, 3), u64::MAX);
     }
 
     #[test]

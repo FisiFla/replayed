@@ -199,9 +199,7 @@ output_size = ""
 # zero_copy = true
 
 [audio]
-# CLI only: the desktop app does not read this key and always records the game audio (it reads
-# `bitrate_kbps` below, nothing else here).
-#
+# Both the desktop app and CLI honor this setting on the next recording start.
 # Whether the game-audio track is recorded. `false` is a **video-only recording**: the encoder
 # is given no audio input at all, no loopback listener is bound and the container carries no
 # audio stream. Smaller files and one fewer capture session, for footage whose sound is

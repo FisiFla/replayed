@@ -264,6 +264,10 @@ export interface RecordingStatus {
   drift_ms: number;
   /** Clips written this session. */
   clips: number;
+  /** Clips waiting for post-roll or being written to disk. */
+  pending_clips: number;
+  /** True while keeping the whole session, including alongside a replay buffer. */
+  saving_session: boolean;
   /** Why the engine stopped, when it stopped for a failure. */
   error: string | null;
   /**

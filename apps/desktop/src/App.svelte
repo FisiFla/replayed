@@ -334,9 +334,8 @@
   async function refreshHealth() {
     try {
       health = await source.health();
-    } catch (err) {
-      // A failing health read must not raise the main banner every five seconds.
-      void source.logFromFrontend('warn', 'health read failed', errorMessage(err));
+    } catch {
+      // The IPC layer already logs a failed poll once. Keep the last reading.
     }
   }
 
@@ -352,8 +351,8 @@
   async function refreshAudioDevices() {
     try {
       audioDevices = await source.listAudioDevices();
-    } catch (err) {
-      void source.logFromFrontend('warn', 'audio device listing failed', errorMessage(err));
+    } catch {
+      // IPC logs the failure. A second log command would also reject when IPC is down.
     }
   }
 
@@ -383,8 +382,9 @@
     recordingBusy = true;
     try {
       recording = await source.startRecording();
-      notice =
-        'Recording. The buffer fills in the background; press Save clip for one now.';
+      notice = recording.running
+        ? 'Recording started. Press Save clip to keep a highlight.'
+        : 'Watching for a game. Recording starts when a watched game opens.';
       // The start inserted the session row; the list should show it as it is now.
       await refresh();
     } catch (err) {
@@ -397,8 +397,9 @@
   async function stopRecording() {
     recordingBusy = true;
     try {
+      const watching = recording?.watching_games && !recording.running;
       recording = await source.stopRecording();
-      notice = 'Recording stopped; the encoder was flushed.';
+      notice = watching ? 'Stopped watching for games.' : 'Recording stopped.';
       // The stop finalised the session (its end, its length, its file) and the library's totals.
       await refresh();
     } catch (err) {
@@ -921,13 +922,14 @@
       {:else if view.kind === 'health'}
         <section class="page" data-region="health">
           {#if health !== null}
-            <HealthPanel {health} />
+            <HealthPanel {health} {source} />
           {/if}
         </section>
       {:else if view.kind === 'settings'}
         <section class="page" data-region="settings">
           {#if settings !== null}
             <SettingsPanel
+              {source}
               {gsiTargets}
               {audioDevices}
               onRefreshAudioDevices={refreshAudioDevices}

@@ -20,9 +20,9 @@
 use crate::lol::endpoint::Endpoint;
 use crate::wire::Framed;
 use native_tls::{Certificate, HandshakeError, TlsConnector};
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Riot's root certificate for the Live Client, this client's only trust anchor. Pinned in the
 /// tree so nothing is downloaded at runtime.
@@ -36,8 +36,42 @@ const USER_AGENT: &str = concat!("replayed/", env!("CARGO_PKG_VERSION"));
 /// once-a-second poller must not fall behind waiting on a socket.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// How long one read or write may take.
+/// Total time for the handshake, request and response after connecting.
 pub const IO_TIMEOUT: Duration = Duration::from_secs(3);
+
+// A per-read timeout alone lets a peer trickle bytes forever and block recorder shutdown.
+// Apply the same deadline below TLS, including during the handshake.
+struct DeadlineStream {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+impl DeadlineStream {
+    fn remaining(&self) -> io::Result<Duration> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|duration| !duration.is_zero())
+            .ok_or_else(|| io::ErrorKind::TimedOut.into())
+    }
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
 
 /// The largest response body accepted. `allgamedata` is a few hundred KB for ten players; this
 /// still bounds what a hostile local process could make the recorder allocate.
@@ -150,16 +184,14 @@ impl LoopbackClient {
         let addr = self.endpoint.addr();
         let stream =
             TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| self.io_error(e))?;
-        stream
-            .set_read_timeout(Some(IO_TIMEOUT))
-            .map_err(|e| self.io_error(e))?;
-        stream
-            .set_write_timeout(Some(IO_TIMEOUT))
-            .map_err(|e| self.io_error(e))?;
         // The payload is small and the poller synchronous: a delayed ACK would be the slowest part of
         // a one-second poll.
         let _ = stream.set_nodelay(true);
 
+        let stream = DeadlineStream {
+            stream,
+            deadline: Instant::now() + IO_TIMEOUT,
+        };
         let host = self.endpoint.host_header();
         let mut tls = match self.connector.connect(&host, stream) {
             Ok(tls) => tls,
@@ -219,6 +251,23 @@ impl LoopbackClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn even_a_ready_peer_cannot_extend_the_io_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.write_all(b"x").unwrap();
+        let mut io = DeadlineStream {
+            stream,
+            deadline: Instant::now(),
+        };
+        assert_eq!(
+            io.read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(io.write(b"x").unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
 
     #[test]
     fn the_client_is_pinned_to_the_endpoint_it_was_given() {

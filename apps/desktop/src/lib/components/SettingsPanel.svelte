@@ -30,10 +30,12 @@
     normaliseChord,
     watchListProblem,
   } from '../settings';
+  import { tauriIpc, type ClipSource } from '../ipc';
   import EncoderPanel from './EncoderPanel.svelte';
   import UpdaterPanel from './UpdaterPanel.svelte';
 
   interface Props {
+    source?: ClipSource;
     /** `null` until the first read answers; the panel is hidden meanwhile. */
     settings: SettingsDto | null;
     /** The engine's live counters; `null` until the first poll answers. */
@@ -63,6 +65,7 @@
   }
 
   let {
+    source = tauriIpc,
     settings,
     recording = null,
     busy = false,
@@ -128,7 +131,7 @@
   const fps = $derived(/^\d+$/.test(fpsText.trim()) ? Number(fpsText.trim()) : null);
   const fpsValid = $derived(fps !== null && fps >= 1 && fps <= 240);
   const monitor = $derived(monitorIndex(monitorText));
-  const recordingNow = $derived(recording !== null && recording.running);
+  const recorderActive = $derived(recording !== null && (recording.running || recording.watching_games));
   /** The watch list's own validity, stated as the sentence to fix (or `null`). */
   const watchProblem = $derived(watchListProblem(watchGames));
   /** Automatic recording on, nothing kept: the parity-tier half the user would otherwise miss. */
@@ -328,7 +331,10 @@
           <button type="button" onclick={browseClipsDir} disabled={busy}>Browse</button>
         </span>
       </label>
-      <p class="muted footnote">Empty resets to the default. Applies immediately to new clips.</p>
+      <p class="muted footnote">
+        Leave blank to use the default. Confirm a new folder in the system picker.
+        {#if recorderActive}Stop recording or watching and start again to use the new folder.{/if}
+      </p>
       <button type="button" onclick={applyLibrary} disabled={busy}>Apply library</button>
     </div>
 
@@ -499,8 +505,8 @@
         game's own audio is captured from the game itself, whichever device it plays on. A chosen
         device that is unplugged at start refuses the recording.
       </p>
-      {#if recordingNow}
-        <p class="muted footnote">Takes effect on the next recording.</p>
+      {#if recorderActive}
+        <p class="muted footnote">Stop recording or watching and start again to apply changes.</p>
       {/if}
       <button type="button" onclick={applyCapture} disabled={busy || !fpsValid || monitor === null}>
         Apply capture
@@ -508,6 +514,7 @@
     </div>
 
     <EncoderPanel
+      {source}
       onSaved={onEncoderSaved}
       shared={{ fps: settings.fps, output_size: settings.output_size }}
     />
@@ -618,8 +625,8 @@
       {#if watchProblem !== null}
         <p class="invalid">{watchProblem}</p>
       {/if}
-      {#if recordingNow}
-        <p class="muted footnote">Takes effect on the next recording.</p>
+      {#if recorderActive}
+        <p class="muted footnote">Stop recording or watching and start again to apply changes.</p>
       {/if}
       <button type="button" onclick={applyAutomatic} disabled={busy || watchProblem !== null}>
         Apply automatic recording

@@ -1445,6 +1445,7 @@ fn a_full_session_records_into_its_own_directory_and_keeps_every_segment() {
         |s| s.span_ms >= 4_000,
     );
     assert_eq!(grown.mode, RecordingMode::FullSession);
+    assert!(grown.saving_session);
     assert!(
         grown.segments >= 4,
         "four seconds of 1s segments must all still be there — a session evicts nothing: {grown:?}"
@@ -1567,7 +1568,7 @@ fn a_full_session_with_a_microphone_concatenates_both_audio_tracks() {
     );
     assert_eq!(grown.error, None);
 
-    // A clip taken during the session carries both tracks too: its trigger splices with `-map 0`.
+    // A clip also needs its default Game + Mic mix for single-track players.
     wait_for(
         &recorder,
         Duration::from_secs(40),
@@ -1579,7 +1580,7 @@ fn a_full_session_with_a_microphone_concatenates_both_audio_tracks() {
         .expect("the trigger must produce a clip");
     assert_eq!(
         stream_counts(&clip.metadata.path, &bin),
-        (1, 2),
+        (1, 3),
         "a clip out of a session with a microphone: {:?}",
         clip.metadata.path
     );
@@ -2347,6 +2348,39 @@ fn slow_splice_wrapper(real_ffmpeg: &Path, delay: Duration) -> PathBuf {
     path
 }
 
+#[test]
+fn two_clips_cut_in_the_same_millisecond_cannot_overwrite_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = reserve_clip(dir.path(), 42).unwrap();
+    std::fs::write(&first, b"saved").unwrap();
+    let second = reserve_clip(dir.path(), 42).unwrap();
+    assert_ne!(first, second);
+    assert!(second.is_file());
+    assert_eq!(std::fs::read(first).unwrap(), b"saved");
+}
+
+#[test]
+fn a_clip_write_error_reports_the_real_failure_while_the_recorder_keeps_running() {
+    let (_tmp, app_data_dir) = application_data_dir("clip-write-error");
+    let cfg = stub_config(&app_data_dir);
+    let clips = cfg.clips_dir();
+    let recorder = Recorder::start(cfg).expect("the recorder starts");
+    wait_for(&recorder, Duration::from_secs(30), "the buffer", |s| {
+        s.span_ms >= 2_000
+    });
+    std::fs::rename(&clips, clips.with_file_name("moved")).unwrap();
+    let failure = recorder
+        .clip_now()
+        .expect_err("the clips directory has gone");
+    assert!(
+        failure.to_string().contains("creating the clip"),
+        "{failure:#}"
+    );
+    assert!(recorder.is_running());
+    assert_eq!(recorder.status().pending_clips, 0);
+    recorder.stop().unwrap();
+}
+
 /// A splice that fails must not leave its half-written file in the clips directory.
 ///
 /// ffmpeg opens the output before it has copied anything, so a splice that dies part-way (a full
@@ -2669,11 +2703,20 @@ fn a_stop_does_not_wait_for_a_clips_post_roll() {
         let recorder = Arc::clone(&recorder);
         std::thread::spawn(move || recorder.clip_now())
     };
-    // The command is read and the post-roll wait has begun.
-    std::thread::sleep(Duration::from_millis(800));
+    let pending = wait_for(
+        &recorder,
+        Duration::from_secs(5),
+        "the clip's post-roll",
+        |s| s.pending_clips == 1,
+    );
+    assert!(
+        !pending.saving_session,
+        "a buffer alone saves only requested clips"
+    );
     let started = Instant::now();
     recorder.stop().expect("stop must succeed");
     let took = started.elapsed();
+    assert_eq!(recorder.status().pending_clips, 0);
     assert!(
         took < Duration::from_secs(5),
         "the stop waited for the post-roll: {took:?}"
@@ -2741,6 +2784,7 @@ fn a_replay_buffer_can_also_save_the_whole_session_off_the_same_encode() {
         |s| s.span_ms >= wanted_ms + 2_000,
     );
 
+    assert!(recorder.status().saving_session);
     // The session file grows while recording, in a directory of its own.
     let (dirs, files) = sessions_on_disk(&app_data_dir);
     assert_eq!(dirs.len(), 1, "one session directory: {dirs:?}");
@@ -2758,7 +2802,9 @@ fn a_replay_buffer_can_also_save_the_whole_session_off_the_same_encode() {
     // And the buffer still serves clips.
     let clip = recorder.clip_now().expect("a clip out of the ring");
     assert!(clip.metadata.path.is_file());
+    assert_eq!(recorder.status().pending_clips, 0);
     recorder.stop().expect("stop must succeed");
+    assert!(!recorder.status().saving_session);
 
     let row = wait_for_finished_session(&bin, &db_path);
     assert_eq!(row.mode, SESSION_MODE_SESSION);

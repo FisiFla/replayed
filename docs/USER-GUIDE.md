@@ -14,16 +14,12 @@ This guide is for people using the application. For how it is built, read the
 [`docs/verification-status.md`](verification-status.md) — the two are not the same thing, and
 this guide does not claim more than that file records.
 
-> **What has been seen running, and what has not.**
+> **Release status**
 >
-> The capture path — Windows Graphics Capture, the audio loopback, the hardware encoder, the
-> ring buffer and the clip splice — has run on real Windows hardware and produced correct
-> clips. The desktop window has been opened on a Windows test machine once, on 2026-09-26.
->
-> **The tray icon, the `Ctrl+F8` keypress and hide-on-close have never been observed on any
-> machine**, and **the game integrations have never been run against a real game** — the
-> payloads are fixtures and the servers are mocks. [`docs/verification-status.md`](verification-status.md)
-> records this item by item; read it before you trust anything above it.
+> On an earlier Windows build a tester recorded video, pressed **Ctrl+F8**, trimmed a
+> clip and quit from the tray. The [current candidate](production-review.md) still needs
+> the [Windows checks](runbooks/release-checklist.md). Automatic game events have only
+> been exercised with simulated data. Test your setup before relying on it for a match.
 
 ---
 
@@ -63,28 +59,18 @@ development builds, behind a Cargo feature a release build does not carry, and n
 
 ### Getting the installer
 
-The installer is a single `.exe`: the NSIS package `replayed_<version>_x64-setup.exe`. It is
-published on the project's [GitHub Releases](https://github.com/FisiFla/replayed/releases) page.
+The Windows installer will be named `replayed_<version>_x64-setup.exe` on
+[GitHub Releases](https://github.com/FisiFla/replayed/releases). No release has been tagged.
+For a local test build, follow [the packaging instructions](packaging.md) §3.
 
-**No release has been tagged yet**, so that page may be empty — that is the project's state,
-not a mistake on your side. The [`CHANGELOG.md`](../CHANGELOG.md) says so in as many words. If
-you want the installer now, you can build it from a source checkout; [`docs/packaging.md`](packaging.md)
-§3 has the exact commands.
+### Checking the installer
 
-### Windows SmartScreen will warn you — read this before you run it
-
-**The build is not code-signed.** There is no Authenticode certificate behind it, so Windows
-SmartScreen shows the installer as coming from an **unknown publisher**, and hides it behind
-*More info → Run anyway*.
-
-This is expected, and it is the first thing a new user hits. It means "this file has no
-signature on it", not "this file is malicious" — but it is also not proof of anything, and
-that is the trade the project has made so far: signing is listed as an open gap in
-[`docs/packaging.md`](packaging.md) §5.1.
-
-To get through it: **More info → Run anyway**. On a managed or school machine SmartScreen may
-be locked down and the installer will simply refuse to run; that is your administrator's
-policy, not the installer's.
+Windows may show an unknown publisher warning because the installer lacks an Authenticode
+signature. Obtain it from the project's release page and compare
+`Get-FileHash -Algorithm SHA256 .\replayed_<version>_x64-setup.exe` with the published
+checksum. The checksum checks file integrity. It cannot establish the publisher's identity.
+If the hash differs or you cannot verify the source, stop. The in-app updater separately
+checks a signature against a key built into the app.
 
 ### What the installer does
 
@@ -189,7 +175,10 @@ Everything is under one per-user folder:
 ```
 
 The clips directory can be moved: *Settings → Library → Clips directory*, or
-`[storage] clips_dir` in `config.toml`. The rest of the folder cannot be moved.
+`[storage] clips_dir` in `config.toml`. To change the sessions directory, edit
+`[storage.sessions] sessions_dir` and restart the app. Changing a directory leaves old files
+in place. Old sessions can remain listed. Restore their original directory setting and
+restart before extracting clips from them or deleting them through replayed.
 
 - **A move takes effect for the recorder when it restarts.** Changing the directory while a
   recording is running does not redirect that recording; the panel says so. Stop and start the
@@ -398,11 +387,11 @@ Two places, and they are not the same thing:
 - **`config.toml`** — everything the panel does not edit: the hotkey chords, the GSI port and the
   event rules.
 
-The desktop app and the CLI read the same file but not the same keys. **The desktop app ignores
-`[audio] enabled` and `[recorder] mode`**: it always records the game audio and always records
-the replay buffer (`[recorder] save_session` is the one `[recorder]` key it reads). Those two
-are for the CLI, which takes `--mode session` as well. `config.example.toml` marks each key that
-only one of them reads.
+Both the desktop app and CLI honor `[audio] enabled = false` for video-only recording.
+Leave `[mic] enabled = false` in this mode. Enabling the microphone without game audio
+prevents recording from starting. The desktop app always keeps a replay buffer.
+Set `[recorder] save_session = true` to save a continuous session alongside it.
+Only the CLI uses `[recorder] mode` and accepts `--mode session`.
 
 **Zero is refused where it would do damage.** A zero for `segment_time`, `post_seconds`, `fps`,
 `[storage] max_total_bytes` or `max_age_days` (clips or sessions), a `ram_cap_bytes` below 8 MiB,

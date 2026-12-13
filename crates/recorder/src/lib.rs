@@ -137,7 +137,7 @@ use replayed_events::{CaptureClock, GameEvent};
 use replayed_media::{edit, FfmpegBinaries};
 use replayed_replay::buffer::{BufferConfig, BufferStats};
 use replayed_replay::splice::{ClipMetadata, ClipSplicer};
-use replayed_store::{Event, Store};
+use replayed_store::{Event, LibraryRoots, Store};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -192,15 +192,14 @@ pub struct RecorderConfig {
     pub storage: StorageSection,
     /// `[capture]` — which monitor or window `Sources::Platform` records.
     pub capture: CaptureSection,
-    /// `[audio] bitrate_kbps`, as the CLI read it.
+    /// `[audio] bitrate_kbps` from the configuration file.
     ///
-    /// Lives here, not in [`EncodeSection`], so `[audio]` stays that setting's only home. `None` (the
-    /// desktop shell does not parse `[audio]`) resolves to
+    /// When omitted, the bitrate resolves to
     /// [`replayed_encoder::DEFAULT_AUDIO_BITRATE_KBPS`] in [`build_encode_config`].
     pub audio_bitrate_kbps: Option<u32>,
     /// `[audio] enabled`: whether this recording carries the game-audio track.
     ///
-    /// `None` (the desktop shell) means `true`. `Some(false)` is video-only: no loopback backend, no
+    /// `None` means `true`. `Some(false)` is video-only: no loopback backend, no
     /// audio input, no audio stream. Read it through [`RecorderConfig::game_audio`].
     pub audio_enabled: Option<bool>,
     pub sources: Sources,
@@ -493,6 +492,10 @@ pub struct RecorderStatus {
     pub mic_port: Option<u16>,
     /// The mode this recorder was started in ([`RecordingMode`]).
     pub mode: RecordingMode,
+    /// The current recording is being saved as a session, including a replay buffer saving a copy.
+    pub saving_session: bool,
+    /// Accepted clips still waiting for post-roll or being written and indexed.
+    pub pending_clips: u64,
     /// The game being recorded when a watched game triggered it; `None` otherwise.
     pub game: Option<String>,
     /// Whether a game watcher is armed (`[games] auto_record` was on at start). While `true` with
@@ -549,6 +552,8 @@ impl RecorderStatus {
             mic: false,
             mic_port: None,
             mode: RecordingMode::default(),
+            saving_session: false,
+            pending_clips: 0,
             game: None,
             watching_games: false,
             skipped: 0,
@@ -744,6 +749,8 @@ struct SharedStatus {
     dropped_audio: AtomicU64,
     skipped: AtomicU64,
     clips: AtomicU64,
+    saving_session: AtomicBool,
+    pending_clips: AtomicU64,
     drift_ms: AtomicI64,
     /// The achieved rate, as `f64::to_bits` (there is no `AtomicF64`).
     fps: AtomicU64,
@@ -787,6 +794,8 @@ impl SharedStatus {
             dropped_audio: AtomicU64::new(0),
             skipped: AtomicU64::new(0),
             clips: AtomicU64::new(0),
+            saving_session: AtomicBool::new(false),
+            pending_clips: AtomicU64::new(0),
             drift_ms: AtomicI64::new(0),
             fps: AtomicU64::new(0.0f64.to_bits()),
             configured_fps: AtomicU64::new(0),
@@ -990,7 +999,7 @@ impl Recorder {
         // 2b. Crash recovery, before this run creates anything recovery could confuse for its own.
         let recovery = session::recover_sessions(
             &store,
-            &sessions_dir,
+            &LibraryRoots::new(&clips_dir, &sessions_dir),
             &cfg.bin,
             cfg.buffer.segment_time.saturating_mul(1000),
             &cfg.encode.codec,
@@ -1075,8 +1084,11 @@ impl Recorder {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        let running = status.running.load(Ordering::SeqCst);
         RecorderStatus {
-            running: status.running.load(Ordering::SeqCst),
+            running,
+            saving_session: running && status.saving_session.load(Ordering::Relaxed),
+            pending_clips: status.pending_clips.load(Ordering::Relaxed),
             frames: status.frames.load(Ordering::Relaxed),
             segments: status.segments.load(Ordering::Relaxed),
             bytes: status.bytes.load(Ordering::Relaxed),
@@ -1173,8 +1185,7 @@ impl Recorder {
         // call on a network drive, a `canonicalize` on a dead mount. A caller that waits for
         // ever on a recorder that has stopped answering is a caller that never returns.
         match answer.recv_timeout(self.clip_budget) {
-            Ok(result) => result
-                .map_err(|_| anyhow::anyhow!("the recorder stopped before it could take the clip")),
+            Ok(result) => result,
             Err(RecvTimeoutError::Timeout) => Err(anyhow::anyhow!(
                 "the recorder did not answer the clip request within {}ms: it is busy, or the \
                  write that follows the clip is stuck",
@@ -1210,9 +1221,7 @@ impl Recorder {
             })
             .map_err(|_| anyhow::anyhow!("the recorder stopped before it could note the event"))?;
         match answer.recv_timeout(self.clip_budget) {
-            Ok(result) => result.map_err(|_| {
-                anyhow::anyhow!("the recorder stopped before it could note the event")
-            }),
+            Ok(result) => result,
             Err(RecvTimeoutError::Timeout) => Err(anyhow::anyhow!(
                 "the recorder did not answer the event request within {}ms: the index write is \
                  stuck",
@@ -1660,7 +1669,6 @@ impl Prepared {
                     &cfg.bin,
                     &segment_dir,
                     &buffer_cfg,
-                    microphone,
                     encode_cfg.encoder_name().to_string(),
                 )?);
                 let adopted = ledger.adopt_existing()?;
@@ -1880,6 +1888,7 @@ impl Prepared {
             retention_probe: self.retention_probe.clone(),
         };
         status.publish_recording(rate.decision.configured(), encoder_fps, mic_port);
+        status.saving_session.store(own_dir, Ordering::Relaxed);
         status.set_game(game);
         status.running.store(true, Ordering::SeqCst);
 
@@ -2160,7 +2169,7 @@ fn settle_engine(
         Ok(store) => {
             let recovery = session::recover_sessions(
                 &store,
-                &prepared.sessions_dir,
+                &LibraryRoots::new(&prepared.clips_dir, &prepared.sessions_dir),
                 &prepared.cfg.bin,
                 prepared.cfg.buffer.segment_time.saturating_mul(1000),
                 &prepared.cfg.encode.codec,
@@ -2752,8 +2761,29 @@ struct RunningGuard(Arc<SharedStatus>);
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
+        self.0.pending_clips.store(0, Ordering::Relaxed);
         self.0.running.store(false, Ordering::SeqCst);
     }
+}
+
+/// Several clips can finish post-roll on the same segment, in the same millisecond.
+/// Claim each name atomically before ffmpeg opens it for overwrite on the splice thread.
+fn reserve_clip(dir: &Path, stamp: u64) -> Result<PathBuf> {
+    for attempt in 1..=100 {
+        let path = if attempt == 1 {
+            dir.join(format!("clip-{stamp}.mp4"))
+        } else {
+            dir.join(format!("clip-{stamp}-{attempt}.mp4"))
+        };
+        match std::fs::File::create_new(&path) {
+            Ok(_) => return Ok(path),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| format!("creating the clip {}", path.display()))
+            }
+        }
+    }
+    bail!("could not reserve a clip name under {}", dir.display())
 }
 
 /// Splice a clip and write its chapters, on a thread of its own.
@@ -3002,8 +3032,6 @@ pub(crate) enum ClipSource {
     /// The session's whole segments, concatenated losslessly.
     Segments {
         window: replayed_replay::window::SegmentWindow,
-        /// Whether the session carries a microphone track: the concatenation must keep it.
-        multitrack: bool,
     },
 }
 
@@ -3017,7 +3045,7 @@ impl ClipSource {
     fn start_ms(&self) -> u64 {
         match self {
             ClipSource::Stream { start_ms, .. } => *start_ms,
-            ClipSource::Segments { window, .. } => window.start_ms(),
+            ClipSource::Segments { window } => window.start_ms(),
         }
     }
 
@@ -3025,7 +3053,7 @@ impl ClipSource {
     fn duration_ms(&self) -> u64 {
         match self {
             ClipSource::Stream { duration_ms, .. } => *duration_ms,
-            ClipSource::Segments { window, .. } => window.duration_ms(),
+            ClipSource::Segments { window } => window.duration_ms(),
         }
     }
 
@@ -3040,15 +3068,7 @@ impl ClipSource {
                 audio_tracks,
                 ..
             } => ClipSplicer::splice_stream(bin, bytes, out, encoder, audio_tracks),
-            ClipSource::Segments { window, multitrack } => {
-                if multitrack {
-                    // A clip from a session with a microphone must keep that track, like the
-                    // session file (see `session::finalise`).
-                    session::finalise(bin, out, &window.segments, encoder, true)
-                } else {
-                    ClipSplicer::splice(bin, &window, out, encoder)
-                }
-            }
+            ClipSource::Segments { window } => ClipSplicer::splice(bin, &window, out, encoder),
         }
     }
 }
@@ -3351,6 +3371,11 @@ impl Engine {
         // Update the `sessions` row's size on the tick that measured it, so a multi-hour recording is
         // visible to the sessions retention cap before it stops.
         self.report_session_size(stats.bytes_on_disk);
+        if let Ledger::Memory(ring) = &self.ledger {
+            if ring.session_file_failure().is_some() {
+                self.status.saving_session.store(false, Ordering::Relaxed);
+            }
+        }
         self.publish_stall();
         let dropped = self.dropped_frames();
 
@@ -3591,7 +3616,15 @@ impl Engine {
             need_ms: trigger_ms.saturating_add(post_ms),
             deadline: Instant::now() + self.post_roll_budget(post_ms),
         });
+        self.publish_pending_clips();
         Ok(())
+    }
+
+    fn publish_pending_clips(&self) {
+        self.status.pending_clips.store(
+            (self.awaiting_clips.len() + self.pending_clips.len()) as u64,
+            Ordering::Relaxed,
+        );
     }
 
     /// Cut the clips whose post-roll has arrived, timed out, or can no longer arrive.
@@ -3607,7 +3640,9 @@ impl Engine {
             Ok(span) => span,
             Err(err) => {
                 // The ledger cannot be read: no clip can be cut, and each caller is told so.
-                for awaiting in self.awaiting_clips.drain(..) {
+                let failed = std::mem::take(&mut self.awaiting_clips);
+                self.publish_pending_clips();
+                for awaiting in failed {
                     let _ = awaiting.reply.send(Err(anyhow::anyhow!("{err:#}")));
                 }
                 return;
@@ -3634,6 +3669,7 @@ impl Engine {
                 ))
             };
             if let Err(err) = outcome {
+                self.publish_pending_clips();
                 let _ = reply.send(Err(err));
             }
         }
@@ -3686,15 +3722,18 @@ impl Engine {
             .event()
             .map(|event| (event.kind.as_tag().to_string(), at_ms));
 
-        let stem = format!("clip-{}", unix_millis());
-        let out = self.ledger.clips_dir().join(format!("{stem}.mp4"));
+        let clips_dir = self.ledger.clips_dir().to_path_buf();
+        let stamp = unix_millis();
         let bin = self.ledger.bin().clone();
         let encoder = self.encoder_name.clone();
         // The splice, on a thread of its own: ffmpeg takes as long as the clip is long, and the
         // pump must keep running while it does.
         let worker = std::thread::Builder::new()
             .name("replayed-splice".to_string())
-            .spawn(move || splice_clip(bin, source, out, encoder, events, trigger, started_at_ms))
+            .spawn(move || {
+                let out = reserve_clip(&clips_dir, stamp)?;
+                splice_clip(bin, source, out, encoder, events, trigger, started_at_ms)
+            })
             .context("spawning the clip's splice thread")?;
         self.pending_clips.push(PendingClip {
             reply,
@@ -3754,14 +3793,9 @@ impl Engine {
         };
         let pending = self.pending_clips.swap_remove(index);
         let reply = pending.reply.clone();
-        match self.finish_clip(pending) {
-            Ok(clip) => {
-                let _ = reply.send(Ok(clip));
-            }
-            Err(err) => {
-                let _ = reply.send(Err(err));
-            }
-        }
+        let outcome = self.finish_clip(pending);
+        self.publish_pending_clips();
+        let _ = reply.send(outcome);
     }
 
     /// The index writes, once the clip's file exists.
@@ -3828,6 +3862,7 @@ impl Engine {
         while let Some(pending) = self.pending_clips.pop() {
             let reply = pending.reply.clone();
             let outcome = self.finish_clip(pending);
+            self.publish_pending_clips();
             let _ = reply.send(outcome);
         }
     }
@@ -4334,7 +4369,7 @@ pub fn parse_output_size(spec: &str) -> Result<Option<(u32, u32)>> {
 
 /// Whether this recording carries the game-audio track.
 ///
-/// `[audio] enabled` is read only by the CLI; absent (the desktop shell) means `true`. One
+/// Both frontends honor `[audio] enabled`. An absent key means `true`. One
 /// function because the encoder config and the capture backends need the same answer.
 impl RecorderConfig {
     pub fn game_audio(&self) -> bool {
@@ -4455,7 +4490,7 @@ fn build_encode_config(
         }
     };
 
-    // The game track's bitrate: `[audio] bitrate_kbps` (CLI) or the default (desktop shell). Set on
+    // The game track's bitrate: `[audio] bitrate_kbps` or the default. Set on
     // every path so the file records what the config says.
     encode_cfg.audio_bitrate_kbps = cfg
         .audio_bitrate_kbps

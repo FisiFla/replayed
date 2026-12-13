@@ -48,6 +48,7 @@ pub use settings::*;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppPaths {
     pub clips_dir: PathBuf,
+    pub sessions_dir: PathBuf,
     pub thumbnails_dir: PathBuf,
     pub db_path: PathBuf,
 }
@@ -65,6 +66,7 @@ impl AppPaths {
         };
         Self {
             clips_dir,
+            sessions_dir: app_data_dir.join("sessions"),
             thumbnails_dir: app_data_dir.join("thumbnails"),
             db_path: app_data_dir.join("replayed.db"),
         }

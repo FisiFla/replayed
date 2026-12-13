@@ -282,16 +282,12 @@
    * recording start. The panel says that rather than pretending the change is live.
    */
   import { onMount, untrack } from 'svelte';
-  import { activeSource, errorMessage } from '../ipc';
+  import { errorMessage } from '../ipc';
   import type { ClipSource, EncoderStatus } from '../ipc';
   import { formatBytes } from '../time';
 
   interface Props {
-    /**
-     * The command seam: the real Tauri IPC, or whatever a test or the screenshot harness
-     * injects. See `activeSource`.
-     */
-    source?: ClipSource;
+    source: ClipSource;
     /**
      * Called after the settings were written, so the settings panel can read them again.
      *
@@ -310,7 +306,7 @@
     shared?: { fps: number; output_size: string } | null;
   }
 
-  let { source = activeSource(), onSaved = () => {}, shared = null }: Props = $props();
+  let { source, onSaved = () => {}, shared = null }: Props = $props();
 
   /** The saved settings, as the backend read them back. */
   let saved = $state<EncoderSettings | null>(null);
@@ -544,32 +540,16 @@
     }
   }
 
-  /**
-   * The drafts laid over a fresh read of the file, so that only what was edited here is written.
-   *
-   * `update_encoder_settings` takes the whole `[encode]` table, and this panel read it once, on
-   * mount. The Capture group writes `fps` and `output_size` into the same table, so sending the
-   * whole draft would put back the values this panel read minutes ago over whatever Capture saved
-   * since — and say "Encoder settings saved" while doing it. So the table is read again just
-   * before the write, and only the fields whose draft differs from what this panel last saw are
-   * laid over it: a key the user did not touch here keeps whatever the file says now.
-   *
-   * `everything` is for "Restore defaults", which means every field, touched or not.
-   */
-  async function wanted(everything: boolean): Promise<EncoderSettings> {
+  /** The backend merges these edits under the same lock as Capture's writes. */
+  function wanted(everything: boolean): Partial<EncoderSettings> {
     const mine = draft();
-    if (everything || saved === null) return mine;
-    const fresh = await source.encoderSettings();
-    if (!isEncoderSettings(fresh)) {
-      // Writing the drafts over a table that could not be read is exactly the overwrite this
-      // is here to prevent, so nothing is written.
-      throw new Error('The current encoder settings could not be read, so nothing was saved.');
-    }
+    if (everything) return mine;
+    if (saved === null) throw new Error('Load encoder settings before saving.');
     const edited: Partial<EncoderSettings> = {};
     for (const key of Object.keys(mine) as (keyof EncoderSettings)[]) {
       if (mine[key] !== saved[key]) Object.assign(edited, { [key]: mine[key] });
     }
-    return { ...fresh, ...edited };
+    return edited;
   }
 
   /** Save the drafts, and show the effective values the backend answers with. */
@@ -578,7 +558,7 @@
     busy = true;
     error = null;
     try {
-      const effective = await source.updateEncoderSettings(await wanted(everything));
+      const effective = await source.updateEncoderSettings(wanted(everything));
       if (isEncoderSettings(effective)) {
         saved = effective;
         seed(effective);

@@ -113,6 +113,7 @@ use crate::timeline::{AudioOrigin, FrameSchedule, TimedAudio};
 use crate::{EncodeConfig, EncodeOutput, Encoder, RateControl, SampleFormat, VideoInput};
 use anyhow::{bail, Context, Result};
 use replayed_capture::{AudioBuffer, Frame};
+use replayed_media::binaries::stderr_reader;
 use replayed_media::FfmpegBinaries;
 use std::ffi::OsString;
 use std::io::Write;
@@ -711,9 +712,9 @@ pub struct FfmpegEncoder {
     /// caller (`Encoder::take_output_stream`): a pipe has one reader, which should be the in-memory buffer.
     output_stream: Option<std::process::ChildStdout>,
     video_tx: Option<SyncSender<VideoChunk>>,
-    audio_tx: Option<SyncSender<Vec<u8>>>,
+    audio_tx: Option<SyncSender<AudioChunk>>,
     /// The microphone's queue into its own pump thread; `None` without a second audio input.
-    mic_tx: Option<SyncSender<Vec<u8>>>,
+    mic_tx: Option<SyncSender<AudioChunk>>,
     video_writer: Option<WriterHandle>,
     audio_writer: Option<WriterHandle>,
     mic_writer: Option<WriterHandle>,
@@ -778,7 +779,7 @@ pub struct FfmpegEncoder {
     ///
     /// Kept across calls so a budget that expired before the words arrived does not discard the
     /// reader; a later report can collect what the child eventually writes.
-    stderr_drain: Option<mpsc::Receiver<String>>,
+    stderr_drain: Option<mpsc::Receiver<Vec<u8>>>,
 }
 
 impl FfmpegEncoder {
@@ -836,6 +837,39 @@ impl FfmpegEncoder {
     }
 
     pub fn spawn(bin: &FfmpegBinaries, cfg: &EncodeConfig) -> Result<Self> {
+        let (connected, ready) = mpsc::channel();
+        let mut encoder = Self::launch(bin, cfg, connected)?;
+        // ffmpeg timestamps video when it reads the pipe. Starting capture while
+        // the child is still loading puts the first frames in the pipe together
+        // and permanently shortens the video by the child's launch latency.
+        //
+        // The first input connects before reading a single sample (#78). Wait
+        // for its authenticated connection before capture starts, so neither the
+        // pipe nor the bounded video queue can fill during startup. The pump's
+        // connect deadline bounds this wait. Notice a failed child sooner.
+        if cfg.game_audio {
+            loop {
+                match ready.recv_timeout(CHILD_DEATH_POLL) {
+                    Ok(()) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) if encoder.child.try_wait()?.is_none() => {
+                        continue
+                    }
+                    Err(_) => {
+                        return Err(encoder.explain_dead_writer(anyhow::anyhow!(
+                            "ffmpeg did not open the game audio input"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(encoder)
+    }
+
+    fn launch(
+        bin: &FfmpegBinaries,
+        cfg: &EncodeConfig,
+        connected: mpsc::Sender<()>,
+    ) -> Result<Self> {
         // Refused before anything is created, as a configuration contradiction. An encoded bitstream
         // cannot be scaled here (scaling means decoding, the cost this variant removes), and silently
         // emitting the capture's size would give the wrong geometry with no explanation.
@@ -973,13 +1007,21 @@ impl FfmpegEncoder {
         // ffmpeg never opened is reported (the `audio_res` branch in `finish`).
         let (audio_tx, audio_writer) = match game_audio_input {
             Some(listener) => {
-                let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(AUDIO_QUEUE_BLOCKS);
+                let (tx, rx) = mpsc::sync_channel::<AudioChunk>(AUDIO_QUEUE_BLOCKS);
                 let abort = Arc::clone(&audio_abort);
                 let failure = Arc::clone(&writer_failure);
                 let writer = std::thread::Builder::new()
                     .name("ffmpeg-audio-in".into())
                     .spawn(move || {
-                        pump_audio(listener, rx, child_pid, GAME_AUDIO_LABEL, &abort, &failure)
+                        pump_audio(
+                            listener,
+                            rx,
+                            child_pid,
+                            GAME_AUDIO_LABEL,
+                            &abort,
+                            &failure,
+                            Some(connected),
+                        )
                     })
                     .context("spawning audio writer thread")?;
                 (Some(tx), Some(writer))
@@ -992,14 +1034,22 @@ impl FfmpegEncoder {
         // deadline, blocking-mode fix, drop policy), so the tracks share timing conventions.
         let (mic_tx, mic_writer, mic_port) = match mic {
             Some(listener) => {
-                let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(AUDIO_QUEUE_BLOCKS);
+                let (tx, rx) = mpsc::sync_channel::<AudioChunk>(AUDIO_QUEUE_BLOCKS);
                 let port = listener.port();
                 let abort = Arc::clone(&audio_abort);
                 let failure = Arc::clone(&writer_failure);
                 let writer = std::thread::Builder::new()
                     .name("ffmpeg-mic-in".into())
                     .spawn(move || {
-                        pump_audio(listener, rx, child_pid, MICROPHONE_LABEL, &abort, &failure)
+                        pump_audio(
+                            listener,
+                            rx,
+                            child_pid,
+                            MICROPHONE_LABEL,
+                            &abort,
+                            &failure,
+                            None,
+                        )
                     })
                     .context("spawning microphone writer thread")?;
                 (Some(tx), Some(writer), Some(port))
@@ -1045,10 +1095,24 @@ impl FfmpegEncoder {
     }
 }
 
+/// Keep missed PCM as a count. Allocating the entire gap on each retry makes
+/// memory use grow without bound while the child's input is stalled.
+struct AudioChunk {
+    silence_bytes: usize,
+    data: Vec<u8>,
+}
+
 /// Copy queued chunks into a sink until the sender half is dropped, then close it (EOF to ffmpeg).
-fn pump<W: Write>(rx: &mpsc::Receiver<Vec<u8>>, mut sink: W) -> std::io::Result<()> {
+fn pump<W: Write>(rx: &mpsc::Receiver<AudioChunk>, mut sink: W) -> std::io::Result<()> {
+    const SILENCE: [u8; 8192] = [0; 8192];
     for chunk in rx {
-        sink.write_all(&chunk)?;
+        let mut remaining = chunk.silence_bytes;
+        while remaining != 0 {
+            let count = remaining.min(SILENCE.len());
+            sink.write_all(&SILENCE[..count])?;
+            remaining -= count;
+        }
+        sink.write_all(&chunk.data)?;
     }
     sink.flush()
 }
@@ -1095,15 +1159,21 @@ fn pump_video<W: Write>(rx: mpsc::Receiver<VideoChunk>, mut sink: W) -> std::io:
 /// to report ([`FfmpegEncoder::explain_dead_writer`]).
 fn pump_audio(
     listener: AudioListener,
-    rx: mpsc::Receiver<Vec<u8>>,
+    rx: mpsc::Receiver<AudioChunk>,
     child_pid: u32,
     what: &str,
     abort: &AtomicBool,
     failure: &OnceLock<String>,
+    connected: Option<mpsc::Sender<()>>,
 ) -> std::io::Result<()> {
     let result = listener
         .accept_from(child_pid, AUDIO_CONNECT_TIMEOUT, abort, what)
-        .and_then(|stream| pump(&rx, stream));
+        .and_then(|stream| {
+            if let Some(ready) = &connected {
+                let _ = ready.send(());
+            }
+            pump(&rx, stream)
+        });
     if let Err(e) = &result {
         let _ = failure.set(format!("writing {what} to ffmpeg: {e}"));
     }
@@ -1560,7 +1630,7 @@ impl FfmpegEncoder {
         ))
     }
 
-    /// Everything ffmpeg wrote to stderr, but never waiting longer than `budget` for it.
+    /// The tail of ffmpeg's stderr, never waiting longer than `budget` for it.
     ///
     /// A plain `read_to_string` blocks until every write end of the pipe closes. A descendant that
     /// inherited the pipe and outlives a killed child keeps it open (a stand-in that forked a
@@ -1604,7 +1674,8 @@ impl FfmpegEncoder {
         // text arrives, and a poll loop cannot out-run a machine that is busy running the tests
         // that are busy starting the encoders.
         match rx.recv_timeout(budget) {
-            Ok(text) => {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
                 self.drained_stderr = Some(text.clone());
                 text
             }
@@ -1620,23 +1691,6 @@ impl FfmpegEncoder {
             }
         }
     }
-}
-
-/// Read ffmpeg's stderr on its own thread and hand back the channel the words arrive on.
-///
-/// The reader starts when the encoder is spawned, not when a report asks for the text. A report
-/// that has to wait for a *newly spawned* thread to be scheduled can lose ffmpeg's reason on a
-/// loaded machine — and the reason is the one thing the report exists to give.
-fn stderr_reader(stderr: std::process::ChildStderr) -> mpsc::Receiver<String> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        use std::io::Read;
-        let mut stderr = stderr;
-        let mut text = String::new();
-        let _ = stderr.read_to_string(&mut text);
-        let _ = tx.send(text);
-    });
-    rx
 }
 
 /// Whether a writer error is an audio thread's connect deadline. `accept_within` is the only
@@ -1685,28 +1739,23 @@ fn timed(audio: AudioBuffer) -> TimedAudio {
 /// bytes; the next block that fits is preceded by that much silence, which keeps the track on the
 /// timeline. If the queue is still full the debt grows instead, and nothing blocks.
 fn enqueue_audio(
-    tx: &SyncSender<Vec<u8>>,
+    tx: &SyncSender<AudioChunk>,
     data: Vec<u8>,
     dropped: &AtomicU64,
     owed: &mut usize,
     what: &str,
 ) -> Result<()> {
-    if *owed > 0 {
-        match tx.try_send(vec![0; *owed]) {
-            Ok(()) => *owed = 0,
-            Err(TrySendError::Full(_)) => {
-                dropped.fetch_add(1, Ordering::Relaxed);
-                *owed += data.len();
-                return Ok(());
-            }
-            Err(TrySendError::Disconnected(_)) => bail!("{what} writer thread has stopped"),
+    match tx.try_send(AudioChunk {
+        silence_bytes: *owed,
+        data,
+    }) {
+        Ok(()) => {
+            *owed = 0;
+            Ok(())
         }
-    }
-    match tx.try_send(data) {
-        Ok(()) => Ok(()),
-        Err(TrySendError::Full(data)) => {
+        Err(TrySendError::Full(chunk)) => {
             dropped.fetch_add(1, Ordering::Relaxed);
-            *owed += data.len();
+            *owed += chunk.data.len();
             Ok(())
         }
         Err(TrySendError::Disconnected(_)) => bail!("{what} writer thread has stopped"),
@@ -2634,6 +2683,28 @@ sleep 30;
         );
     }
 
+    /// Startup waits for exactly the game input. It has to be reachable
+    /// without any frame or audio sample, including when a bitstream probe blocks.
+    #[test]
+    fn every_recording_with_audio_opens_the_game_input_first() {
+        for codec in [crate::VideoCodec::H264, crate::VideoCodec::Hevc] {
+            for video in [VideoInput::RawPixels, VideoInput::EncodedBitstream] {
+                let mut cfg = args_cfg(30, 1_000);
+                cfg.codec = codec;
+                cfg.video = video;
+                for output in [EncodeOutput::Segmented, EncodeOutput::FragmentedStream] {
+                    cfg.output = output;
+                    for mic in [None, Some("mic")] {
+                        cfg.mic_audio = mic.map(|_| crate::MicAudioSpec::default());
+                        let args = ffmpeg_args(&cfg, "game", mic);
+                        let first = args.windows(2).find(|pair| pair[0] == "-i").unwrap();
+                        assert_eq!(first[1], "game", "{args:?}");
+                    }
+                }
+            }
+        }
+    }
+
     /// The audio input is declared before the video one, and the mapping says which input each
     /// track came from.
     ///
@@ -2820,7 +2891,7 @@ sleep 30;
 
     #[test]
     fn dropped_audio_is_replaced_by_silence_once_the_queue_has_room() {
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        let (tx, rx) = mpsc::sync_channel::<AudioChunk>(1);
         let dropped = AtomicU64::new(0);
         let mut owed = 0usize;
 
@@ -2829,17 +2900,38 @@ sleep 30;
         enqueue_audio(&tx, vec![3; 8], &dropped, &mut owed, "audio").unwrap();
         assert_eq!((dropped.load(Ordering::Relaxed), owed), (2, 12));
 
-        assert_eq!(rx.try_recv().unwrap(), vec![1; 4]);
-        // Room again: the debt goes first (silence), and the block that follows waits its turn.
+        let first = rx.try_recv().unwrap();
+        assert_eq!((first.silence_bytes, first.data), (0, vec![1; 4]));
+        // A single free slot fits both the silence and the next block.
         enqueue_audio(&tx, vec![4; 4], &dropped, &mut owed, "audio").unwrap();
-        assert_eq!(
-            owed, 4,
-            "the new block did not fit behind the silence, so it is owed too"
-        );
-        assert_eq!(rx.try_recv().unwrap(), vec![0; 12]);
-        enqueue_audio(&tx, vec![5; 4], &dropped, &mut owed, "audio").unwrap();
-        assert_eq!(rx.try_recv().unwrap(), vec![0; 4]);
-        assert_eq!(owed, 4, "the silence took the slot again");
+        assert_eq!((dropped.load(Ordering::Relaxed), owed), (2, 0));
+        drop(tx);
+        let mut output = Vec::new();
+        pump(&rx, &mut output).unwrap();
+        assert_eq!(output, [vec![0; 12], vec![4; 4]].concat());
+    }
+
+    #[test]
+    fn a_long_audio_stall_is_paid_in_bounded_writes() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut owed = 20_000;
+        enqueue_audio(&tx, vec![7; 4], &AtomicU64::new(0), &mut owed, "audio").unwrap();
+        drop(tx);
+
+        struct LimitedSink(Vec<u8>);
+        impl Write for LimitedSink {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                assert!(data.len() <= 8192);
+                self.0.write(data)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut sink = LimitedSink(Vec::new());
+        pump(&rx, &mut sink).unwrap();
+        assert_eq!(sink.0, [vec![0; 20_000], vec![7; 4]].concat());
     }
 
     #[test]
@@ -2909,21 +3001,35 @@ sleep 30;
     #[test]
     fn a_stopped_audio_pump_records_why_before_its_queue_closes() {
         let listener = AudioListener::bind(GAME_AUDIO_LABEL).unwrap();
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        let (tx, rx) = mpsc::sync_channel::<AudioChunk>(1);
         let failure = Arc::new(OnceLock::new());
         // Already set: the pump gives up at once instead of waiting out the connect deadline.
         let abort = Arc::new(AtomicBool::new(true));
         let pump = {
             let failure = Arc::clone(&failure);
             std::thread::spawn(move || {
-                pump_audio(listener, rx, u32::MAX, GAME_AUDIO_LABEL, &abort, &failure)
+                pump_audio(
+                    listener,
+                    rx,
+                    u32::MAX,
+                    GAME_AUDIO_LABEL,
+                    &abort,
+                    &failure,
+                    None,
+                )
             })
         };
 
         // The first send that finds the queue closed is the moment a submit reports the failure,
         // so the reason must already be there.
         let give_up = Instant::now() + Duration::from_secs(20);
-        while !matches!(tx.try_send(Vec::new()), Err(TrySendError::Disconnected(_))) {
+        while !matches!(
+            tx.try_send(AudioChunk {
+                silence_bytes: 0,
+                data: Vec::new()
+            }),
+            Err(TrySendError::Disconnected(_))
+        ) {
             assert!(Instant::now() < give_up, "the pump never stopped");
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -3085,7 +3191,8 @@ sleep 30;
             dir.path().to_path_buf(),
             1_000,
         );
-        let mut encoder = FfmpegEncoder::spawn(&bin, &cfg).expect("spawn");
+        // This stand-in never dials, so exercise the child before the startup handshake.
+        let mut encoder = FfmpegEncoder::launch(&bin, &cfg, mpsc::channel().0).expect("launch");
 
         let early = encoder.drain_stderr(Duration::from_millis(50));
         assert_eq!(early, "", "a budget that expired reports nothing yet");
@@ -3136,7 +3243,8 @@ sleep 30;
             dir.path().to_path_buf(),
             1_000,
         );
-        let mut encoder = FfmpegEncoder::spawn(&bin, &cfg).expect("spawn");
+        // This stand-in never dials, so exercise the child before the startup handshake.
+        let mut encoder = FfmpegEncoder::launch(&bin, &cfg, mpsc::channel().0).expect("launch");
 
         let ceiling = AUDIO_CONNECT_TIMEOUT + SHUTDOWN_BUDGET + Duration::from_secs(5);
         let started = Instant::now();
@@ -3392,8 +3500,17 @@ sleep 30;
             dir.path().to_path_buf(),
             1_000,
         );
-        // Spawning succeeds: the child starts and then fails, like an encoder that cannot initialise.
-        let mut encoder = FfmpegEncoder::spawn(&bin, &cfg).unwrap();
+        // Public startup reports a child that exited before its audio connection.
+        let err = FfmpegEncoder::spawn(&bin, &cfg)
+            .err()
+            .expect("the child exited");
+        assert!(
+            err.to_string().contains("DLL amfrt64.dll failed to open"),
+            "{err:#}"
+        );
+
+        // Exercise the underlying writer too, as if the child failed only after startup.
+        let mut encoder = FfmpegEncoder::launch(&bin, &cfg, mpsc::channel().0).unwrap();
 
         // The channel only disconnects once the pump thread tries to write into the dead child, so
         // submit until that happens; each attempt is an independent frame.

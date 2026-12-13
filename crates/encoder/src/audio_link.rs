@@ -28,6 +28,7 @@
 //! the Unix socket has no network presence at all (`crates/events/tests/no_egress.rs`).
 
 use std::io::{self, Write};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -123,49 +124,52 @@ impl AudioListener {
         what: &str,
     ) -> io::Result<AudioStream> {
         let deadline = Instant::now() + timeout;
-        let mut refused: Vec<String> = Vec::new();
+        let mut refused = 0u64;
+        let mut last = String::new();
         loop {
             if abort.load(Ordering::Acquire) {
                 return Err(io::Error::new(
                     io::ErrorKind::ConnectionAborted,
                     format!(
                         "the {what} input was abandoned because ffmpeg had already ended{}",
-                        describe_refusals(&refused)
+                        describe_refusals(refused, &last)
                     ),
                 ));
             }
-            match self.imp.poll(expected_pid, what)? {
-                Poll::Accepted(stream) => return Ok(stream),
-                Poll::Refused(why) => {
-                    tracing::warn!("refused a connection to the {what} input: {why}");
-                    refused.push(why);
-                    // Straight back to accept: more may be queued behind it.
-                    continue;
-                }
-                Poll::Idle => {}
-            }
+            // A stream of rejected connections must not postpone the deadline.
             if Instant::now() >= deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
                         "ffmpeg never connected to the {what} input on {} within {timeout:?}{}",
                         self.imp.url(),
-                        describe_refusals(&refused)
+                        describe_refusals(refused, &last)
                     ),
                 ));
             }
-            std::thread::sleep(POLL);
+            match self.imp.poll(expected_pid, what)? {
+                Poll::Accepted(stream) => return Ok(stream),
+                Poll::Refused(why) => {
+                    // Bound both the log volume and the diagnostic retained in memory.
+                    if refused == 0 {
+                        tracing::warn!("refused a connection to the {what} input: {why}");
+                    }
+                    refused += 1;
+                    last = why;
+                }
+                Poll::Idle => {
+                    std::thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())))
+                }
+            }
         }
     }
 }
 
-fn describe_refusals(refused: &[String]) -> String {
-    match refused.len() {
-        0 => String::new(),
-        n => format!(
-            "; {n} connection(s) from other processes were refused (last: {})",
-            refused[n - 1]
-        ),
+fn describe_refusals(count: u64, last: &str) -> String {
+    if count == 0 {
+        String::new()
+    } else {
+        format!("; {count} connection(s) from other processes were refused (last: {last})")
     }
 }
 
@@ -176,8 +180,8 @@ fn describe_refusals(refused: &[String]) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(windows), allow(dead_code))]
 struct TcpRow {
-    local_port: u16,
-    remote_port: u16,
+    local: SocketAddrV4,
+    remote: SocketAddrV4,
     owning_pid: u32,
 }
 
@@ -194,9 +198,17 @@ fn rows_from_table(words: &[u32]) -> Vec<TcpRow> {
         .0
         .iter()
         .take(count as usize)
+        // MIB_TCP_STATE_ESTAB. A stale connection must not authenticate a peer.
+        .filter(|row| row[0] == 5)
         .map(|row| TcpRow {
-            local_port: u16::from_be((row[2] & 0xFFFF) as u16),
-            remote_port: u16::from_be((row[4] & 0xFFFF) as u16),
+            local: SocketAddrV4::new(
+                Ipv4Addr::from(row[1].to_ne_bytes()),
+                u16::from_be(row[2] as u16),
+            ),
+            remote: SocketAddrV4::new(
+                Ipv4Addr::from(row[3].to_ne_bytes()),
+                u16::from_be(row[4] as u16),
+            ),
             owning_pid: row[5],
         })
         .collect()
@@ -204,14 +216,13 @@ fn rows_from_table(words: &[u32]) -> Vec<TcpRow> {
 
 /// The process that owns the client end of a loopback connection.
 ///
-/// A connection between two sockets on one host is two rows, one per end. The client's end is the
-/// row whose local port is the port the connection came *from* and whose remote port is the
-/// listener's, which is how the dialer is told apart from the accepted socket (whose local port
-/// is the listener's) and from every unrelated connection that happens to share a port.
+/// Match both IP addresses and both ports. Other connections can share a pair
+/// of ports, and the same connection also has a row in the opposite direction.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn client_owner(rows: &[TcpRow], client_port: u16, listener_port: u16) -> Option<u32> {
+fn client_owner(rows: &[TcpRow], client: SocketAddrV4, listener_port: u16) -> Option<u32> {
+    let listener = SocketAddrV4::new(Ipv4Addr::LOCALHOST, listener_port);
     rows.iter()
-        .find(|row| row.local_port == client_port && row.remote_port == listener_port)
+        .find(|row| row.local == client && row.remote == listener)
         .map(|row| row.owning_pid)
 }
 
@@ -305,8 +316,11 @@ mod imp {
     /// The row for a connection that was accepted a moment ago is there, but the table is a
     /// snapshot, so a miss is retried briefly before it is called a failure.
     fn owner_of_client(client: SocketAddr, listener_port: u16) -> io::Result<u32> {
+        let SocketAddr::V4(client) = client else {
+            return Err(io::Error::other("expected an IPv4 peer"));
+        };
         for attempt in 0..5 {
-            if let Some(pid) = client_owner(&tcp_rows()?, client.port(), listener_port) {
+            if let Some(pid) = client_owner(&tcp_rows()?, client, listener_port) {
                 return Ok(pid);
             }
             if attempt < 4 {
@@ -582,11 +596,13 @@ mod tests {
         assert_eq!(
             rows_from_table(&table),
             vec![TcpRow {
-                local_port: 80,
-                remote_port: 0x1234,
+                local: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 80),
+                remote: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0x1234),
                 owning_pid: 4242
             }]
         );
+        // TIME_WAIT no longer identifies a live peer.
+        assert!(rows_from_table(&words(&[[11, 0, 0x5000, 0, 0x3412, 7]])).is_empty());
         // An entry count larger than the words present is not read past the end.
         let mut short = words(&[[5, 0, 0x5000, 0, 0x3412, 7]]);
         short[0] = 9;
@@ -600,28 +616,50 @@ mod tests {
     /// authenticate everyone.
     #[test]
     fn the_client_end_is_told_from_the_accepted_end_and_from_strangers() {
+        let client = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40000);
+        let listener = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5000);
+        let other_ip = Ipv4Addr::new(127, 0, 0, 2);
         let rows = [
-            // The accepted end: local is the listener's port, owned by us.
             TcpRow {
-                local_port: 5000,
-                remote_port: 40000,
+                local: listener,
+                remote: client,
                 owning_pid: 1,
             },
-            // The dialer's end.
             TcpRow {
-                local_port: 40000,
-                remote_port: 5000,
+                local: SocketAddrV4::new(other_ip, 40000),
+                remote: listener,
+                owning_pid: 2,
+            },
+            TcpRow {
+                local: client,
+                remote: SocketAddrV4::new(other_ip, 5000),
+                owning_pid: 3,
+            },
+            TcpRow {
+                local: client,
+                remote: listener,
                 owning_pid: 99,
             },
-            // An unrelated connection on the same local port number.
-            TcpRow {
-                local_port: 40000,
-                remote_port: 443,
-                owning_pid: 7,
-            },
         ];
-        assert_eq!(client_owner(&rows, 40000, 5000), Some(99));
-        assert_eq!(client_owner(&rows, 40001, 5000), None);
+        assert_eq!(client_owner(&rows, client, 5000), Some(99));
+        assert_eq!(client_owner(&rows, client, 5001), None);
+        assert_eq!(client_owner(&rows[..3], client, 5000), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_expired_deadline_applies_even_with_a_peer_waiting() {
+        let listener = AudioListener::bind("audio").unwrap();
+        let url = listener.url();
+        let _client =
+            std::os::unix::net::UnixStream::connect(url.strip_prefix("unix:").unwrap()).unwrap();
+        let outcome = listener.accept_from(
+            std::process::id(),
+            Duration::ZERO,
+            &AtomicBool::new(false),
+            "audio",
+        );
+        assert!(matches!(outcome, Err(e) if e.kind() == io::ErrorKind::TimedOut));
     }
 
     fn ffmpeg_available() -> bool {

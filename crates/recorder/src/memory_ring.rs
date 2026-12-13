@@ -34,7 +34,7 @@ const READ_CHUNK: usize = 256 * 1024;
 
 /// The file a session recorded off the ring's stream is written to, inside the session directory.
 /// Fragmented MP4 as the encoder produced it; [`crate::session::finalise_part`] makes it an ordinary file.
-pub const SESSION_PART: &str = "recording.part";
+pub use replayed_store::roots::SESSION_PART;
 
 /// Bytes the session writer may be behind by before the file is given up on: 64MiB of RAM at worst.
 ///
@@ -301,8 +301,7 @@ impl MemoryRing {
         }
     }
 
-    /// Why the saved session's file stopped growing before the recording ended, if it did. Only
-    /// meaningful after [`MemoryRing::join`].
+    /// Why the saved session's file stopped growing, as soon as the writer or its feed fails.
     pub fn session_file_failure(&self) -> Option<String> {
         self.sink_failure
             .as_ref()

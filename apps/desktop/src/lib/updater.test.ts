@@ -6,66 +6,60 @@
  * the window opens, so "the module is loaded" and "a request was made" are two different
  * things, and the first must never imply the second. The first test below is that claim.
  *
- * The rest of the file is about the mapping: the plugin's `Update` resource becomes
+ * The rest of the file is about the mapping: the shell's update resource becomes
  * something the panel can show, and the download events become progress the panel can
  * report.
  */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('@tauri-apps/plugin-updater', () => ({
-  check: vi.fn(),
-}));
-vi.mock('@tauri-apps/api/core', () => ({
+vi.mock('@tauri-apps/api/core', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@tauri-apps/api/core')>(),
+  Channel: class {},
   invoke: vi.fn(),
   convertFileSrc: vi.fn(),
 }));
 
-import { invoke } from '@tauri-apps/api/core';
-import { check } from '@tauri-apps/plugin-updater';
-import type { Update } from '@tauri-apps/plugin-updater';
+import { invoke, Resource } from '@tauri-apps/api/core';
+import type { CheckedUpdate } from './ipc';
 import { checkForUpdate, formatUpdateDate, prepareToInstall } from './updater';
 
-const mockedCheck = vi.mocked(check);
+const close = vi.spyOn(Resource.prototype, 'close').mockResolvedValue(undefined);
 const mockedInvoke = vi.mocked(invoke);
+const callsAtImport = mockedInvoke.mock.calls.length;
 
-/** The plugin's `Update` resource, as the plugin would hand it over. */
-function fakeUpdate(overrides: Record<string, unknown> = {}): Update {
+/** What the shell hands to the page after checking the release. */
+function fakeUpdate(overrides: Partial<CheckedUpdate> = {}): CheckedUpdate {
   return {
     rid: 1,
-    currentVersion: '0.2.0',
+    current_version: '0.2.0',
     version: '0.3.0',
     date: '2026-10-20T10:00:00Z',
-    body: 'A new release.',
-    rawJson: {},
-    available: true,
-    download: vi.fn(),
-    install: vi.fn(),
-    downloadAndInstall: vi.fn(async () => {}),
-    close: vi.fn(async () => {}),
+    notes: 'A new release.',
     ...overrides,
-  } as unknown as Update;
+  };
 }
 
 beforeEach(() => {
-  mockedCheck.mockReset();
+  close.mockClear();
+  mockedInvoke.mockReset();
 });
 
 describe('the updater module', () => {
   it('asks nothing until it is asked', () => {
     // The module is imported when the window opens. Importing it must not be a request:
     // there is no startup check, no polling and no background task.
-    expect(mockedCheck).not.toHaveBeenCalled();
+    expect(callsAtImport).toBe(0);
   });
 
   it('reports no update when the endpoint has nothing newer', async () => {
-    mockedCheck.mockResolvedValue(null);
+    mockedInvoke.mockResolvedValueOnce(null);
     expect(await checkForUpdate()).toBeNull();
-    expect(mockedCheck).toHaveBeenCalledTimes(1);
+    expect(mockedInvoke).toHaveBeenCalledExactlyOnceWith('check_update');
   });
 
   it('reports the release the endpoint announced', async () => {
-    mockedCheck.mockResolvedValue(fakeUpdate());
+    mockedInvoke.mockResolvedValueOnce(fakeUpdate());
     const offer = await checkForUpdate();
 
     expect(offer?.version).toBe('0.3.0');
@@ -75,7 +69,7 @@ describe('the updater module', () => {
   });
 
   it('copes with a release that carries neither notes nor a date', async () => {
-    mockedCheck.mockResolvedValue(fakeUpdate({ body: undefined, date: undefined }));
+    mockedInvoke.mockResolvedValueOnce(fakeUpdate({ notes: null, date: null }));
     const offer = await checkForUpdate();
 
     // Empty, not "undefined": the panel shows these, and a panel that says "undefined" is
@@ -85,21 +79,19 @@ describe('the updater module', () => {
   });
 
   it('reports the download as it goes, and installs when the bytes are there', async () => {
-    const update = fakeUpdate({
-      downloadAndInstall: vi.fn(async (onEvent?: (event: unknown) => void) => {
-        onEvent?.({ event: 'Started', data: { contentLength: 2048 } });
-        onEvent?.({ event: 'Progress', data: { chunkLength: 1024 } });
-        onEvent?.({ event: 'Progress', data: { chunkLength: 1024 } });
-        onEvent?.({ event: 'Finished' });
-      }),
+    const update = fakeUpdate();
+    mockedInvoke.mockResolvedValueOnce(update);
+    mockedInvoke.mockImplementationOnce(async (_cmd, args) => {
+      const { progress } = args as { progress: { onmessage(data: [number, number]): void } };
+      progress.onmessage([1024, 2048]);
+      progress.onmessage([2048, 2048]);
     });
-    mockedCheck.mockResolvedValue(update);
     const offer = await checkForUpdate();
 
     const progress: [number, number | null][] = [];
     await offer!.install((downloaded, total) => progress.push([downloaded, total]));
 
-    expect(update.downloadAndInstall).toHaveBeenCalledTimes(1);
+    expect(mockedInvoke).toHaveBeenCalledWith('install_update', { rid: 1, progress: expect.anything() });
     expect(progress).toEqual([
       [1024, 2048],
       [2048, 2048],
@@ -108,12 +100,13 @@ describe('the updater module', () => {
 
   it('lets the update go, so the Rust side releases what it was holding', async () => {
     const update = fakeUpdate();
-    mockedCheck.mockResolvedValue(update);
+    mockedInvoke.mockResolvedValueOnce(update);
     const offer = await checkForUpdate();
 
     await offer!.discard();
 
-    expect(update.close).toHaveBeenCalledTimes(1);
+    expect(close).toHaveBeenCalledOnce();
+    expect(close.mock.contexts[0]).toHaveProperty('rid', update.rid);
   });
 });
 

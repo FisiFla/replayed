@@ -114,22 +114,11 @@ impl Fixture {
     /// The wall start and media epoch are deliberately different and far apart, which is the reason
     /// the column exists; equal values could not tell the two clocks apart.
     ///
-    /// The segments and the recorded file live in different directories, as in the real layout (the
-    /// recorder's `session_file_for_dir` writes the concatenation into a sessions output directory).
+    /// The recording sits beside the directory of segments, as in `session_file_for_dir`.
     pub(crate) fn add_finished_session(&self, seconds: u32, media_epoch_ms: i64) -> (i64, PathBuf) {
-        // Inside the same temporary root the fixture owns; `AppPaths` does not publish the app-data
-        // directory itself.
-        let root = self
-            .paths
-            .clips_dir
-            .parent()
-            .expect("the clips directory has a parent")
-            .to_path_buf();
-        let scratch_dir = root.join("sessions").join("session-1");
-        let out_dir = root.join("sessions-out");
+        let scratch_dir = self.paths.sessions_dir.join("session-1");
         std::fs::create_dir_all(&scratch_dir).unwrap();
-        std::fs::create_dir_all(&out_dir).unwrap();
-        let final_path = out_dir.join("session-1.mp4");
+        let final_path = self.paths.sessions_dir.join("session-1.mp4");
         write_test_video(&self.bins, &final_path, seconds);
 
         let id = self

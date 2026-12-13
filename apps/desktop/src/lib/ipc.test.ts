@@ -21,10 +21,11 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
-import { errorCode, errorMessage, isCommandError, prepareForUpdate, tauriIpc } from './ipc';
+import { checkUpdate, errorCode, errorMessage, isCommandError, installUpdate, prepareForUpdate, tauriIpc } from './ipc';
 import type { EncoderSettings } from './ipc';
 
 const mockedInvoke = vi.mocked(invoke);
+const progress = {} as Parameters<typeof installUpdate>[1];
 const mockedConvert = vi.mocked(convertFileSrc);
 
 const LIB_RS = readFileSync(new URL('../../src-tauri/src/lib.rs', import.meta.url), 'utf8');
@@ -61,7 +62,7 @@ function rustParameters(command: string): string[] {
   // named `commands`.
   return [...body.matchAll(/(\w+)\s*:(?!:)/g)]
     .map((match) => match[1] ?? '')
-    .filter((name) => name !== 'state' && name !== 'app' && name !== 'window');
+    .filter((name) => name !== 'state' && name !== 'app' && name !== 'window' && name !== 'webview');
 }
 
 /** Run one IPC call and return the first argument `invoke` was handed. */
@@ -184,6 +185,8 @@ describe('the command names', () => {
       await wireName(() => tauriIpc.captureDisplays()),
       await wireName(() => tauriIpc.copyDiagnostics()),
       await wireName(() => prepareForUpdate(false)),
+      await wireName(checkUpdate),
+      await wireName(() => installUpdate(1, progress)),
     ];
 
     expect([...reached].sort()).toEqual([...registeredCommands()].sort());
@@ -210,13 +213,16 @@ describe('the argument keys', () => {
     });
   });
 
-  it('sends the whole encoder settings table under one key', async () => {
+  it('sends a complete restore or only the edited encoder settings under one key', async () => {
     // `update_encoder_settings` takes one argument — the settings object — and the object
     // keeps its snake_case keys: the backend reads it into a Rust struct whose fields are
     // named the same way, so `bitrate_kbps` must not travel as `bitrateKbps`.
     const args = await wireArgs(() => tauriIpc.updateEncoderSettings(ENCODER_SETTINGS));
     expect(Object.keys(args)).toEqual(['settings']);
     expect(args.settings).toEqual(ENCODER_SETTINGS);
+    expect(await wireArgs(() => tauriIpc.updateEncoderSettings({ zero_copy: null }))).toEqual({
+      settings: { zero_copy: null },
+    });
   });
 
   it('sends exactly the parameters each Rust command declares', async () => {
@@ -252,6 +258,8 @@ describe('the argument keys', () => {
       ),
       capture_displays: await wireArgs(() => tauriIpc.captureDisplays()),
       prepare_for_update: await wireArgs(() => prepareForUpdate(true)),
+      check_update: await wireArgs(checkUpdate),
+      install_update: await wireArgs(() => installUpdate(1, progress)),
     };
 
     for (const [command, args] of Object.entries(sent)) {

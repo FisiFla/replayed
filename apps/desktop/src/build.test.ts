@@ -14,11 +14,21 @@ describe('production build', () => {
   let assets: string[] = [];
 
   beforeAll(async () => {
-    await build({ logLevel: 'silent', build: { outDir, emptyOutDir: true, sourcemap: false } });
+    await build({ logLevel: 'silent', build: { outDir, emptyOutDir: true } });
     assets = readdirSync(join(outDir, 'assets'));
   }, 60_000);
 
   afterAll(() => rmSync(outDir, { recursive: true, force: true }));
+
+  it('ships neither the screenshot IPC override nor source maps', () => {
+    const scripts = assets.filter((name) => name.endsWith('.js'));
+    expect(scripts.length).toBeGreaterThan(0);
+    for (const name of scripts) {
+      const code = readFileSync(join(outDir, 'assets', name), 'utf8');
+      expect(code.match(/__replayedClipSource|test-clip-source|sourceMappingURL/g) ?? []).toEqual([]);
+    }
+    expect(assets.filter((name) => name.endsWith('.map'))).toEqual([]);
+  });
 
   it('references no remote URL from any stylesheet', () => {
     const css = assets.filter((name) => name.endsWith('.css'));

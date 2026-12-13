@@ -28,7 +28,7 @@ use replayed_replay::ledger::{Segment, SegmentLedger};
 use replayed_replay::scanner::{self, newly_complete, next_segment_number};
 use replayed_replay::splice::ClipMetadata;
 use replayed_replay::window;
-use replayed_store::{Session, Store, SESSION_MODE_SESSION};
+use replayed_store::{LibraryRoots, Session, Store, SESSION_MODE_SESSION};
 use std::path::{Path, PathBuf};
 
 /// Attempts at claiming a unique session directory name before giving up.
@@ -54,9 +54,6 @@ pub struct SessionRing {
     pre_ms: u64,
     /// Media time kept after a trigger (the engine's `buffer.post_seconds`).
     post_ms: u64,
-    /// Whether the encoder has a microphone input. With a second audio track the splicer's plain
-    /// `-c copy` concat would drop it, so clips use the map-preserving concat (`-map 0`; see `finalise`).
-    microphone: bool,
 }
 
 impl SessionRing {
@@ -69,7 +66,6 @@ impl SessionRing {
         bin: &FfmpegBinaries,
         dir: &Path,
         cfg: &replayed_replay::buffer::BufferConfig,
-        microphone: bool,
         encoder: String,
     ) -> Result<Self> {
         std::fs::create_dir_all(dir)
@@ -85,7 +81,6 @@ impl SessionRing {
             segment_ms: cfg.segment_ms,
             pre_ms: cfg.pre_ms,
             post_ms: cfg.post_ms,
-            microphone,
             origin_ms: 0,
             encoder,
         })
@@ -255,10 +250,7 @@ impl SessionRing {
                 pre_ms
             );
         }
-        Ok(crate::ClipSource::Segments {
-            window: win,
-            multitrack: self.microphone,
-        })
+        Ok(crate::ClipSource::Segments { window: win })
     }
 }
 
@@ -295,25 +287,24 @@ fn observed_seqs(dir: &Path) -> Result<Vec<u64>> {
 /// Built from the directory, not a saved index, so footage is findable after a crash. Zero-byte
 /// files are skipped: ffmpeg creates the next segment's file before writing into it.
 pub fn segments_on_disk(dir: &Path, segment_ms: u64) -> Result<Vec<Segment>> {
-    if !dir.is_dir() {
-        return Ok(Vec::new());
-    }
-    let mut segments: Vec<Segment> = observed_seqs(dir)?
-        .into_iter()
-        .map(|seq| {
-            let file = dir.join(format!("seg-{seq:06}.mp4"));
-            Segment {
+    let mut segments = Vec::new();
+    for seq in observed_seqs(dir)? {
+        let file = dir.join(format!("seg-{seq:06}.mp4"));
+        let meta = std::fs::symlink_metadata(&file)
+            .with_context(|| format!("reading {}", file.display()))?;
+        if !meta.is_file() {
+            bail!("{} is not a regular segment file", file.display());
+        }
+        if meta.len() > 0 {
+            segments.push(Segment {
                 seq,
                 file,
                 start_ms: seq.saturating_mul(segment_ms),
                 duration_ms: segment_ms,
-                bytes: std::fs::metadata(dir.join(format!("seg-{seq:06}.mp4")))
-                    .map(|m| m.len())
-                    .unwrap_or(0),
-            }
-        })
-        .filter(|segment| segment.bytes > 0)
-        .collect();
+                bytes: meta.len(),
+            });
+        }
+    }
     segments.sort_by_key(|s| s.seq);
     Ok(segments)
 }
@@ -325,7 +316,7 @@ pub fn segments_on_disk(dir: &Path, segment_ms: u64) -> Result<Vec<Segment>> {
 /// cannot mix their segments into one session file. A name whose finished file
 /// ([`session_file_for_dir`]) is already there is skipped too: the directory of a session that
 /// finalised within the same second is gone, so creation alone would hand its name out again and the
-/// second run's concatenation would overwrite the first run's file while its row still named it.
+/// second run's concatenation would collide with the first run's file while its row still named it.
 pub fn create_session_dir(sessions_dir: &Path, started_at_ms: i64) -> Result<PathBuf> {
     std::fs::create_dir_all(sessions_dir)
         .with_context(|| format!("creating {}", sessions_dir.display()))?;
@@ -362,8 +353,7 @@ pub fn create_session_dir(sessions_dir: &Path, started_at_ms: i64) -> Result<Pat
 /// Derived from the session's directory, which is already unique ([`create_session_dir`] claims
 /// it), not from its start second: two runs that started in the same second used to compute the
 /// same file name and the second finalise overwrote the first. It is still stable across a recovery
-/// retry (the directory name does not change), so a retry rewrites the same path rather than leaving
-/// a second file beside a partial one.
+/// retry when the destination is free. Recovery never overwrites an existing file.
 pub fn session_file_for_dir(session_dir: &Path) -> PathBuf {
     let name = session_dir
         .file_name()
@@ -425,61 +415,20 @@ pub fn finalise(
     // re-name, since a `-c copy` concat loses the encoder's per-stream names.
     let layout = edit::check_concat_layout(bin, &files)?;
 
-    let list = out.with_extension("concat.txt");
-    let total_bytes = edit::write_concat_list(&files, &list)?;
-    // The list is scratch whether the copy works out or not.
-    let concat = edit::concat_lossless_sized(bin, &list, out, total_bytes, layout.audio_count());
-    let _ = std::fs::remove_file(&list);
-    if let Err(e) = concat {
-        // A partial file is not a session and occupies the space the retry needs.
-        let _ = std::fs::remove_file(out);
-        return Err(e).with_context(|| {
+    write_session(bin, out, encoder, &layout, multitrack, || {
+        let list = out.with_extension("concat.txt");
+        std::fs::File::create_new(&list).with_context(|| format!("claiming {}", list.display()))?;
+        let concat = edit::write_concat_list(&files, &list).and_then(|total_bytes| {
+            edit::concat_lossless_sized(bin, &list, out, total_bytes, layout.audio_count())
+        });
+        let _ = std::fs::remove_file(&list);
+        concat.with_context(|| {
             format!(
                 "concatenating {} segment(s) into {}",
                 segments.len(),
                 out.display()
             )
-        });
-    }
-
-    let info = MediaInfo::probe(bin, out)
-        .with_context(|| format!("probing the concatenated session {}", out.display()))?;
-    // Durable before the caller removes the segments: they are the only other copy.
-    sync_output(out)?;
-    if info.video.is_none() {
-        tracing::warn!(
-            "{} has no video stream: the concatenation produced a file ffprobe cannot see \
-             a picture in",
-            out.display()
-        );
-    }
-    // The microphone safety net: `-map 0` keeps the second track, and a file that lost it looks like
-    // one that never had it, so count the audio streams.
-    if multitrack {
-        match audio_stream_count(bin, out) {
-            Some(count) if count < 2 => tracing::warn!(
-                "{} has {count} audio stream(s) but this session recorded a microphone: the \
-                 microphone track is missing from the session file (the segments under the \
-                 session directory still have both tracks)",
-                out.display()
-            ),
-            Some(count) => tracing::info!(
-                "session {} carries {count} audio tracks (game audio + microphone)",
-                out.display()
-            ),
-            None => tracing::warn!(
-                "could not count the audio streams of {}: whether the microphone track \
-                 survived the concatenation is unverified for this session",
-                out.display()
-            ),
-        }
-    }
-
-    Ok(ClipMetadata {
-        path: out.to_path_buf(),
-        duration_ms: info.duration_ms,
-        size_bytes: info.size_bytes,
-        encoder: encoder.to_string(),
+        })
     })
 }
 
@@ -497,68 +446,64 @@ pub fn finalise_part(
     encoder: &str,
     multitrack: bool,
 ) -> Result<Option<ClipMetadata>> {
-    if part.metadata().map(|m| m.len()).unwrap_or(0) == 0 {
+    let meta = match std::fs::symlink_metadata(part) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("reading {}", part.display())),
+    };
+    if !meta.is_file() {
+        bail!("{} is not a regular recording file", part.display());
+    }
+    if meta.len() == 0 {
         return Ok(None);
     }
-    let audio = audio_stream_count(bin, part);
-    if let Err(e) = edit::remux_file_lossless_titled(bin, part, out, audio.unwrap_or(1)) {
-        // A partial file is not a session and occupies the space the retry needs.
-        let _ = std::fs::remove_file(out);
-        return Err(e)
-            .with_context(|| format!("remuxing {} into {}", part.display(), out.display()));
-    }
-    let info = MediaInfo::probe(bin, out)
-        .with_context(|| format!("probing the saved session {}", out.display()))?;
-    // Durable before the caller removes the part: it is the only other copy.
-    sync_output(out)?;
-    if info.video.is_none() {
-        tracing::warn!(
-            "{} has no video stream: the remux produced a file ffprobe cannot see a picture in",
-            out.display()
-        );
-    }
-    if multitrack && audio.is_some_and(|count| count < 2) {
-        tracing::warn!(
-            "{} has fewer than two audio streams but this session recorded a microphone",
-            out.display()
-        );
-    }
-    Ok(Some(ClipMetadata {
-        path: out.to_path_buf(),
-        duration_ms: info.duration_ms,
-        size_bytes: info.size_bytes,
-        encoder: encoder.to_string(),
-    }))
+    let layout = replayed_media::stream_layout(bin, part)?;
+    write_session(bin, out, encoder, &layout, multitrack, || {
+        edit::remux_file_lossless_titled(bin, part, out, layout.audio_count())
+            .with_context(|| format!("remuxing {} into {}", part.display(), out.display()))
+    })
+    .map(Some)
 }
 
-/// How many audio streams `path` carries, or `None` when ffprobe cannot say.
-///
-/// A second probe because [`MediaInfo`] reports only the first video and first audio stream and
-/// cannot tell whether the microphone survived.
-fn audio_stream_count(bin: &FfmpegBinaries, path: &Path) -> Option<usize> {
-    let output = replayed_media::sidecar_command(&bin.ffprobe)
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "a",
-            "-show_entries",
-            "stream=index",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(path)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+/// Claim the destination before invoking ffmpeg with overwrite enabled. Neither an unplayable
+/// output nor a dropped track may cost the recording its only source copy.
+fn write_session(
+    bin: &FfmpegBinaries,
+    out: &Path,
+    encoder: &str,
+    layout: &replayed_media::StreamLayout,
+    multitrack: bool,
+    write: impl FnOnce() -> Result<()>,
+) -> Result<ClipMetadata> {
+    if layout.video_count() != 1 || (multitrack && layout.audio_count() < 2) {
+        bail!(
+            "cannot save session with missing tracks ({})",
+            layout.counts_summary()
+        );
     }
-    Some(
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .count(),
-    )
+    std::fs::File::create_new(out).with_context(|| format!("claiming {}", out.display()))?;
+    write()
+        .and_then(|()| {
+            let info = MediaInfo::probe(bin, out)
+                .with_context(|| format!("probing the saved session {}", out.display()))?;
+            if info.video.is_none()
+                || info.duration_ms == 0
+                || info.size_bytes == 0
+                || replayed_media::stream_layout(bin, out)?.audio_count() != layout.audio_count()
+            {
+                bail!("{} is empty or lost a recorded stream", out.display());
+            }
+            sync_output(out)?;
+            Ok(ClipMetadata {
+                path: out.to_path_buf(),
+                duration_ms: info.duration_ms,
+                size_bytes: info.size_bytes,
+                encoder: encoder.to_string(),
+            })
+        })
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(out);
+        })
 }
 
 /// What a recovery pass found and did, for the caller to log.
@@ -638,12 +583,13 @@ impl Recovery {
 /// the middle would leave a hole in the timeline, so that session is left running and its footage kept.
 pub fn recover_sessions(
     store: &Store,
-    sessions_dir: &Path,
+    roots: &LibraryRoots,
     bin: &FfmpegBinaries,
     segment_ms: u64,
     encoder: &str,
     _owner: &crate::lock::DataDirLock,
 ) -> Recovery {
+    let sessions_dir = roots.sessions_dir();
     let mut report = Recovery::default();
     let rows = match store.list_sessions() {
         Ok(rows) => rows,
@@ -654,13 +600,49 @@ pub fn recover_sessions(
             return report;
         }
     };
-    let named: Vec<PathBuf> = rows
-        .iter()
-        .map(|row| PathBuf::from(&row.scratch_dir))
-        .collect();
+    let mut named = std::collections::HashSet::new();
+    let mut shared = std::collections::HashSet::new();
+    for row in &rows {
+        let path = Path::new(&row.scratch_dir);
+        if !named.insert(path) {
+            shared.insert(path);
+        }
+    }
 
     for row in &rows {
         if row.mode == SESSION_MODE_SESSION {
+            let dir = Path::new(&row.scratch_dir);
+            if row.ended_at_ms.is_some() {
+                if row.final_path.is_some() && roots.check_session_dir(dir).is_ok() {
+                    tracing::warn!(
+                        "session #{} is finished but {} still exists",
+                        row.id,
+                        dir.display()
+                    );
+                    report.leftover_dirs.push(dir.to_path_buf());
+                }
+                continue;
+            }
+            if shared.contains(dir) {
+                tracing::warn!(
+                    "session #{} shares its directory; leaving its files untouched",
+                    row.id
+                );
+                report.unfinalised.push(row.id);
+                continue;
+            }
+            if let Err(err) = roots
+                .check_session_dir(dir)
+                .and_then(|_| replayed_store::roots::session_files(dir))
+            {
+                tracing::warn!(
+                    "cannot recover session #{} in {}: {err:#}",
+                    row.id,
+                    dir.display()
+                );
+                report.unfinalised.push(row.id);
+                continue;
+            }
             recover_session_row(store, row, bin, segment_ms, encoder, &mut report);
         } else if row.ended_at_ms.is_none() {
             // A buffer-mode row (or a mode a newer build wrote): the ring owns its footage; just stamp the end so retention sees it as history.
@@ -687,7 +669,7 @@ pub fn recover_sessions(
     if let Ok(entries) = std::fs::read_dir(sessions_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_dir() || named.contains(&path) {
+            if named.contains(path.as_path()) || !entry.file_type().is_ok_and(|ty| ty.is_dir()) {
                 continue;
             }
             match segments_on_disk(&path, segment_ms) {
@@ -709,6 +691,38 @@ pub fn recover_sessions(
     report
 }
 
+/// A crash during concat may leave both the old destination and its list. They may also
+/// belong to another recording. Try an unused sibling name, still claimed with create_new.
+fn recovery_output(dir: &Path) -> PathBuf {
+    let preferred = session_file_for_dir(dir);
+    let free = |p: &Path| matches!(p.symlink_metadata(), Err(err) if err.kind() == std::io::ErrorKind::NotFound);
+    let available = |p: &Path| free(p) && free(&p.with_extension("concat.txt"));
+    if available(&preferred) {
+        return preferred;
+    }
+    let Some(stamp) = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.split('-').nth(1))
+    else {
+        return preferred;
+    };
+    for attempt in 2..=MAX_SESSION_DIR_ATTEMPTS {
+        let other = dir.with_file_name(format!("session-{stamp}-{attempt}"));
+        let out = session_file_for_dir(&other);
+        if free(&other) && available(&out) {
+            tracing::warn!(
+                "{} is already in use, recovering to {}",
+                preferred.display(),
+                out.display()
+            );
+            return out;
+        }
+    }
+    // A collision on the original path will be an explicit error. Nothing gets overwritten.
+    preferred
+}
+
 /// One session row's recovery (see [`recover_sessions`]).
 fn recover_session_row(
     store: &Store,
@@ -727,16 +741,16 @@ fn recover_session_row(
                 dir.display(),
                 row.id
             );
+            report.unfinalised.push(row.id);
             return;
         }
     };
-    let running = row.ended_at_ms.is_none();
 
     // A replay buffer that was also saving its session leaves one fragmented file instead of segments.
     let part = dir.join(crate::memory_ring::SESSION_PART);
-    if running && segments.is_empty() && part.is_file() {
-        let out = session_file_for_dir(&dir);
-        match finalise_part(bin, &part, &out, encoder, true) {
+    if segments.is_empty() {
+        let out = recovery_output(&dir);
+        match finalise_part(bin, &part, &out, encoder, false) {
             Ok(meta) => {
                 let (path, size, duration) = match &meta {
                     Some(m) => (
@@ -783,46 +797,18 @@ fn recover_session_row(
         return;
     }
 
-    if segments.is_empty() {
-        if running {
-            match store.end_session(row.id, now_ms(), None, row.size_bytes, 0) {
-                Ok(()) => {
-                    tracing::info!(
-                        "session #{} was left running by a previous run and recorded nothing; \
-                         closed with no file",
-                        row.id
-                    );
-                    report.closed_empty.push(row.id);
-                }
-                Err(err) => tracing::warn!("could not close session #{}: {err:#}", row.id),
-            }
-            // An empty directory is ours and costs nothing to remove.
-            if dir.is_dir() {
-                if let Err(err) = std::fs::remove_dir(&dir) {
-                    tracing::debug!("could not remove the empty {}: {err}", dir.display());
-                }
-            }
+    let out = recovery_output(&dir);
+    let (segments, dropped) = match split_unreadable_tail(bin, segments) {
+        Ok(result) => result,
+        Err(err) => {
+            tracing::warn!(
+                "could not probe session #{}; keeping every segment for retry: {err:#}",
+                row.id
+            );
+            report.unfinalised.push(row.id);
+            return;
         }
-        return;
-    }
-
-    if !running && row.final_path.is_some() {
-        // A finished session whose segments remain (crash between concatenation and removal): the final
-        // file exists and the row names it, so these are a duplicate. Reported; retention removes them with the row.
-        tracing::warn!(
-            "session #{} is finished ({}) but its segment directory {} still holds {} \
-             segment(s); the retention pass removes them with the session",
-            row.id,
-            row.final_path.as_deref().unwrap_or("no file"),
-            dir.display(),
-            segments.len()
-        );
-        report.leftover_dirs.push(dir);
-        return;
-    }
-
-    let out = session_file_for_dir(&dir);
-    let (segments, dropped) = split_unreadable_tail(bin, segments);
+    };
     for gone in &dropped {
         tracing::warn!(
             "session #{}: {} ({} bytes) cannot be read (the recording was cut off while it was \
@@ -857,9 +843,8 @@ fn recover_session_row(
         return;
     }
     let bytes: u64 = segments.iter().map(|s| s.bytes).sum();
-    // `true` asks for the audio-stream count: the row does not say whether a recovered session had a
-    // microphone, and a silently absent voice track is what the check catches.
-    match finalise(bin, &out, &segments, encoder, true) {
+    // The row does not record whether the microphone was enabled. Preserve the source layout.
+    match finalise(bin, &out, &segments, encoder, false) {
         Ok(meta) => {
             let path = meta.path.display().to_string();
             match store.end_session(
@@ -916,17 +901,19 @@ fn recover_session_row(
 fn split_unreadable_tail(
     bin: &FfmpegBinaries,
     mut segments: Vec<Segment>,
-) -> (Vec<Segment>, Vec<PathBuf>) {
+) -> Result<(Vec<Segment>, Vec<PathBuf>)> {
     let mut dropped = Vec::new();
     while let Some(last) = segments.last() {
-        if MediaInfo::probe(bin, &last.file).is_ok() {
+        // An unavailable file or failed/timed-out probe says nothing about the footage.
+        std::fs::File::open(&last.file)?;
+        if replayed_media::probe_layout(bin, &last.file)?.is_ok() {
             break;
         }
         dropped.push(last.file.clone());
         segments.pop();
     }
     dropped.reverse();
-    (segments, dropped)
+    Ok((segments, dropped))
 }
 
 /// The sequence number in a `seg-NNNNNN.mp4` file name (0 when the name is not one).
@@ -938,23 +925,13 @@ fn segment_seq(file: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// Remove a session's segment directory, reporting what could not go.
+/// Remove only the flat files the recorder owns. Never recursively delete a directory
+/// obtained from a session row, even if it passed the checks before a lengthy remux.
 pub fn remove_session_dir(dir: &Path) -> u64 {
-    let bytes: u64 = segments_on_disk(dir, 0)
-        .map(|segments| segments.iter().map(|s| s.bytes).sum())
-        .unwrap_or(0);
-    match std::fs::remove_dir_all(dir) {
-        Ok(()) => bytes,
-        Err(err) => {
-            tracing::warn!(
-                "could not remove the session directory {}: {err} — its segments stay on \
-                 disk; a later pass or the retention rule (through the session row) removes \
-                 them",
-                dir.display()
-            );
-            0
-        }
-    }
+    replayed_store::roots::remove_session_files(dir).unwrap_or_else(|err| {
+        tracing::warn!("could not clean up {}: {err:#}", dir.display());
+        0
+    })
 }
 
 /// Write two one-second segments into `dir` with a real ffmpeg (1 video plus `audio` audio streams,
@@ -1014,6 +991,12 @@ mod tests {
         FfmpegBinaries::discover(None).expect("ffmpeg on PATH")
     }
 
+    fn audio_stream_count(bin: &FfmpegBinaries, path: &Path) -> Option<usize> {
+        replayed_media::stream_layout(bin, path)
+            .ok()
+            .map(|layout| layout.audio_count())
+    }
+
     /// The ring configuration the tests open with: the engine's `BufferConfig` shape with these tests' segment length and window.
     fn session_cfg(clips_dir: &Path) -> replayed_replay::buffer::BufferConfig {
         replayed_replay::buffer::BufferConfig {
@@ -1036,7 +1019,7 @@ mod tests {
         std::fs::create_dir_all(&base).expect("creating the test scratch root");
         tempfile::Builder::new()
             .prefix(what)
-            .tempdir_in(&base)
+            .tempdir_in(base.canonicalize().unwrap())
             .expect("a temp dir under target/")
     }
 
@@ -1064,7 +1047,8 @@ mod tests {
     fn recover(store: &Store, sessions_dir: &Path) -> Recovery {
         let owner = tempfile::tempdir().expect("a lock directory");
         let lock = crate::lock::DataDirLock::acquire(owner.path()).expect("the lock");
-        recover_sessions(store, sessions_dir, &bin(), 1_000, "libx264", &lock)
+        let roots = LibraryRoots::new(owner.path().join("clips"), sessions_dir);
+        recover_sessions(store, &roots, &bin(), 1_000, "libx264", &lock)
     }
 
     /// Cut a plain segment short, as a kill or a power loss does: the `moov` index is written last, so
@@ -1166,7 +1150,6 @@ mod tests {
             &bin(),
             &session_dir,
             &session_cfg(&dir.path().join("clips")),
-            false,
             "libx264".into(),
         )
         .expect("opening the session ring");
@@ -1218,7 +1201,6 @@ mod tests {
             &bin(),
             &session_dir,
             &session_cfg(&dir.path().join("clips")),
-            false,
             "libx264".into(),
         )
         .expect("opening");
@@ -1281,6 +1263,162 @@ mod tests {
         let again = recover(&store, &sessions_dir);
         assert!(again.is_empty(), "nothing left to do: {again:?}");
         assert!(store.get_session(id).unwrap().unwrap().final_path.is_some());
+    }
+
+    #[test]
+    fn recovery_does_not_overwrite_an_interrupted_or_unrelated_output() {
+        let home = temp_dir("session-");
+        let sessions = home.path().join("sessions");
+        let dir = sessions.join("session-42");
+        write_segments(&dir, 1);
+        let occupied = session_file_for_dir(&dir);
+        std::fs::write(&occupied, b"existing").unwrap();
+        let list = sessions.join("session-42-2.concat.txt");
+        std::fs::write(&list, b"existing list").unwrap();
+        let store = store();
+        let id = running_session(&store, &dir, SESSION_MODE_SESSION);
+        assert_eq!(recover(&store, &sessions).recovered, vec![id]);
+        let row = store.get_session(id).unwrap().unwrap();
+        assert_eq!(
+            PathBuf::from(row.final_path.unwrap()),
+            sessions.join("session-42-3.mp4")
+        );
+        assert_eq!(std::fs::read(occupied).unwrap(), b"existing");
+        assert_eq!(std::fs::read(list).unwrap(), b"existing list");
+    }
+
+    #[test]
+    fn unrelated_content_prevents_session_cleanup() {
+        let home = temp_dir("session-");
+        let dir = home.path().join("session-1");
+        std::fs::create_dir_all(dir.join("photos")).unwrap();
+        let file = dir.join("seg-000000.mp4");
+        std::fs::write(&file, b"saved").unwrap();
+        assert_eq!(remove_session_dir(&dir), 0);
+        assert!(dir.join("photos").is_dir() && file.is_file());
+    }
+
+    #[test]
+    fn an_unavailable_session_directory_is_never_closed_as_empty() {
+        let home = temp_dir("session-");
+        let sessions = home.path().join("offline");
+        let store = store();
+        let id = running_session(&store, &sessions.join("session-1"), SESSION_MODE_SESSION);
+        assert_eq!(recover(&store, &sessions).unfinalised, vec![id]);
+        assert!(store
+            .get_session(id)
+            .unwrap()
+            .unwrap()
+            .ended_at_ms
+            .is_none());
+    }
+
+    #[test]
+    fn recovery_refuses_an_unowned_directory_or_an_unrelated_file() {
+        let home = temp_dir("session-");
+        let sessions = home.path().join("sessions");
+        let store = store();
+        for dir in [
+            home.path().join("session-1"),
+            sessions.join("other"),
+            sessions.join("session-3"),
+        ] {
+            write_segments(&dir, 1);
+            let unrelated = dir.join("notes.txt");
+            if dir == sessions.join("session-3") {
+                std::fs::write(&unrelated, b"private").unwrap();
+            }
+            let id = running_session(&store, &dir, SESSION_MODE_SESSION);
+            let report = recover(&store, &sessions);
+            assert!(report.unfinalised.contains(&id), "{report:?}");
+            assert!(store
+                .get_session(id)
+                .unwrap()
+                .unwrap()
+                .ended_at_ms
+                .is_none());
+            assert!(!session_file_for_dir(&dir).exists());
+            assert!(dir.join("seg-000000.mp4").exists());
+            if dir == sessions.join("session-3") {
+                assert_eq!(std::fs::read(unrelated).unwrap(), b"private");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_does_not_follow_links_to_media_or_a_directory() {
+        let home = temp_dir("session-");
+        let sessions = home.path().join("sessions");
+        let outside = home.path().join("outside");
+        let segments = write_segments(&outside, 1);
+        let linked = sessions.join("session-1");
+        let dir = sessions.join("session-2");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&outside, &linked).unwrap();
+        std::os::unix::fs::symlink(&segments[0].file, dir.join("seg-000000.mp4")).unwrap();
+        let store = store();
+        running_session(&store, &linked, SESSION_MODE_SESSION);
+        running_session(&store, &dir, SESSION_MODE_SESSION);
+        let report = recover(&store, &sessions);
+        assert_eq!(report.unfinalised.len(), 2, "{report:?}");
+        assert!(report.recovered.is_empty());
+        assert!(!session_file_for_dir(&linked).exists());
+        assert!(!session_file_for_dir(&dir).exists());
+    }
+
+    #[test]
+    fn an_unavailable_probe_cannot_turn_valid_segments_into_an_empty_session() {
+        let home = temp_dir("session-");
+        let sessions = home.path().join("sessions");
+        let dir = sessions.join("session-4");
+        let segments = write_segments(&dir, 1);
+        let store = store();
+        let id = running_session(&store, &dir, SESSION_MODE_SESSION);
+        let mut missing = bin();
+        missing.ffprobe = home.path().join("no-probe");
+        let lock = crate::lock::DataDirLock::acquire(home.path()).unwrap();
+        let roots = LibraryRoots::new(home.path().join("clips"), &sessions);
+        let report = recover_sessions(&store, &roots, &missing, 1_000, "libx264", &lock);
+        assert_eq!(report.unfinalised, vec![id], "{report:?}");
+        assert!(report.dropped_segments.is_empty());
+        assert!(store
+            .get_session(id)
+            .unwrap()
+            .unwrap()
+            .ended_at_ms
+            .is_none());
+        assert!(segments.iter().all(|seg| seg.file.is_file()));
+        assert_eq!(recover(&store, &sessions).recovered, vec![id]);
+    }
+
+    #[test]
+    fn recovery_keeps_an_audio_only_part_instead_of_claiming_success_and_deleting_it() {
+        let home = temp_dir("session-");
+        let sessions = home.path().join("sessions");
+        let dir = sessions.join("session-5");
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join(crate::memory_ring::SESSION_PART);
+        let status = replayed_media::sidecar_command(&bin().ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=1",
+                "-f",
+                "mp4",
+            ])
+            .arg(&part)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let store = store();
+        let id = running_session(&store, &dir, SESSION_MODE_SESSION);
+        let report = recover(&store, &sessions);
+        assert_eq!(report.unfinalised, vec![id], "{report:?}");
+        assert!(part.is_file() && !session_file_for_dir(&dir).exists());
     }
 
     /// When concatenation fails (corrupt segments stand in for a full disk), every segment is kept and

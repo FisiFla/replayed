@@ -16,15 +16,14 @@
    *
    * - **up to date** — the endpoint answered and there is nothing newer, and the panel says so;
    * - **an update is offered** — its version, its date and its notes, and two buttons;
-   * - **a recording is in the way** — the shell refused to install over a running recording, so
-   *   the panel asks whether to stop it: nothing is stopped or downloaded until the user says so;
    * - **a recording is in the way** — the shell refused to install over a running recording, and
    *   the panel asks whether to stop it: nothing is stopped or downloaded until the user says so;
    * - **downloading** — the bytes so far, and the fact that the signature is being checked;
    * - **installed** — the application must be restarted to finish, and it says so.
    */
   import { checkForUpdate, formatUpdateDate, prepareToInstall, type UpdateOffer } from '../updater';
-  import { errorMessage } from '../ipc';
+  import { onDestroy } from 'svelte';
+  import { errorCode, errorMessage } from '../ipc';
   import { formatBytes } from '../time';
   import type { RecordingStatus } from '../types';
 
@@ -55,6 +54,11 @@
   let phase = $state<Phase>('idle');
   /** The update the endpoint offered, while one is on offer. */
   let offer = $state<UpdateOffer | null>(null);
+  let disposed = false;
+  onDestroy(() => {
+    disposed = true;
+    if (offer !== null) void offer.discard().catch(() => {});
+  });
   /** The refusal or failure, in words the user can act on. */
   let error = $state<string | null>(null);
   /** The bytes downloaded so far, while an update is downloading. */
@@ -83,6 +87,10 @@
     phase = 'checking';
     try {
       const found = await checkForUpdate();
+      if (disposed) {
+        await found?.discard().catch(() => {});
+        return;
+      }
       if (found === null) {
         // Said, not just implied: after "Checking…" flashes by, an unchanged panel reads the
         // same as a click that did nothing or an endpoint that could not be reached.
@@ -124,6 +132,7 @@
         phase = 'confirmStop';
         return;
       }
+      if (disposed) return;
       stopped = stopRecording;
       downloaded = 0;
       total = null;
@@ -132,9 +141,18 @@
         downloaded = done;
         total = size;
       });
+      if (disposed) return;
+      const installed = offer;
+      offer = null;
       phase = 'installed';
+      await installed.discard().catch(() => {});
     } catch (err) {
       error = errorMessage(err);
+      if (errorCode(err) === 'recording_active') {
+        // A new recording began during the download. Earlier consent does not apply.
+        phase = 'confirmStop';
+        return;
+      }
       if (stopped) {
         error += ' The recording was stopped for this update and is not running; start it again from the recorder bar.';
       }
@@ -188,9 +206,8 @@
       <!-- The same two-step shape as the storage panel's removal: the question replaces the
            button that raised it, and "Cancel" puts the offer back untouched. -->
       <p class="chosen" role="status">
-        A recording is running, and installing an update closes replayed. Stop the recording and
-        install? The session is saved first, as with the Stop button, but the replay buffer is
-        not kept.
+        Installing closes replayed and stops automatic recording. Stop the recording and
+        install? Saved sessions are finalized first. Unsaved replay buffer footage is discarded.
       </p>
       <div class="actions">
         <button type="button" class="danger" onclick={() => void install(true)} disabled={busy}>

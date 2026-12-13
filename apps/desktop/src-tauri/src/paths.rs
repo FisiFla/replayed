@@ -67,7 +67,14 @@ pub fn ensure_new_file_within(root: &Path, path: &Path) -> Result<PathBuf, PathR
     let root = root.canonicalize().map_err(|_| PathRefusal::Unresolvable)?;
     let mut existing = path;
     let mut tail = Vec::new();
-    while !existing.exists() {
+    // A dangling link is an existing entry. It must fail canonicalization
+    // instead of being reattached to the verified parent as a new name.
+    loop {
+        match existing.symlink_metadata() {
+            Ok(_) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(PathRefusal::Unresolvable),
+        }
         match (existing.file_name(), existing.parent()) {
             (Some(name), Some(parent)) => {
                 tail.push(name.to_owned());
@@ -87,10 +94,7 @@ pub fn ensure_new_file_within(root: &Path, path: &Path) -> Result<PathBuf, PathR
     }
 }
 
-/// Whether `name` is `session-<digits>` with an optional `-<digits>` suffix and, for a file, the
-/// `.mp4` extension: what `replayed_recorder::session` names its directories and files. A
-/// configured `sessions_dir` may be anywhere, so this shape (not the location) identifies a
-/// session artifact outside the app data directory.
+/// Use retention's naming rule for both session directories and final files.
 pub fn is_session_name(name: &str, file: bool) -> bool {
     let stem = if file {
         match name.strip_suffix(".mp4") {
@@ -100,43 +104,40 @@ pub fn is_session_name(name: &str, file: bool) -> bool {
     } else {
         name
     };
-    let Some(rest) = stem.strip_prefix("session-") else {
-        return false;
-    };
-    let mut parts = rest.splitn(2, '-');
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    match (parts.next(), parts.next()) {
-        (Some(a), None) => digits(a),
-        (Some(a), Some(b)) => digits(a) && digits(b),
-        _ => false,
-    }
+    replayed_store::roots::is_session_dir_name(stem)
 }
 
-/// Whether `path` is acceptable as a session's scratch directory (`file == false`) or recorded
-/// file (`file == true`) to remove or cut from: a proper child of one of `roots`, or shaped like
-/// a recorder-made session artifact, and in both cases never a protected location (one of
-/// `protected`, or an ancestor of one).
+/// Only recorder-named files and directories directly inside the configured session root
+/// belong to a session. A link cannot stand in for footage or a directory of segments.
 pub fn ensure_session_artifact(
     path: &Path,
     file: bool,
-    roots: &[&Path],
+    sessions_dir: &Path,
     protected: &[&Path],
 ) -> Result<PathBuf, PathRefusal> {
-    let resolved = match ensure_within(path, roots) {
-        Ok(p) => p,
-        Err(PathRefusal::Outside) => {
-            let shaped = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| is_session_name(n, file));
-            if !shaped {
-                return Err(PathRefusal::Outside);
-            }
-            // Same resolution `ensure_within` does, without the roots test.
-            ensure_within(path, &[path.parent().unwrap_or(path)])?
+    if !path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| is_session_name(n, file))
+    {
+        return Err(PathRefusal::Outside);
+    }
+    let root = sessions_dir
+        .canonicalize()
+        .map_err(|_| PathRefusal::Unresolvable)?;
+    let resolved = ensure_within(path, &[&root])?;
+    if resolved.parent() != Some(&root) {
+        return Err(PathRefusal::Outside);
+    }
+    match resolved.symlink_metadata() {
+        Ok(meta) if replayed_store::roots::is_link_or_reparse_point(&meta) => {
+            return Err(PathRefusal::Outside)
         }
-        Err(other) => return Err(other),
-    };
+        Ok(meta) if (file && meta.is_file()) || (!file && meta.is_dir()) => {}
+        Ok(_) => return Err(PathRefusal::Outside),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(PathRefusal::Unresolvable),
+    }
     let clashes = protected
         .iter()
         .filter_map(|p| std::fs::canonicalize(p).ok())
@@ -234,6 +235,19 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_dangling_link_cannot_be_treated_as_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("x.cfg");
+        std::os::unix::fs::symlink(outside.path().join("missing.cfg"), &cfg).unwrap();
+        assert_eq!(
+            ensure_new_file_within(dir.path(), &cfg),
+            Err(PathRefusal::Unresolvable)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_new_file_behind_a_symlink_that_leaves_the_root_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
@@ -261,7 +275,7 @@ mod tests {
     }
 
     #[test]
-    fn a_session_artifact_outside_the_roots_must_look_like_one_and_never_cover_protected_dirs() {
+    fn a_session_artifact_must_belong_to_its_root_and_never_cover_protected_dirs() {
         let app = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         let shaped = elsewhere.path().join("session-1700000000");
@@ -269,9 +283,10 @@ mod tests {
         std::fs::create_dir_all(&shaped).unwrap();
         std::fs::create_dir_all(&other).unwrap();
 
-        assert!(ensure_session_artifact(&shaped, false, &[app.path()], &[app.path()]).is_ok());
+        assert!(ensure_session_artifact(&shaped, false, elsewhere.path(), &[app.path()]).is_ok());
+        assert!(ensure_session_artifact(&shaped, false, app.path(), &[app.path()]).is_err());
         assert_eq!(
-            ensure_session_artifact(&other, false, &[app.path()], &[app.path()]),
+            ensure_session_artifact(&other, false, elsewhere.path(), &[app.path()]),
             Err(PathRefusal::Outside),
             "an arbitrary directory elsewhere is not a session"
         );
@@ -280,7 +295,7 @@ mod tests {
         let nested = shaped.join("clips");
         std::fs::create_dir_all(&nested).unwrap();
         assert_eq!(
-            ensure_session_artifact(&shaped, false, &[app.path()], &[&nested]),
+            ensure_session_artifact(&shaped, false, elsewhere.path(), &[&nested]),
             Err(PathRefusal::Outside)
         );
     }

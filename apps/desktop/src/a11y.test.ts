@@ -65,6 +65,7 @@ const settings: SettingsDto = {
   capture_window: '',
 };
 const recording: RecordingStatus = {
+  saving_session: false, pending_clips: 0,
   running: false, frames: 0, segments: 0, bytes: 0, span_ms: 0, dropped: 0, dropped_audio: 0,
   skipped: 0, fps: 0, configured_fps: 60, effective_fps: 0, drift_ms: 0, clips: 0, error: null,
   watching_games: true, matched_game: null, recorder_mode: 'buffer', mic_enabled: false, ended: null, stalled_for_ms: null,
@@ -119,18 +120,6 @@ function fakeSource(): ClipSource {
     get: (t, k: string) => t[k] ?? (() => Promise.resolve(undefined)),
   }) as unknown as ClipSource;
 }
-
-/**
- * Arm the same test-only seam `main.ts` arms, so the panels *below* the window find this
- * fake too.
- *
- * `App` takes its source as a prop, but the encoder section and the diagnostics button are
- * their own components and resolve their own source (see `activeSource`), so without the
- * global they would read the mocked Tauri runtime — which answers nothing — and the encoder
- * controls would never be on the page for axe to check.
- */
-window.history.replaceState({}, '', '/?test-clip-source=1');
-(globalThis as { __replayedClipSource?: ClipSource }).__replayedClipSource = fakeSource();
 
 async function settle() {
   for (let i = 0; i < 10; i++) {

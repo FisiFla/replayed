@@ -179,7 +179,7 @@ impl Fixture {
         std::fs::create_dir_all(&scratch_dir).expect("create the scratch dir");
         for (i, bytes) in segments.iter().enumerate() {
             std::fs::write(
-                scratch_dir.join(format!("seg-{i:03}.mkv")),
+                scratch_dir.join(format!("seg-{i:06}.mp4")),
                 vec![0u8; *bytes],
             )
             .expect("write a segment");
@@ -902,6 +902,27 @@ fn deletions_run_oldest_first_in_both_classes() {
 }
 
 #[test]
+fn retention_leaves_unexpected_session_contents_and_every_segment_untouched() {
+    for name in ["notes.txt", "seg-1.mp4", "recording.part", "nested"] {
+        let mut fx = Fixture::new();
+        let session = fx.add_session(now_ms() - 30 * DAY_MS, &[400], 0);
+        let other = session.scratch_dir.join(name);
+        if name == "nested" {
+            std::fs::create_dir(&other).unwrap();
+            std::fs::write(other.join("photo.png"), b"keep").unwrap();
+        } else {
+            std::fs::write(&other, b"keep").unwrap();
+        }
+        let plan = fx.plan(&policy(generous(), rules(1, 3_650)));
+        let outcome = execute_retention(&fx.store, &plan, &fx.roots()).unwrap();
+        assert_eq!(outcome.sessions.refused, vec![session.scratch_dir.clone()]);
+        assert_eq!(outcome.sessions.bytes_reclaimed, 0);
+        assert!(session.scratch_dir.join("seg-000000.mp4").is_file());
+        assert!(other.exists());
+    }
+}
+
+#[test]
 fn a_scratch_directory_that_is_a_symlink_is_refused_and_reported_not_followed() {
     // The one removal in this crate that takes a whole tree, against the adversary it can actually
     // meet: a `scratch_dir` TEXT value naming something other than the directory the application
@@ -1001,7 +1022,7 @@ fn a_final_path_that_cannot_be_unlinked_is_reported_as_an_orphan() {
     // file. A row deleted and a path left behind is recoverable, and reported.
     let mut fx = Fixture::new();
     let mut session = fx.add_session(now_ms() - 30 * DAY_MS, &[100], 100);
-    let in_the_way = fx.root.join("sessions").join("a-directory.mp4");
+    let in_the_way = fx.root.join("sessions").join("session-44.mp4");
     std::fs::create_dir_all(&in_the_way).expect("create a directory where a file belongs");
     std::fs::write(in_the_way.join("inside.bin"), b"still here").expect("write into it");
     let conn = rusqlite::Connection::open(&fx.db_path).expect("a second connection");

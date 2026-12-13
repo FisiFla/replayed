@@ -74,6 +74,10 @@ pub struct RecordingStatusDto {
     pub drift_ms: i64,
     /// Clips this session has written.
     pub clips: u64,
+    /// Includes both post-roll and the write to disk.
+    pub pending_clips: u64,
+    /// Whether a full session file is being saved alongside any clips.
+    pub saving_session: bool,
     /// Why the engine stopped, when it stopped for a failure rather than a `stop`.
     pub error: Option<String>,
     /// Whether a game watcher is armed for this recorder: `false` unless `[games] auto_record` was
@@ -110,6 +114,8 @@ impl From<RecorderStatus> for RecordingStatusDto {
             effective_fps: status.effective_fps,
             drift_ms: status.drift_ms,
             clips: status.clips,
+            pending_clips: status.pending_clips,
+            saving_session: status.saving_session,
             error: status.error,
             watching_games: status.watching_games,
             matched_game: status.game,
@@ -468,13 +474,8 @@ impl RecorderHost {
             encode: settings.encode.clone(),
             storage: settings.storage.clone(),
             capture: settings.capture.clone(),
-            // The `[audio]` bitrate is carried across (the CLI's own value, and the encoder
-            // panel's): it reaches ffmpeg's `-b:a`, so the file records what the file says.
-            // `enabled` is not read: the shell has no switch for a video-only recording, and
-            // absent means the game audio is recorded. Setting either here would be a second
-            // source of truth for what the file owns.
             audio_bitrate_kbps: settings.audio.bitrate_kbps,
-            audio_enabled: None,
+            audio_enabled: settings.audio.enabled,
             // WGC + WASAPI on Windows, synthetic stubs elsewhere. This shell has no switch for it and must
             // not: the engine refuses to substitute a stub on Windows, so no path here captures nothing
             // while looking like a recording.
@@ -509,13 +510,14 @@ impl RecorderHost {
         let _turn = self.turn();
         // A poisoned slot is refused up front, before anything is started: refusing afterwards would
         // leave a recorder running that nothing could stop.
-        if self.handle()?.is_some_and(|recorder| recorder.is_running()) {
+        if self.is_active()? {
             return Err(CommandError::new(
                 ErrorCode::Recording,
-                "a recording is already running: stop it before starting another",
+                "the recorder is already running or watching for games. Stop it before starting again.",
             ));
         }
 
+        super::prepare_clips_dir(&self.app_data_dir, &settings.storage.clips_dir)?;
         let cfg = self.engine_config(settings, sources, dev_software_encoder, bins);
 
         // The file's [mic] and [games], not defaults: a start that ignored them would record without
@@ -663,14 +665,28 @@ impl RecorderHost {
     ///   flushed.
     ///
     /// The check and the stop are one step under the transition lock, so a start cannot arrive
-    /// between them from the tray or the hotkey. One that arrives *after* this returns is the
-    /// user's own press during the download; the installer is the only thing left to stop it.
+    /// between them. The final install checks again after the download.
     pub fn prepare_for_update(
         &self,
         stop_recording: bool,
     ) -> Result<UpdatePreparationDto, CommandError> {
         let _turn = self.turn();
-        let was_recording = self.handle()?.is_some_and(|recorder| recorder.is_running());
+        self.prepare_in_turn(stop_recording)
+    }
+
+    /// Never reuse consent for an earlier recording. Hold the transition lock through
+    /// the handoff so the tray cannot start a new capture after the last check.
+    pub(crate) fn install_if_idle(
+        &self,
+        install: impl FnOnce() -> Result<(), CommandError>,
+    ) -> Result<(), CommandError> {
+        let _turn = self.turn();
+        self.prepare_in_turn(false)?;
+        install()
+    }
+
+    fn prepare_in_turn(&self, stop_recording: bool) -> Result<UpdatePreparationDto, CommandError> {
+        let was_recording = self.is_active()?;
         if !was_recording {
             // A recorder that died by itself still holds the slot and the event sources; it is
             // not a recording, but it is cleared so the install does not outlive half of one.
@@ -683,7 +699,7 @@ impl RecorderHost {
         if !stop_recording {
             return Err(CommandError::new(
                 ErrorCode::RecordingActive,
-                "a recording is running, and installing an update ends it: stop the recording first, or confirm that it may be stopped",
+                "The recorder is active. Stop recording or automatic recording before installing the update.",
             ));
         }
         self.stop_in_turn()?;
@@ -783,6 +799,13 @@ impl RecorderHost {
     pub fn is_running(&self) -> Result<bool, CommandError> {
         Ok(self.handle()?.is_some_and(|recorder| recorder.is_running()))
     }
+
+    /// A watcher still owns the data directory and its start-time settings between games.
+    pub fn is_active(&self) -> Result<bool, CommandError> {
+        Ok(self
+            .handle()?
+            .is_some_and(|recorder| recorder.is_running() || recorder.is_armed()))
+    }
 }
 
 #[cfg(test)]
@@ -825,6 +848,33 @@ mod tests {
         assert_eq!(status.configured_fps, 0, "and claims no configured rate");
         assert_eq!(status.effective_fps, 0, "nor a rate in use");
         assert_eq!(status.error, None);
+    }
+
+    #[test]
+    fn a_watcher_between_games_keeps_its_slot_until_stopped() {
+        let f = Fixture::new();
+        let host = host(&f, true);
+        std::fs::write(
+            host.config_path(),
+            "[games]\nauto_record = true\n[[games.watch]]\nname = 'Test'\nexe = 'replayed-absent-fixture.exe'\nsignal = 'process'\n",
+        )
+        .unwrap();
+        let settings = stub_settings();
+        let armed = host.start_for_test_with_stub_sources(&settings).unwrap();
+        assert!(armed.watching_games && !armed.running);
+        assert!(host.is_active().unwrap());
+        assert_eq!(
+            host.prepare_for_update(false).unwrap_err().code,
+            ErrorCode::RecordingActive
+        );
+        assert!(host.install_if_idle(|| panic!("armed watcher")).is_err());
+        let error = host
+            .start_for_test_with_stub_sources(&settings)
+            .unwrap_err();
+        assert!(error.message.contains("watching for games"));
+        assert!(host.status().unwrap().watching_games);
+        host.stop().unwrap();
+        assert!(!host.is_active().unwrap());
     }
 
     #[test]
@@ -1323,6 +1373,30 @@ mod tests {
         assert!(!host.status().unwrap().running);
     }
 
+    #[test]
+    fn install_rechecks_after_download_and_excludes_a_start_until_handoff() {
+        let f = Fixture::new();
+        let host = host(&f, true);
+        host.prepare_for_update(false).unwrap();
+        host.start_for_test_with_stub_sources(&stub_settings())
+            .unwrap();
+        let err = host
+            .install_if_idle(|| panic!("must not install"))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::RecordingActive);
+        assert!(host.is_running().unwrap());
+
+        host.stop().unwrap();
+        let err = host
+            .install_if_idle(|| {
+                assert!(host.transition.try_lock().is_err());
+                Err(CommandError::new(ErrorCode::Io, "installer failed"))
+            })
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Io);
+        assert!(host.transition.try_lock().is_ok());
+    }
+
     /// **Ending the process stops and finalises the recording** ([`RecorderHost::stop_for_exit`]).
     #[test]
     fn stopping_for_exit_finalises_a_live_recording_and_is_a_no_op_otherwise() {
@@ -1467,6 +1541,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn video_only_is_honoured_and_an_invalid_audio_choice_never_starts_capture() {
+        let f = Fixture::new();
+        let host = host(&f, true);
+        let example = crate::config::EXAMPLE_CONFIG;
+        let text = example.replace("\nenabled = true\n", "\nenabled = false\n");
+        let settings = RecordingConfig::from_toml(&text).unwrap();
+        let cfg = host.engine_config(&settings, Sources::Platform, false, &f.bins);
+        assert_eq!(cfg.audio_enabled, Some(false));
+        for invalid in [
+            text.replace("source = \"loopback\"", "source = \"other\""),
+            text.replace("codec = \"aac\"", "codec = \"other\""),
+        ] {
+            assert!(RecordingConfig::from_toml(&invalid).is_err());
+        }
+        assert!(RecordingConfig::load(f.paths.db_path.parent().unwrap()).is_err());
+    }
+
     /// The game-audio rate the file names reaches the engine's configuration.
     ///
     /// The encoder panel offers the rate, so it has to travel: a rate the panel can change and
@@ -1532,8 +1624,10 @@ mod tests {
                 "frames",
                 "matched_game",
                 "mic_enabled",
+                "pending_clips",
                 "recorder_mode",
                 "running",
+                "saving_session",
                 "segments",
                 "skipped",
                 "span_ms",
@@ -1579,6 +1673,8 @@ mod tests {
             watching_games: true,
             game: Some("Dota 2".to_string()),
             mode: replayed_recorder::RecordingMode::FullSession,
+            saving_session: true,
+            pending_clips: 2,
             mic: true,
             ..RecorderStatus::stopped()
         };
@@ -1588,6 +1684,8 @@ mod tests {
         assert!(dto.watching_games);
         assert_eq!(dto.matched_game.as_deref(), Some("Dota 2"));
         assert_eq!(dto.recorder_mode, "session");
+        assert!(dto.saving_session);
+        assert_eq!(dto.pending_clips, 2);
         assert!(dto.mic_enabled);
 
         let idle = RecordingStatusDto::from(RecorderStatus::stopped());

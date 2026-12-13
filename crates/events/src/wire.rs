@@ -115,6 +115,9 @@ impl<R: Read> Framed<R> {
     pub fn head(&mut self) -> Result<Head> {
         loop {
             if let Some(end) = find_head_end(&self.buf[self.pos..]) {
+                if end > MAX_HEAD_BYTES {
+                    bail!("the message head exceeds {MAX_HEAD_BYTES} bytes");
+                }
                 let text = self.buf[self.pos..self.pos + end].to_vec();
                 self.pos += end + terminator_len(&self.buf[self.pos + end..]);
                 return parse_head(&text);
@@ -204,6 +207,9 @@ impl<R: Read> Framed<R> {
         loop {
             let start = self.pos;
             if let Some(end) = self.buf[start..].iter().position(|b| *b == b'\n') {
+                if end > MAX_HEAD_BYTES {
+                    bail!("a line longer than {MAX_HEAD_BYTES} bytes");
+                }
                 let mut line = self.buf[start..start + end].to_vec();
                 self.pos = start + end + 1;
                 if line.last() == Some(&b'\r') {
@@ -236,15 +242,20 @@ impl<R: Read> Framed<R> {
                 u64::from_str_radix(size_field, 16).context("a chunk size that is not hex")?;
             if size == 0 {
                 // Trailers: header lines until a blank one. They are unused but must come off the wire.
+                let mut remaining = MAX_HEAD_BYTES;
                 loop {
-                    if self.line()?.is_empty() {
+                    let trailer = self.line()?;
+                    if trailer.is_empty() {
                         return Ok(out);
                     }
+                    remaining = remaining
+                        .checked_sub(trailer.len() + 2)
+                        .context("chunk trailers exceed the header limit")?;
                 }
             }
             let size = usize::try_from(size)
                 .ok()
-                .filter(|s| out.len() + *s <= max)
+                .filter(|s| *s <= max.saturating_sub(out.len()))
                 .with_context(|| format!("a chunked body over this caller's {max}-byte limit"))?;
             let chunk = self.exactly(size)?;
             out.extend_from_slice(&chunk);
@@ -570,6 +581,23 @@ mod tests {
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhiXX0\r\n\r\n";
         let err = read_all(raw).expect_err("a chunk not followed by CRLF");
         assert!(format!("{err:#}").contains("CRLF"), "got: {err:#}");
+    }
+
+    #[test]
+    fn rejects_length_overflow_and_oversize_framing_even_with_a_terminator() {
+        let start = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let huge = format!("{start}1\r\nx\r\nffffffffffffffff\r\n");
+        assert!(read_all(huge.as_bytes())
+            .unwrap_err()
+            .to_string()
+            .contains("limit"));
+        let trailers = format!("{start}0\r\n{}\r\n", "X: 12345678\r\n".repeat(1500));
+        assert!(read_all(trailers.as_bytes()).is_err());
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nX: {}\r\n\r\n",
+            "A".repeat(MAX_HEAD_BYTES)
+        );
+        assert!(read_all(header.as_bytes()).is_err());
     }
 
     #[test]

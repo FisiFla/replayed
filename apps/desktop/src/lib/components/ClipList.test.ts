@@ -135,6 +135,7 @@ describe('the clip grid', () => {
     // The chord is the live one, not the documented default: a checklist that named a chord the
     // process did not install would send the user to a key nothing answers.
     expect(checklist!.querySelector('kbd')?.textContent).toBe('Ctrl+F9');
+    expect(checklist!.textContent).toContain('Press Ctrl+F9 or Save clip');
     expect(target.textContent).not.toContain('not active');
   });
 
@@ -159,7 +160,8 @@ describe('the clip grid', () => {
     await tick();
 
     const checklist = target.querySelector('[data-region="first-run-checklist"]');
-    expect(checklist!.querySelector('kbd')?.textContent).toBe('Ctrl+F8');
+    expect(checklist!.querySelector('kbd')).toBeNull();
+    expect(checklist!.textContent).toContain('Press Save clip');
     expect(checklist!.textContent).toContain('not active');
   });
 

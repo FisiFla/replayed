@@ -911,7 +911,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "replayed-capture"
-version = "0.2.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "anyhow",
  "replayed-media",
@@ -926,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "replayed-cli"
-version = "0.2.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -947,7 +947,7 @@ dependencies = [
 
 [[package]]
 name = "replayed-encoder"
-version = "0.2.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -960,7 +960,7 @@ dependencies = [
 
 [[package]]
 name = "replayed-events"
-version = "0.2.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "anyhow",
  "getrandom 0.4.3",
@@ -980,7 +980,7 @@ dependencies = [
 
 [[package]]
 name = "replayed-media"
-version = "0.2.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -991,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "replayed-recorder"
-version = "0.2.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "anyhow",
  "replayed-capture",
@@ -1009,7 +1009,7 @@ dependencies = [
 
 [[package]]
 name = "replayed-replay"
-version = "0.2.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "anyhow",
  "replayed-capture",
@@ -1026,7 +1026,7 @@ dependencies = [
 
 [[package]]
 name = "replayed-store"
-version = "0.2.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -1736,7 +1736,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.2.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "anyhow",
  "flate2",

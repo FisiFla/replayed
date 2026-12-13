@@ -47,22 +47,9 @@ sha256sum -c SHA256SUMS
   function that injects into, hooks, reads or writes another process, or synthesises
   input (`docs/anti-cheat.md`).
 
-## Windows SmartScreen will say "unknown publisher" — this build is not code-signed
+## Windows publisher warning
 
-**replayed is not code-signed yet.** No code-signing certificate has been bought,
-so Windows SmartScreen cannot vouch for the publisher and hides the installer
-behind a warning. The warning is about the missing signature, not about the file
-being malicious — but it is also why checking the SHA-256 above is worth doing
-before you run it.
-
-To install:
-
-1. Download `__INSTALLER__` and, if you want to, check its SHA-256 against the
-   value above.
-2. Run it. Windows shows "Windows protected your PC".
-3. Click **More info**.
-4. Click **Run anyway**.
-
-Every build will show that warning until the project has a code-signing
-certificate; the open question is recorded in `docs/packaging.md` §5.1 in the
-repository.
+The installer lacks an Authenticode signature. Windows may show an unknown publisher warning.
+Check the source of the download and compare `__INSTALLER__` with the SHA-256 above. If you
+cannot verify the source or the checksum differs, stop. The in-app updater also verifies a
+separate signature against its pinned public key.

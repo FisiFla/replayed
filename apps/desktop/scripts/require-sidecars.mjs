@@ -2,7 +2,7 @@
  * Fail loudly if the sidecar binaries the installer is about to embed are not there.
  *
  * `bundle.resources` in `src-tauri/tauri.conf.json` maps `<repo>/binaries/` into the
- * bundle's own `binaries/` directory — which is the one `FfmpegBinaries::discover` reads
+ * bundle's own `binaries/` directory — which is the one `FfmpegBinaries::bundled` reads
  * once the app is installed. Tauri copies whatever is in that source directory, including
  * nothing at all: a missing pair would produce a perfectly valid installer whose application
  * finds no ffmpeg and cannot clip. That is the defect this script exists to make impossible
@@ -20,7 +20,7 @@
  * build-time code of its own to borrow.
  */
 
-import { readdirSync, statSync } from 'node:fs';
+import { lstatSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -36,7 +36,7 @@ const required = [exe('ffmpeg'), exe('ffprobe')];
 
 const missing = required.filter((name) => {
   try {
-    return !statSync(join(sourceDir, name)).isFile();
+    return !lstatSync(join(sourceDir, name)).isFile();
   } catch {
     return true;
   }
@@ -79,11 +79,17 @@ console.log(
     '(macOS) or the installation directory (Windows)',
 );
 
-// Anything else in binaries/ is copied too, and a stray file is worth seeing in the log
-// rather than discovered in an installer.
+// Tauri copies this whole directory. The macOS CI job also stages the inert
+// Windows pair so it can check their hashes after bundling.
+const allowed = new Set([...required, '.gitkeep']);
+if (process.platform === 'darwin') {
+  allowed.add('ffmpeg.exe');
+  allowed.add('ffprobe.exe');
+}
 const extra = readdirSync(sourceDir).filter(
-  (name) => !required.includes(name) && name !== '.gitkeep',
+  (name) => !allowed.has(name) || !lstatSync(join(sourceDir, name)).isFile(),
 );
-if (extra.length > 0) {
-  console.log(`note: binaries/ also holds ${extra.join(', ')} -- bundled as well`);
+if (!lstatSync(sourceDir).isDirectory() || extra.length > 0) {
+  console.error(`Refusing a linked binaries directory or unexpected bundle contents: ${extra.join(', ')}`);
+  process.exit(1);
 }

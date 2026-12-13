@@ -905,7 +905,7 @@ impl Session {
         }
 
         let target = self.repo.join("target/release").join(exe("replayed-cli"));
-        let mut command = "cargo build --release -p replayed-cli".to_string();
+        let mut command = "cargo build --release --locked -p replayed-cli".to_string();
         if self.opts.dev_software {
             command.push_str(" --features replayed-cli/test-encoders");
         }
@@ -933,7 +933,7 @@ impl Session {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
         let mut cmd = Command::new(&cargo);
         cmd.current_dir(&self.repo)
-            .args(["build", "--release", "-p", "replayed-cli"]);
+            .args(["build", "--release", "--locked", "-p", "replayed-cli"]);
         if self.opts.dev_software {
             cmd.args(["--features", "replayed-cli/test-encoders"]);
         }

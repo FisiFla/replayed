@@ -1,5 +1,8 @@
 # Verification status
 
+For the current candidate, see the [production review](production-review.md) and §57.
+The earlier Windows results refer to the builds tested at the time.
+
 **This document is a ledger of what has actually been proven about replayed, and how.**
 It exists because a repository that only says what it *intends* to do will be believed,
 and this project has already shipped a feature that passed every macOS test and produced
@@ -4273,3 +4276,12 @@ touched. The microphone was turned on in that folder's `config.toml`.
   full write can still overwrite the frame rate or output size the Capture group just saved if the two
   race), fragmented-MP4 segments (concatenating segments still inflates timestamps by about 53 ms per
   join), a `rust-toolchain.toml`, and a BGRA to NV12 video processor on the encode path.
+
+## 57. Local 0.3.0-rc.1 candidate on macOS (2026-12-13)
+
+The [production review](production-review.md) lists the findings and evidence for the
+candidate based on `4320c66`. It closes the outstanding partial encoder write, toolchain
+pin and recorder-status work in §56. Two synthetic runs produced 8.061-second clips with
+61 ms drift. Both recorded 17 passes, zero failures and 13 unavailable checks. The Windows
+Rust targets passed cross-platform linting. Native Windows installation, capture and a
+signed update remain pending in the [release checklist](runbooks/release-checklist.md).

@@ -31,7 +31,7 @@ function fakeSource(overrides: Partial<ClipSource> = {}): ClipSource {
   const known: Record<string, unknown> = {
     encoderSettings: () => Promise.resolve(SAVED),
     encoderStatus: () => Promise.resolve(STATUS),
-    updateEncoderSettings: (settings: EncoderSettings) => Promise.resolve(settings),
+    updateEncoderSettings: (settings: Partial<EncoderSettings>) => Promise.resolve({ ...SAVED, ...settings }),
     ...overrides,
   };
   return new Proxy(known, {
@@ -100,7 +100,7 @@ describe('the encoder section beside the Capture group', () => {
   });
 
   it('does not take the Capture group’s save as an edit made here', async () => {
-    const sent: { value: EncoderSettings | null } = { value: null };
+    const sent: { value: Partial<EncoderSettings> | null } = { value: null };
     // The file now says 120, as Capture saved it; the panel's own read is the old 60.
     let reads = 0;
     const source = fakeSource({
@@ -108,9 +108,9 @@ describe('the encoder section beside the Capture group', () => {
         reads += 1;
         return Promise.resolve(reads === 1 ? SAVED : { ...SAVED, fps: 120 });
       },
-      updateEncoderSettings: (settings: EncoderSettings) => {
+      updateEncoderSettings: (settings: Partial<EncoderSettings>) => {
         sent.value = settings;
-        return Promise.resolve(settings);
+        return Promise.resolve({ ...SAVED, ...settings });
       },
     });
     const props = $state({ shared: { fps: 60, output_size: '' } });
@@ -126,7 +126,7 @@ describe('the encoder section beside the Capture group', () => {
     button(target, 'Apply encoder')?.click();
     await settle();
 
-    expect(sent.value?.fps).toBe(120);
+    expect(sent.value).not.toHaveProperty('fps');
     expect(sent.value?.bitrate_kbps).toBe(24000);
   });
 

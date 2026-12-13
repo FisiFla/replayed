@@ -160,7 +160,60 @@ pub struct FfmpegBinaries {
     pub ffprobe: PathBuf,
 }
 
+/// A bundle must not redirect either a directory or a program through a link.
+fn bundled_metadata(path: &Path) -> Result<std::fs::Metadata> {
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("checking bundled {}", path.display()))?;
+    #[cfg(windows)]
+    let linked = {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT also covers directory junctions.
+        meta.file_attributes() & 0x400 != 0
+    };
+    #[cfg(not(windows))]
+    let linked = meta.is_symlink();
+    if linked {
+        bail!("refusing a linked bundle path: {}", path.display());
+    }
+    Ok(meta)
+}
+
 impl FfmpegBinaries {
+    /// Installed desktop builds require both programs in the application bundle.
+    /// Never look in the working directory, a parent checkout, or PATH.
+    pub fn bundled() -> Result<Self> {
+        let exe = std::env::current_exe().context("locating the installed application")?;
+        let dir = exe.parent().context("the application has no directory")?;
+        Self::bundled_from(dir)
+            .context("the bundled media tools are unavailable; reinstall replayed")
+    }
+
+    fn bundled_from(exe_dir: &Path) -> Result<Self> {
+        let dir = sidecar_dir_from(exe_dir);
+        #[cfg(target_os = "macos")]
+        let dir = match resource_sidecar_dirs_from(exe_dir).pop() {
+            Some(resources) => {
+                bundled_metadata(resources.parent().context("missing Resources directory")?)?;
+                resources
+            }
+            None => dir,
+        };
+        if !bundled_metadata(&dir)?.is_dir() {
+            bail!("expected a directory at {}", dir.display());
+        }
+        let program = |name| -> Result<PathBuf> {
+            let path = dir.join(exe(name));
+            if !bundled_metadata(&path)?.is_file() {
+                bail!("expected a bundled program at {}", path.display());
+            }
+            Ok(path)
+        };
+        Ok(Self {
+            ffmpeg: program("ffmpeg")?,
+            ffprobe: program("ffprobe")?,
+        })
+    }
+
     /// Resolve binaries: an explicit directory, then beside the executable, then an installed
     /// bundle's resources, then a checkout's `binaries/`, then `PATH`.
     pub fn discover(explicit: Option<PathBuf>) -> Result<Self> {
@@ -265,6 +318,11 @@ fn drain<R: Read + Send + 'static>(mut pipe: R, keep_tail: Option<usize>) -> Rec
     rx
 }
 
+/// Keep the final 64 KiB of diagnostics, even for a long-running recording.
+pub fn stderr_reader(stderr: std::process::ChildStderr) -> Receiver<Vec<u8>> {
+    drain(stderr, Some(STDERR_TAIL_BYTES))
+}
+
 /// Wait for `child` under `timeout` while draining its stdout and stderr, then collect them.
 ///
 /// The pipes have to be read *while* waiting. They are bounded (64KiB on the development host, as
@@ -275,10 +333,7 @@ fn drain<R: Read + Send + 'static>(mut pipe: R, keep_tail: Option<usize>) -> Rec
 /// the stderr tail read so far is put in the error for the same reason.
 fn finish(mut child: Child, timeout: Duration) -> Result<Output> {
     let stdout = child.stdout.take().map(|pipe| drain(pipe, None));
-    let stderr = child
-        .stderr
-        .take()
-        .map(|pipe| drain(pipe, Some(STDERR_TAIL_BYTES)));
+    let stderr = child.stderr.take().map(stderr_reader);
     let waited = wait_with_deadline(&mut child, timeout);
     let collect = |rx: Option<Receiver<Vec<u8>>>| {
         rx.and_then(|rx| rx.recv_timeout(DRAIN_GRACE).ok())
@@ -462,6 +517,40 @@ mod tests {
     }
 
     #[test]
+    fn installed_build_requires_both_programs_in_its_own_directory() {
+        let tmp = TempDir::new().unwrap();
+        let (exe_dir, checkout) = fake_checkout(tmp.path());
+        write_sidecar_pair(&checkout);
+        assert!(FfmpegBinaries::bundled_from(&exe_dir).is_err());
+        let installed = sidecar_dir_from(&exe_dir);
+        std::fs::create_dir(&installed).unwrap();
+        std::fs::write(installed.join(exe("ffmpeg")), b"binary").unwrap();
+        assert!(FfmpegBinaries::bundled_from(&exe_dir).is_err());
+        write_sidecar_pair(&installed);
+        let pair = FfmpegBinaries::bundled_from(&exe_dir).unwrap();
+        assert_eq!(pair.ffmpeg, installed.join(exe("ffmpeg")));
+        assert_eq!(pair.ffprobe, installed.join(exe("ffprobe")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installed_build_refuses_linked_tools_and_directories() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let (exe_dir, checkout) = fake_checkout(tmp.path());
+        write_sidecar_pair(&checkout);
+        symlink(&checkout, sidecar_dir_from(&exe_dir)).unwrap();
+        assert!(FfmpegBinaries::bundled_from(&exe_dir).is_err());
+
+        let other = tmp.path().join("another-install");
+        let installed = sidecar_dir_from(&other);
+        std::fs::create_dir_all(&installed).unwrap();
+        symlink(checkout.join("ffmpeg"), installed.join("ffmpeg")).unwrap();
+        std::fs::write(installed.join("ffprobe"), b"binary").unwrap();
+        assert!(FfmpegBinaries::bundled_from(&other).is_err());
+    }
+
+    #[test]
     fn dev_fallback_finds_the_checkout_binaries_above_target_debug() {
         let tmp = TempDir::new().expect("temp dir");
         let (exe_dir, expected) = fake_checkout(tmp.path());
@@ -515,6 +604,8 @@ mod tests {
         )
         .expect("an installed app must find the sidecars it was bundled with");
 
+        #[cfg(target_os = "macos")]
+        assert_eq!(FfmpegBinaries::bundled_from(&exe_dir).unwrap(), found);
         assert_eq!(found.ffmpeg, resources.join(exe("ffmpeg")));
         assert_eq!(found.ffprobe, resources.join(exe("ffprobe")));
         assert!(

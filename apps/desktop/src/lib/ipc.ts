@@ -20,7 +20,7 @@
  *    shipped window has no console anyone can read.
  */
 
-import { convertFileSrc, invoke as tauriInvoke } from '@tauri-apps/api/core';
+import { type Channel, convertFileSrc, invoke as tauriInvoke } from '@tauri-apps/api/core';
 import type {
   AppStatus,
   ClipDto,
@@ -279,14 +279,10 @@ export interface ClipSource {
   /**
    * Validate and write the encoder settings, and answer with the values that were written.
    *
-   * The whole table travels in one object — there is no partial update — because the backend
-   * validates it as a whole and refuses a combination it cannot record with. A caller that
-   * means to change a few fields reads the table again just before and lays only those over
-   * it (see `EncoderPanel`), since `fps` and `output_size` are written from the settings
-   * panel's Capture group as well. A refusal comes back as a rejection carrying the reason,
-   * which the panel shows.
+   * The shell merges these edits with the latest settings under the config lock,
+   * then validates the whole combination. Restore defaults sends every field.
    */
-  updateEncoderSettings(settings: EncoderSettings): Promise<EncoderSettings>;
+  updateEncoderSettings(settings: Partial<EncoderSettings>): Promise<EncoderSettings>;
   /**
    * Which encoder the backend would use, and what it can do.
    *
@@ -365,6 +361,7 @@ const EXPECTED_REFUSALS: Record<string, ErrorCode[]> = {
   choose_clips_dir: ['invalid_input'],
   // "A recording is running": the answer that sends the updater to ask the user, not a fault.
   prepare_for_update: ['recording_active'],
+  install_update: ['recording_active'],
 };
 
 /** The last failure logged for each command, to say a repeating one once. */
@@ -436,7 +433,7 @@ export const tauriIpc: ClipSource = {
   chooseClipsDir: () => invoke<string>('choose_clips_dir'),
   health: () => invoke<Health>('health'),
   encoderSettings: () => invoke<EncoderSettings>('encoder_settings'),
-  updateEncoderSettings: (settings: EncoderSettings) =>
+  updateEncoderSettings: (settings: Partial<EncoderSettings>) =>
     invoke<EncoderSettings>('update_encoder_settings', { settings }),
   encoderStatus: () => invoke<EncoderStatus>('encoder_status'),
   captureDisplays: () => invoke<CaptureDisplays>('capture_displays'),
@@ -463,32 +460,28 @@ export const tauriIpc: ClipSource = {
  *
  * A function of its own rather than a `ClipSource` method: the source is the seam the library
  * and recorder views are driven through (and that the screenshot harness fakes), and the
- * updater is neither of those: it talks to the plugin directly, so this is how it reaches the
- * one command it needs.
+ * updater has its own check and install flow.
  */
 export function prepareForUpdate(stopRecording: boolean): Promise<UpdatePreparation> {
   return invoke<UpdatePreparation>('prepare_for_update', { stop_recording: stopRecording });
 }
 
-/**
- * The source a component talks to when it has none of its own.
- *
- * `App` takes its source as a prop, which is how the screenshot harness and the tests drive
- * the whole window. But the panels *below* it own commands of their own — the encoder
- * settings in the settings panel, the diagnostics export in the health panel — and the shell
- * that would hand them the source sits above them, so a prop cannot reach them without
- * threading it through every component in between.
- *
- * So the seam is resolved here, once, with the same two halves `main.ts` requires: the
- * `?test-clip-source` query string *and* the `globalThis.__replayedClipSource` object. A
- * shipped window is loaded with neither, so this is the real Tauri IPC there — exactly as it
- * is for `App`.
- */
-export function activeSource(): ClipSource {
-  if (typeof location === 'undefined') return tauriIpc;
-  if (!new URLSearchParams(location.search).has('test-clip-source')) return tauriIpc;
-  const injected = (globalThis as { __replayedClipSource?: ClipSource }).__replayedClipSource;
-  return injected ?? tauriIpc;
+/** Only display metadata and a handle to the shell's verified release location cross IPC. */
+export interface CheckedUpdate {
+  rid: number;
+  current_version: string;
+  version: string;
+  notes: string | null;
+  date: string | null;
+}
+
+export function checkUpdate(): Promise<CheckedUpdate | null> {
+  return invoke<CheckedUpdate | null>('check_update');
+}
+
+/** Install the checked offer through the shell's final recorder guard. */
+export function installUpdate(rid: number, progress: Channel<[number, number | null]>): Promise<void> {
+  return invoke<void>('install_update', { rid, progress });
 }
 
 /**

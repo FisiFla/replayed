@@ -8,11 +8,21 @@ what has and has not been *verified* on real hardware, read
 
 ## [Unreleased]
 
-This is the production-readiness hardening pass after 0.2.1: a code review of the whole tree, and the
-fixes it produced. Almost all of it has been verified on the development host and on the Windows test
-machine's unit and integration suites. **None of it has been exercised against a real game, and a
-signed update has never been offered to an installed copy**; the ledger
-(`docs/verification-status.md`) says what each run did and did not prove.
+## [0.3.0-rc.1]
+
+This local candidate includes the post-0.2.1 changes below. The latest review ran on macOS.
+Windows testing of earlier builds is recorded separately in the [verification ledger](docs/verification-status.md).
+See the [production review](docs/production-review.md) for the remaining release checks.
+
+### Recording and recovery
+- Wait for FFmpeg's first authenticated audio connection before starting capture. A slow launch could
+  shift the audio by more than 150 ms. Video-only recording skips the wait.
+- Honor `[audio] enabled = false` on desktop and show whether a session is being saved and how many
+  clips are waiting for post-roll. Clips cut from a full session include the game and microphone mix.
+- Preserve recordings when recovery fails, refuse unsafe paths and keep unrelated files during cleanup.
+- Save only the encoder settings that changed so a simultaneous capture edit survives.
+- Recheck recorder activity immediately before installing a signed update. Packaged builds require
+  both bundled media tools, and the installer checks compare them with the pinned archive.
 
 ### Security
 - **The bundled SQLite is 3.54.1** (`rusqlite` 0.41.1, `libsqlite3-sys` 0.39.1), for RUSTSEC-2026-0459:
@@ -58,8 +68,7 @@ signed update has never been offered to an installed copy**; the ledger
   `set_focus`, and the guard scans the vendored sources and the built binary against an empty
   allowlist.
 - **The webview's permissions are narrower.** `capabilities/default.json` now grants only
-  `core:default` and the updater's check and install; the dialog and notification permissions are
-  gone, because the folder picker and the "clip saved" toast are driven from Rust.
+  `core:default`. Rust mediates update checks and installation, the folder picker and notifications.
 - **The `--work-dir` of `cargo xtask verify` is only emptied if the harness made it** (a marker file),
   so a mistyped path can no longer be recursively deleted. Sidecar downloads refuse a redirect to
   anything but HTTPS and are size- and time-bounded.

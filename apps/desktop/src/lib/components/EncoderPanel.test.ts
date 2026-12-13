@@ -81,7 +81,7 @@ function fakeSource(overrides: Partial<ClipSource> = {}): ClipSource {
   const known: Record<string, unknown> = {
     encoderSettings: () => Promise.resolve(SAVED),
     encoderStatus: () => Promise.resolve(STATUS),
-    updateEncoderSettings: (settings: EncoderSettings) => Promise.resolve(settings),
+    updateEncoderSettings: (settings: Partial<EncoderSettings>) => Promise.resolve({ ...SAVED, ...settings }),
     ...overrides,
   };
   return new Proxy(known, {
@@ -224,12 +224,12 @@ describe('the encoder section', () => {
   it('saves the draft and shows the effective values the backend answers with', async () => {
     // A holder rather than a plain variable: the assignment happens inside a callback, and
     // the type checker cannot see through it.
-    const sent: { value: EncoderSettings | null } = { value: null };
+    const sent: { value: Partial<EncoderSettings> | null } = { value: null };
     const source = fakeSource({
-      updateEncoderSettings: (settings: EncoderSettings) => {
+      updateEncoderSettings: (settings: Partial<EncoderSettings>) => {
         sent.value = settings;
         // The backend answers with what it actually wrote, which may not be what was sent.
-        return Promise.resolve({ ...settings, bitrate_kbps: 25000 });
+        return Promise.resolve({ ...SAVED, ...settings, bitrate_kbps: 25000 });
       },
     });
     const target = await mountPanel(source);
@@ -257,19 +257,19 @@ describe('the encoder section', () => {
     await tick();
   }
 
-  it('writes only what was edited here, over a fresh read of the file', async () => {
+  it('sends only edits so the shell can merge them with the current file', async () => {
     // The Capture group saved 120 fps after this panel read the file at 60. Raising the
     // bitrate here used to send the whole stale draft and put 60 back, then say "saved".
     let reads = 0;
-    const sent: { value: EncoderSettings | null } = { value: null };
+    const sent: { value: Partial<EncoderSettings> | null } = { value: null };
     const source = fakeSource({
       encoderSettings: () => {
         reads += 1;
         return Promise.resolve(reads === 1 ? SAVED : { ...SAVED, fps: 120, output_size: '1920x1080' });
       },
-      updateEncoderSettings: (settings: EncoderSettings) => {
+      updateEncoderSettings: (settings: Partial<EncoderSettings>) => {
         sent.value = settings;
-        return Promise.resolve(settings);
+        return Promise.resolve({ ...SAVED, ...settings });
       },
     });
     const target = await mountPanel(source);
@@ -280,21 +280,21 @@ describe('the encoder section', () => {
     await settle();
 
     expect(sent.value?.bitrate_kbps, 'the edit was sent').toBe(24000);
-    expect(sent.value?.fps, 'the frame rate Capture saved was kept').toBe(120);
-    expect(sent.value?.output_size, 'so was the size').toBe('1920x1080');
+    expect(sent.value).toEqual({ bitrate_kbps: 24000 });
+    expect(reads).toBe(1);
   });
 
   it('still sends a field the user did edit here, even when another one changed under it', async () => {
     let reads = 0;
-    const sent: { value: EncoderSettings | null } = { value: null };
+    const sent: { value: Partial<EncoderSettings> | null } = { value: null };
     const source = fakeSource({
       encoderSettings: () => {
         reads += 1;
         return Promise.resolve(reads === 1 ? SAVED : { ...SAVED, fps: 120 });
       },
-      updateEncoderSettings: (settings: EncoderSettings) => {
+      updateEncoderSettings: (settings: Partial<EncoderSettings>) => {
         sent.value = settings;
-        return Promise.resolve(settings);
+        return Promise.resolve({ ...SAVED, ...settings });
       },
     });
     const target = await mountPanel(source);
@@ -309,24 +309,15 @@ describe('the encoder section', () => {
     expect(sent.value?.fps).toBe(30);
   });
 
-  it('writes nothing when the file cannot be read again first', async () => {
-    // Laying a stale draft over a table that could not be read is the overwrite itself.
-    let reads = 0;
-    const update = vi.fn((settings: EncoderSettings) => Promise.resolve(settings));
+  it('keeps unsaved edits if the backend cannot read the latest settings', async () => {
     const source = fakeSource({
-      encoderSettings: () => {
-        reads += 1;
-        return reads === 1 ? Promise.resolve(SAVED) : Promise.reject(new Error('the file is locked'));
-      },
-      updateEncoderSettings: update,
+      updateEncoderSettings: () => Promise.reject(new Error('the file is locked')),
     });
     const target = await mountPanel(source);
-
     await type(input(target, 'Video bitrate (kbit/s)')!, '24000');
     button(target, 'Apply encoder')?.click();
     await settle();
-
-    expect(update).not.toHaveBeenCalled();
+    expect(input(target, 'Video bitrate (kbit/s)')?.value).toBe('24000');
     expect(target.querySelector('[role="alert"]')?.textContent).toContain('the file is locked');
   });
 
@@ -347,9 +338,9 @@ describe('the encoder section', () => {
   it('refuses a bitrate the backend would not take, before it is sent', async () => {
     let sent = 0;
     const source = fakeSource({
-      updateEncoderSettings: (settings: EncoderSettings) => {
+      updateEncoderSettings: (settings: Partial<EncoderSettings>) => {
         sent += 1;
-        return Promise.resolve(settings);
+        return Promise.resolve({ ...SAVED, ...settings });
       },
     });
     const target = await mountPanel(source);
@@ -381,7 +372,7 @@ describe('the encoder section', () => {
   });
 
   it('puts the shipped defaults back', async () => {
-    const sent: { value: EncoderSettings | null } = { value: null };
+    const sent: { value: Partial<EncoderSettings> | null } = { value: null };
     const source = fakeSource({
       encoderSettings: () =>
         Promise.resolve({
@@ -392,9 +383,9 @@ describe('the encoder section', () => {
           fps: 120,
           rate_control: 'vbr',
         }),
-      updateEncoderSettings: (settings: EncoderSettings) => {
+      updateEncoderSettings: (settings: Partial<EncoderSettings>) => {
         sent.value = settings;
-        return Promise.resolve(settings);
+        return Promise.resolve({ ...SAVED, ...settings });
       },
     });
     const target = await mountPanel(source);
@@ -410,11 +401,11 @@ describe('the encoder section', () => {
   });
 
   it('sends the three-state zero-copy setting as the backend expects it', async () => {
-    const sent: { value: EncoderSettings | null } = { value: null };
+    const sent: { value: Partial<EncoderSettings> | null } = { value: null };
     const source = fakeSource({
-      updateEncoderSettings: (settings: EncoderSettings) => {
+      updateEncoderSettings: (settings: Partial<EncoderSettings>) => {
         sent.value = settings;
-        return Promise.resolve(settings);
+        return Promise.resolve({ ...SAVED, ...settings });
       },
     });
     const target = await mountPanel(source);
@@ -423,7 +414,7 @@ describe('the encoder section', () => {
     expect(select(target, 'Zero-copy capture')?.value).toBe('auto');
     button(target, 'Apply encoder')?.click();
     await settle();
-    expect(sent.value?.zero_copy).toBeNull();
+    expect(sent.value).not.toHaveProperty('zero_copy');
 
     const zeroCopy = select(target, 'Zero-copy capture');
     zeroCopy!.value = 'off';
@@ -432,6 +423,13 @@ describe('the encoder section', () => {
     button(target, 'Apply encoder')?.click();
     await settle();
     expect(sent.value?.zero_copy).toBe(false);
+
+    zeroCopy!.value = 'auto';
+    zeroCopy!.dispatchEvent(new Event('change', { bubbles: true }));
+    await tick();
+    button(target, 'Apply encoder')?.click();
+    await settle();
+    expect(sent.value?.zero_copy).toBeNull();
   });
 
   it('names the display it is recording and the rate that display runs at', async () => {

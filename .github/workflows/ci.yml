@@ -34,8 +34,7 @@
 #     std is enough for the cross-checkable crates;
 #   - the desktop frontend: clean install, typecheck (`svelte-check`), unit tests
 #     (`vitest`) and a production build; and then the desktop shell's own Rust tests;
-#   - the verification harness, in software-encoder mode, as a *report* rather than as a
-#     gate.
+#   - the Chromium UI checks and the software-encoder verification harness.
 #
 # WHAT IT DOES NOT COVER
 #
@@ -63,12 +62,8 @@
 #     `docs/verification-status.md` records the whole workspace, bundled SQLite
 #     included, building *and its tests running* on the Windows box. What this job
 #     cannot do is carry that check; it needs a Windows runner or a human.
-#   - The verification harness is not a gate here. On a hosted runner half its checks
-#     cannot be performed at all — no GPU encoder, no interactive desktop — and the
-#     harness says so per check rather than pretending otherwise. The step therefore
-#     runs non-blocking and its report is uploaded as an artefact: what it buys is that
-#     the harness keeps building and its report stays fresh, which is what makes it
-#     evidence rather than a script nobody has run in a year.
+#   - A hosted runner has no interactive desktop or hardware encoder. The harness
+#     records those checks as unavailable. Failed checks still fail the job.
 #
 # ---------------------------------------------------------------------------
 # THE OTHER JOBS
@@ -247,22 +242,9 @@ jobs:
           npm test
           npm run build
 
-      - name: Screenshot harness (report, not a gate)
-        # The README advertises the screenshot run as part of the verification story, so
-        # it runs here: the twenty states of the window, checked in a real Chromium.
-        #
-        # It is `continue-on-error` for the same reason the verification harness is. The
-        # shots assert on layout, and layout assertions are the kind of thing that can
-        # move under a different font or a slower runner. What it buys is that the
-        # harness keeps working and its output stays inspectable — the pictures are
-        # uploaded below.
-        #
-        # It also covers a class of bug nothing else did: the harness drives the window
-        # through the `ClipSource` seam, so a method added to that interface and not to
-        # the harness's fake is a `TypeError` in the window, invisible to the unit
-        # tests. `src/lib/clip-source-contract.test.ts` now fails the build for that;
-        # this step is what shows the run as a whole.
-        continue-on-error: true
+      - name: Check desktop flows in Chromium
+        # The isolated shots build exercises short windows and catches unhandled
+        # IPC failures that component tests can miss.
         working-directory: apps/desktop
         run: npm run shots
 
@@ -271,7 +253,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-screenshots
-          path: target/desktop-shots
+          path: target/desktop-shots/*.png
           if-no-files-found: ignore
 
       - name: Desktop shell Rust tests
@@ -316,19 +298,12 @@ jobs:
           cargo clippy --locked --workspace --lib --bins -- -D warnings
           cd apps/desktop/src-tauri && cargo clippy --locked -- -D warnings
 
-      - name: Verification harness (software encoder; report, not a gate)
-        # The harness drives the real clip path and writes a report a human can read and
-        # attach to an issue. Half of its checks need a GPU encoder and an interactive
-        # desktop, neither of which a hosted runner has, so those checks are *reported,
-        # not judged* — and the run still exits 0, which is why this step is
-        # `continue-on-error` and not a gate.
-        #
-        # What it buys is that the harness keeps compiling and its report stays fresh.
-        # A harness that stopped building would stop being evidence, and an evidence
-        # machine nobody runs is a machine nobody believes. The report is uploaded
-        # below so the run is inspectable after the fact.
-        continue-on-error: true
-        run: cargo --locked xtask verify --dev-software-encoder --seconds 30
+      - name: Verify the synthetic recording and clip
+        # Without --strict only failed checks affect the exit code.
+        run: |
+          cargo --locked xtask verify --dev-software-encoder --seconds 30
+          version="$(python3 -I scripts/check-release-version.py)"
+          test "$(target/release/replayed-cli --version)" = "replayed-cli ${version#version=}"
 
       - name: Upload the verification report
         if: always()
@@ -469,7 +444,9 @@ jobs:
         # rated moderate, or a fix ships, this step says so by failing.
         if: ${{ !cancelled() }}
         working-directory: apps/desktop
-        run: npm audit --audit-level=moderate
+        run: |
+          npm audit --audit-level=moderate
+          npm audit --omit=dev --audit-level=moderate
       - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
         if: ${{ !cancelled() }}
         env:
@@ -551,8 +528,9 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: 1
         run: |
           brew install ffmpeg
-          cp "$(brew --prefix)/bin/ffmpeg" binaries/ffmpeg
-          cp "$(brew --prefix)/bin/ffprobe" binaries/ffprobe
+          # Retain owner write permission so Tauri can refresh cached resources.
+          install -m 755 "$(brew --prefix)/bin/ffmpeg" binaries/ffmpeg
+          install -m 755 "$(brew --prefix)/bin/ffprobe" binaries/ffprobe
 
       - name: Install the frontend dependencies
         working-directory: apps/desktop
@@ -567,61 +545,15 @@ jobs:
         working-directory: apps/desktop
         run: npm run tauri -- build --bundles app --no-sign -- --locked
 
-      - name: Check the bundle carries the pinned sidecar
-        # The bundle must carry the *pinned* ffmpeg, not merely a file called "ffmpeg":
-        # the only `ffmpeg` in this bundle is the one the step above hand-copied from
-        # Homebrew, and the artifact that is actually pinned and checksum-verified is
-        # `ffmpeg.exe`. The chain is checked end to end — the archive the fetch step
-        # downloaded must still hash to the value `xtask/sidecars.toml` records, the file
-        # extracted from that archive must be byte for byte the one in the bundle, and
-        # the host pair must be there too, because the host pair is what an installed
-        # application discovers.
+      - name: Check the bundle carries the pinned sidecars
         run: |
           set -euo pipefail
           app=$(find apps/desktop/src-tauri/target/release/bundle -maxdepth 2 -name '*.app' | head -1)
           test -n "$app" || { echo "no .app was bundled"; exit 1; }
-          echo "bundled: $app"
-
-          for name in ffmpeg ffprobe ffmpeg.exe ffprobe.exe; do
-            found=$(find "$app" -type f -name "$name" | head -1)
-            test -n "$found" || {
-              echo "the bundle carries no $name; it contains:"
-              find "$app" -type f | head -40
-              exit 1
-            }
-            echo "$name: $found"
-          done
-
-          # The pin, read from the manifest: the sha256 recorded for the Windows entry.
-          # Parsed with awk rather than a TOML tool: the runner has none, and the block
-          # structure of the file is simple enough to read this way. The order of the two
-          # keys inside a block does not matter.
-          pin=$(awk '
-            function flush() { if (target == "x86_64-pc-windows-msvc" && sha != "") { print sha; exit } }
-            /^\[\[platform\]\]/ { flush(); target = ""; sha = ""; next }
-            /^target[[:space:]]*=/ { target = $3; gsub(/"/, "", target); next }
-            /^sha256[[:space:]]*=/ { sha = $3; gsub(/"/, "", sha); next }
-            END { flush() }
-          ' xtask/sidecars.toml)
-          test -n "$pin" || { echo "no recorded sha256 for x86_64-pc-windows-msvc"; exit 1; }
-
-          # The archive the fetch step downloaded, hashed again and compared with the pin.
-          archive=$(find target/sidecars -maxdepth 1 -type f -name 'x86_64-pc-windows-msvc.*' -print -quit)
-          test -n "$archive" || { echo "the fetch left no archive behind"; exit 1; }
-          actual=$(shasum -a 256 "$archive" | cut -d' ' -f1)
-          test "$actual" = "$pin" || {
-            echo "the fetched archive does not match the pin"; exit 1;
-          }
-          echo "archive: $archive  sha256 $actual  (matches the pin)"
-
-          # And the file that archive produced, which is what the bundle must carry.
-          bundled=$(find "$app" -type f -name 'ffmpeg.exe' | head -1)
-          extracted=$(shasum -a 256 binaries/ffmpeg.exe | cut -d' ' -f1)
-          inbundle=$(shasum -a 256 "$bundled" | cut -d' ' -f1)
-          test "$inbundle" = "$extracted" || {
-            echo "the bundled ffmpeg.exe is not the file the pinned archive produced"; exit 1;
-          }
-          echo "the bundled ffmpeg.exe is byte for byte the file the pinned archive produced"
+          resources="$app/Contents/Resources"
+          test -f "$resources/binaries/ffmpeg"
+          test -f "$resources/binaries/ffprobe"
+          python3 -I scripts/check-bundled-sidecars.py "$resources"
 
   # The Windows installer, built and inspected but never published (docs/packaging.md §5.7).
   #
@@ -689,40 +621,21 @@ jobs:
         working-directory: apps/desktop
         run: npm run tauri -- build --target x86_64-pc-windows-msvc --no-sign -- --locked
 
-      - name: Check the installer exists and carries the sidecars
-        # Lists the NSIS archive with 7-Zip (preinstalled on the runner); does not run it.
+      - name: Verify the installed media tools and run the binary guard
         shell: pwsh
         run: |
           $dir = "apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis"
-          $exe = Get-ChildItem -Path $dir -Filter '*-setup.exe' | Select-Object -First 1
-          if (-not $exe) { throw "no NSIS installer was produced in $dir" }
-          Write-Host "installer: $($exe.FullName) ($($exe.Length) bytes)"
-          $listing = & 7z l $exe.FullName | Out-String
-          foreach ($name in 'ffmpeg.exe', 'ffprobe.exe', 'replayed.exe') {
-            if ($listing -notmatch [regex]::Escape($name)) {
-              Write-Host $listing
-              throw "the installer does not contain $name"
-            }
-          }
-
-      - name: Anti-cheat guard on the executable the installer ships
-        # The binary half of docs/anti-cheat.md, on the file a user would run. The source
-        # guard (supply-chain job) reads our code; a dependency that calls `SendInput` never
-        # appears in it. The import table of what ships does, and so does the string scan for
-        # a name looked up at run time. The installer is unpacked with 7-Zip and the
-        # `replayed.exe` inside it is read. The sidecar `ffmpeg.exe` / `ffprobe.exe` are
-        # third-party binaries and are not checked here. The release workflow runs the same
-        # step before it publishes.
-        shell: pwsh
-        run: |
-          $dir = "apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis"
-          $exe = Get-ChildItem -Path $dir -Filter '*-setup.exe' | Select-Object -First 1
+          $found = @(Get-ChildItem -Path $dir -Filter 'replayed_*_x64-setup.exe' -File)
+          if ($found.Count -ne 1) { throw "expected exactly one NSIS installer in $dir" }
+          $exe = $found[0]
           $out = Join-Path $env:RUNNER_TEMP 'installer-contents'
           if (Test-Path $out) { Remove-Item -Recurse -Force $out }
           & 7z x -y "-o$out" $exe.FullName | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "7z could not unpack the installer" }
           $exes = @(Get-ChildItem -Path $out -Recurse -Filter 'replayed.exe' -File)
           if ($exes.Count -ne 1) { throw "expected one replayed.exe in the installer, found $($exes.Count)" }
+          & python -I scripts/check-bundled-sidecars.py $exes[0].Directory.FullName
+          if ($LASTEXITCODE -ne 0) { throw "the installer media tools do not match the reviewed pair" }
           & bash scripts/check-forbidden-apis.sh --binary $exes[0].FullName
           if ($LASTEXITCODE -ne 0) {
             throw "the executable the installer ships names a forbidden Windows API (docs/anti-cheat.md)"

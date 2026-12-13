@@ -141,20 +141,21 @@ npx @tauri-apps/cli@^2 dev      # cargo-tauri is not installed globally
 
 ```sh
 cd apps/desktop
-npm run shots          # build, serve dist/, screenshot it headlessly into target/
+npm run shots          # build and screenshot under target/desktop-shots/
 ```
 
-`npm run shots` builds the frontend, serves `dist/` from a throwaway static server, loads it
-in headless Chromium with the Tauri IPC replaced by a mock, drives the real UI with real
-pointer events and writes PNGs plus a per-shot blank-detection table to
-`<repo>/target/desktop-shots/` (gitignored). It fails on a blank, transparent, white or
-error-page screenshot, on a contrast ratio below WCAG AA, and on any console, page or HTTP
-error it cannot explain.
+`npm run shots` runs Vite in `shots` mode and serves `<repo>/target/desktop-shots/dist/`
+on loopback. Playwright drives the UI in headless Chromium, writes PNGs into
+`<repo>/target/desktop-shots/` and prints a table of pixel checks. The run fails on blank,
+transparent, white or error-page screenshots, low contrast or unexpected console, page
+or HTTP errors.
 
-The mock reaches the window through the test-only seam in `src/main.ts`: the page must be
-loaded with `?test-clip-source=1` *and* have set `globalThis.__replayedClipSource`, so a
-shipped window — loaded from `tauri://localhost/` — cannot be armed at all. Headless
-Chromium is downloaded into `target/desktop-shots/browsers/` on first use
+Only the `shots` build accepts the mock `ClipSource` through `src/main.ts`. The harness
+sets `globalThis.__replayedClipSource` and loads the page with `?test-clip-source=1`.
+The regular production build in `apps/desktop/dist/` omits this code and source maps.
+The harness leaves that directory untouched.
+
+Headless Chromium is downloaded into `target/desktop-shots/browsers/` on first use
 (`npm run shots:browser` does just that step). Media for the fixtures is generated with the
 ffmpeg on `PATH`; without ffmpeg the run still produces screenshots and says so.
 
@@ -215,7 +216,7 @@ files reach the webview through the asset protocol instead.
   `replayed-media` looks for them — and the Windows installer was **built, installed, run,
   uninstalled and reinstalled** on the Windows test machine on 2026-09-26
   ([`../../docs/packaging.md`](../../docs/packaging.md) §3.5). The artifacts are still
-  unsigned, the icon is a placeholder and there is no updater. Read
+  unsigned by Authenticode. The updater still needs a signed end-to-end Windows run. Read
   [`../../docs/packaging.md`](../../docs/packaging.md) before treating any of
   this as shippable.
 
@@ -234,7 +235,7 @@ Run and passing:
 cd apps/desktop && npm test          # 292 vitest tests
 cd apps/desktop && npm run build     # vite production build
 cd apps/desktop && npm run check     # svelte-check: 0 errors, 0 warnings
-cd apps/desktop && npm run shots     # 21 screenshots, 234 checks, 0 failures
+cd apps/desktop && npm run shots     # 21 screenshots, 236 checks, 0 failures
 cd apps/desktop/src-tauri && cargo test    # 258 tests, against a real store and real ffmpeg
 cd apps/desktop/src-tauri && cargo clippy  # no warnings in shipping code
 ```
@@ -248,17 +249,14 @@ anything that is not a release:
 cd apps/desktop && npm run tauri -- build --no-sign
 ```
 
-**Seen, headlessly:** the frontend rendered in Chromium at 1280x800, in eighteen states
-(twenty-one screenshots), with the
-built bundle and a mocked `ClipSource` — the clip list, the detail view, the timeline, a
+**Headless verification** covers seventeen states and twenty-one screenshots in Chromium,
+including the 940×600 minimum window. The scenarios cover the clip list, the detail view, the timeline, a
 drag of both trim handles (3240ms → 9331ms, from real pointer input), a scrub that moved both
-the playhead and the `<video>`, the trim notice, the recorder bar while it is recording
-(the chord to press and the sentence that explains closing the window are in it), and a
+the playhead and the `<video>`, the trim notice, arming the game watcher, the pending clip
+count and the warning about losing unsaved footage on Stop. They also cover a
 state where the hotkey could **not** be registered (`11-hotkey-not-installed`: the alert, the
 reason and the second-instance case, with Start recording still offered, because the window
-works without a hotkey). Text contrast was measured, not eyeballed (6.5:1 to 16:1 against
-their own backgrounds). `npm run shots` regenerates all of it and is the check that fails if
-any of it breaks.
+works without a hotkey). The harness checks text contrast against the rendered backgrounds.
 
 **The Tauri window itself has been opened — once, on Windows.** The installer was built,
 installed and run on the Windows test machine on 2026-09-26, in a real session 1

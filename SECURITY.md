@@ -101,11 +101,12 @@ project's own GitHub release page:
 https://github.com/FisiFla/replayed/releases/latest/download/latest.json
 ```
 
-The frontend cannot change it, and the webview cannot open a connection of its own: the
-content security policy's `connect-src` is `ipc: http://ipc.localhost`, and the request is
-made by the Rust side of the updater plugin, not by the window. The webview's only
-permissions for it are `updater:allow-check` and `updater:allow-download-and-install`
-(`apps/desktop/src-tauri/capabilities/default.json`).
+The window invokes the shell's argument-free `check_update` command. The shell sets the
+timeout, uses the configured endpoint and accepts only this repository's versioned Windows
+installer URL. It returns an opaque handle in the requesting window. `install_update`
+accepts only a checked offer from that window. The webview has no direct updater capability
+and cannot supply a proxy, headers, target or download URL. GitHub may redirect the actual
+transfer to its asset hosting service.
 
 **The trust anchor is the pinned minisign public key.** `plugins.updater.pubkey` in
 `tauri.conf.json` holds the public half of the release key pair. It is compiled into the
@@ -124,36 +125,23 @@ Every artifact the updater downloads is checked against it **before it is instal
   URL and signature and force a downgrade onto a validly signed build. With it, the
   signed version and the announced version have to agree.
 
-**The private key never ships.** It lives only in the release pipeline's secrets
-(`TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) and in the
-maintainer's own storage; it is not in this repository, not in the installer, and not in
-the application's data directory. The Tauri CLI signs with whatever key it is given and only
-warns when that is not the pinned one, so the release pipeline checks the signature itself
-(`scripts/verify-updater-signature.py`, before the draft exists and again on the bytes GitHub
-stored): a release signed with the wrong key fails at the pipeline rather than on a user's
-machine.
+**The private key must stay outside the app.** The release workflow needs
+`TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` in the protected
+`release` environment. The workflow verifies the signature against the pinned key before
+creating a draft and again on the bytes downloaded from that draft.
 
-**Installing an update ends a running recording, and asks first.** The installer replaces the
-executable and the application exits, which would cut a recording off where it stands. So the
-install first asks the shell to prepare for it (`prepare_for_update`). The shell, not the page's
-last poll, decides whether a recording is running: if one is, it refuses unless the call says the
-user agreed to stop it, and the Updates panel then asks. Nothing is stopped or downloaded until
-the user answers; agreeing stops and finalises the recording (the same stop as the Stop button)
-before the installer starts, and declining leaves the recording running and the update
-uninstalled. The updater ends the process directly once the installer has run, which skips the
-exit path that normally stops the recorder and finalises the segment in flight; this check is the
-only guard on that path. If the stop fails, the install is not attempted
-(`apps/desktop/src-tauri/src/commands/recorder.rs::prepare_for_update`,
-`apps/desktop/src/lib/updater.ts::prepareToInstall`). This is a consent step in the user's own
-window, not a defence against the webview.
+**Recording during an update.** The panel asks the Rust shell to prepare for installation.
+An active recording or an armed game watcher requires confirmation. Declining leaves it
+alone. Accepting stops the watcher or finalises the recording. A stop error blocks the update.
+After the signed download, the shell checks for activity again and holds the recorder's
+transition lock through installation. A recording started during the download blocks the
+install and requires fresh consent. This matters because the Windows updater exits directly,
+bypassing the normal recorder shutdown path. The prompt assumes a trustworthy UI.
 
-**What this does not protect against.** The updater inherits the platform's trust: the
-request is made with the platform's certificate roots, so whoever controls the DNS or the
-network path to `github.com` can serve *a* manifest — but not one whose artifact carries
-a signature from the pinned key. And the release pipeline itself is a trust anchor: whoever
-can publish a release under this repository's identity can ship an artifact the updater
-will accept. That is the same trust the GitHub Releases page already carries, and the
-pipeline is the only place the signing key is used.
+**Limits.** The platform's TLS roots protect transport. The manifest itself is unsigned.
+A compromised release page can withhold an update or alter its description. Installing new
+code through the updater still requires a valid signature for the stated version. Protect
+the signing key and review the exact commit before approving a release.
 
 **What has not been verified.** The signature check path is unit-tested
 (`apps/desktop/src-tauri/tests/updater.rs`), but **no release has ever been signed with
@@ -302,15 +290,10 @@ treated as untrusted input, not as the application.
 - **Strict CSP** (`apps/desktop/src-tauri/tauri.conf.json`, `app.security.csp`):
   `default-src 'self'`, no `object-src`, no `base-uri`, no `form-action`, no
   `frame-ancestors`.
-- **No filesystem, shell, http, dialog or notification capability**
-  (`apps/desktop/src-tauri/capabilities/default.json`): `core:default` and the updater's two
-  commands (`updater:allow-check`, `updater:allow-download-and-install`) — and nothing else.
-  The folder picker and the "clip saved" toast are driven from Rust, which the capability
-  system does not gate, so the page cannot call either itself. The updater
-  permissions are **not** an http capability: they let the *Rust side* make the one
-  request described above, to the one URL pinned in `tauri.conf.json`. The webview still
-  has no way to open a connection of its own — the CSP's `connect-src` is
-  `ipc: http://ipc.localhost` — and it cannot name a different endpoint.
+- **Only `core:default` is granted** in `apps/desktop/src-tauri/capabilities/default.json`.
+  The Rust shell mediates folder selection, notifications and updates. No filesystem,
+  shell, HTTP, dialog, notification or updater plugin commands are granted to the page.
+  The CSP limits `connect-src` to `ipc: http://ipc.localhost`.
 - **The asset protocol is the window's only read channel**, so its scope is the boundary.
   The static scope is the default layout
   (`$LOCALDATA/replayed/clips/**`, `$LOCALDATA/replayed/thumbnails/**`) and the runtime
@@ -328,15 +311,13 @@ treated as untrusted input, not as the application.
 
 ### The test seam
 
-`apps/desktop/src/main.ts` has one seam: the `?test-clip-source` query parameter together
-with `globalThis.__replayedClipSource`, which replaces the **entire** IPC surface with a
-fake. It exists for the screenshot harness (`scripts/shots.mjs`, headless Chromium).
+The screenshot harness (`apps/desktop/scripts/shots.mjs`) builds a separate frontend with
+Vite's `shots` mode under `target/desktop-shots/dist/`. Only that mode lets
+`apps/desktop/src/main.ts` read a fake `ClipSource` from `globalThis.__replayedClipSource`
+when the URL includes `?test-clip-source`. Child panels receive the same source from the app.
 
-It belongs in this threat model, plainly: **both** halves are required, and a shipped
-window is loaded with no query string, so reaching it needs prior script execution in the
-window. That is a capability an attacker who already has script execution in the webview
-would have anyway — but it is a real one, and it is stated here rather than left to be
-discovered. Nothing in the application reads either half.
+Tauri packages the ordinary production build from `apps/desktop/dist/`. A build test checks
+that its assets omit both override markers and source maps.
 
 ---
 

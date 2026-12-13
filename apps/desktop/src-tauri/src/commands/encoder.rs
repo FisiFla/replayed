@@ -46,7 +46,7 @@ use std::path::Path;
 /// Mirrored by hand in `src/lib/types.ts`, and pinned by a test below that asserts the exact
 /// JSON keys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct EncoderSettings {
     /// `[encode] vendor`: `"auto"`, `"nvenc"`, `"qsv"` or `"amf"`.
     pub vendor: String,
@@ -175,19 +175,30 @@ pub fn encoder_settings(config_path: &Path) -> Result<EncoderSettings, CommandEr
     config::read_encoder_settings(config_path)
 }
 
-/// Validate the settings, write them, and report what was actually stored.
-///
-/// The answer is read back from the file rather than echoed: what was stored is what the file
-/// says, after the defaults have been filled in. A validation failure writes nothing.
+/// Capture and Encoder share fps and output_size. Merge only the submitted keys
+/// under the same lock as Capture, including the read, validation and read-back.
+/// An omitted zero_copy preserves the setting. Explicit null returns it to auto.
 pub fn update_encoder_settings(
     config_path: &Path,
-    settings: &EncoderSettings,
+    settings: serde_json::Map<String, serde_json::Value>,
 ) -> Result<EncoderSettings, CommandError> {
-    validate(settings)?;
-    // The write and the read back are one sequence: the panel is told what was stored, and that
-    // answer has to come from the file the write produced.
     let _guard = config::settings_write_lock();
-    config::write_encoder_settings_locked(config_path, settings)?;
+    let current = config::read_encoder_settings(config_path)?;
+    if settings.is_empty() {
+        return Ok(current);
+    }
+    let mut merged = serde_json::json!(current);
+    for (key, value) in settings {
+        merged[key] = value;
+    }
+    let next: EncoderSettings = serde_json::from_value(merged).map_err(|err| {
+        CommandError::new(
+            ErrorCode::InvalidInput,
+            format!("invalid encoder settings: {err}"),
+        )
+    })?;
+    validate(&next)?;
+    config::write_encoder_settings_locked(config_path, &next)?;
     config::read_encoder_settings(config_path)
 }
 
@@ -601,7 +612,11 @@ mod tests {
         wanted.preset = "medium".to_string();
         wanted.audio_bitrate_kbps = 128;
 
-        let stored = update_encoder_settings(&path, &wanted).unwrap();
+        let stored = update_encoder_settings(
+            &path,
+            serde_json::json!(wanted).as_object().unwrap().clone(),
+        )
+        .unwrap();
 
         assert_eq!(stored, wanted, "what was stored is what was sent");
         let text = std::fs::read_to_string(&path).unwrap();
@@ -618,6 +633,32 @@ mod tests {
         assert_eq!(encoder_settings(&path).unwrap(), wanted);
     }
 
+    #[test]
+    fn encoder_edits_preserve_capture_changes_and_distinguish_auto_from_omission() {
+        let (_dir, path) =
+            config_with("[encode]\nfps = 120\noutput_size = '1280x720'\nzero_copy = false\n");
+        let patch = |value: serde_json::Value| {
+            update_encoder_settings(&path, value.as_object().unwrap().clone())
+        };
+        let saved = patch(serde_json::json!({"bitrate_kbps": 24000})).unwrap();
+        assert_eq!(saved.bitrate_kbps, 24000);
+        assert_eq!(saved.fps, 120);
+        assert_eq!(saved.output_size, "1280x720");
+        assert_eq!(saved.zero_copy, Some(false));
+        // Validate against what Capture just saved, even when the patch omits the size.
+        for invalid in [
+            serde_json::json!({"zero_copy": true}),
+            serde_json::json!({"fps": null}),
+            serde_json::json!({"bitrate": 77}),
+        ] {
+            assert_eq!(patch(invalid).unwrap_err().code, ErrorCode::InvalidInput);
+            assert_eq!(encoder_settings(&path).unwrap(), saved);
+        }
+        let auto = patch(serde_json::json!({"zero_copy": null})).unwrap();
+        assert_eq!(auto.zero_copy, None);
+        assert_eq!(auto.fps, 120);
+    }
+
     /// A rejected setting writes nothing.
     #[test]
     fn a_rejected_setting_writes_nothing() {
@@ -626,7 +667,11 @@ mod tests {
         let mut wanted = settings();
         wanted.rate_control = "crf".to_string();
 
-        let err = update_encoder_settings(&path, &wanted).unwrap_err();
+        let err = update_encoder_settings(
+            &path,
+            serde_json::json!(wanted).as_object().unwrap().clone(),
+        )
+        .unwrap_err();
 
         assert_eq!(err.code, ErrorCode::InvalidInput);
         assert!(

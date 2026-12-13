@@ -10,7 +10,7 @@ use replayed_recorder::config::{
     BufferSection, CaptureSection, EncodeSection, MicSection, RecorderSection, StorageSection,
 };
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::Path;
 
 #[derive(Debug, Deserialize)]
 pub struct Config {
@@ -75,7 +75,7 @@ impl Config {
         Ok(cfg)
     }
 
-    pub fn load(path: &PathBuf) -> Result<Self> {
+    pub fn load(path: &Path) -> Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         Self::from_toml(&text)
@@ -106,7 +106,7 @@ impl Config {
     /// | rule | refused |
     /// |---|---|
     /// | `events.gsi_port` | anything but `0` (listener off) or `1024..=65535` |
-    /// | `audio.codec` | anything but `"aac"` (the `[audio]` section's only parser is the CLI) |
+    /// | `audio.codec` | anything but `"aac"` |
     /// | `audio.source` | anything but `"loopback"` |
     ///
     /// Checked elsewhere in the CLI's startup, not in this function: the hotkey chord

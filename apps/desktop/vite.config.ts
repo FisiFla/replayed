@@ -30,7 +30,6 @@ export default defineConfig({
     // engines Tauri actually uses: WebView2 (Chromium) on Windows and WKWebView on the
     // macOS development host.
     target: 'es2022',
-    sourcemap: true,
   },
 
   // Svelte's package exports a server build unless told otherwise, and its `mount` throws

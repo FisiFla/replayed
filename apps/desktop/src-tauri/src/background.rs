@@ -292,6 +292,9 @@ impl TrayView<'_> {
                 "replayed — recording. Press {} to take a clip.",
                 self.hotkey.chord
             ),
+            TrayState::Idle if self.status.watching_games => {
+                "replayed — watching for a game. Choose Stop watching to turn it off.".to_string()
+            }
             TrayState::Idle => format!(
                 "replayed — not recording. Press {} for a clip once recording is on.",
                 self.hotkey.chord
@@ -372,6 +375,9 @@ impl MenuAction {
             MenuAction::ShowHideWindow if view.window_visible => "Hide the window".to_string(),
             MenuAction::ShowHideWindow => "Show the window".to_string(),
             MenuAction::ToggleRecording if view.status.running => "Stop recording".to_string(),
+            MenuAction::ToggleRecording if view.status.watching_games => {
+                "Stop watching".to_string()
+            }
             MenuAction::ToggleRecording => "Start recording".to_string(),
             MenuAction::SaveClip => "Save clip now".to_string(),
             MenuAction::OpenConfig if view.config_exists => "Open config file".to_string(),
@@ -465,7 +471,7 @@ pub fn dispatch(action: MenuAction, shell: &impl Shell) -> Outcome {
         },
 
         MenuAction::ToggleRecording => match shell.status() {
-            Ok(status) if status.running => match shell.stop_recording() {
+            Ok(status) if status.running || status.watching_games => match shell.stop_recording() {
                 Ok(_) => Outcome::RecordingStopped,
                 Err(err) => Outcome::Refused(err.message),
             },
@@ -1091,6 +1097,7 @@ mod tests {
         calls: RefCell<Vec<&'static str>>,
         visible: bool,
         running: bool,
+        watching: bool,
         /// The reason `clip_now` fails with, when it should.
         clip_fails: Option<&'static str>,
         /// The same for `start_recording` — the ffmpeg-missing case.
@@ -1107,6 +1114,7 @@ mod tests {
                 calls: RefCell::new(Vec::new()),
                 visible: false,
                 running: false,
+                watching: false,
                 clip_fails: None,
                 start_fails: None,
                 stop_fails: None,
@@ -1148,7 +1156,10 @@ mod tests {
         }
         fn status(&self) -> Result<RecordingStatusDto, CommandError> {
             self.record("status");
-            Ok(status(self.running, None))
+            Ok(RecordingStatusDto {
+                watching_games: self.watching,
+                ..status(self.running, None)
+            })
         }
         fn start_recording(&self) -> Result<RecordingStatusDto, CommandError> {
             self.record("start_recording");
@@ -1669,6 +1680,25 @@ mod tests {
             Outcome::RecordingStopped
         );
         assert_eq!(running.calls(), ["status", "stop_recording"]);
+    }
+
+    #[test]
+    fn an_armed_watcher_can_be_stopped_from_the_tray_or_toggle_hotkey() {
+        let watcher = FakeShell {
+            watching: true,
+            ..FakeShell::default()
+        };
+        let key = HotkeyStatus::installed("Ctrl+F8");
+        let state = watcher.status().unwrap();
+        let tray = view(&state, &key, true);
+        assert_eq!(MenuAction::ToggleRecording.label(&tray), "Stop watching");
+        assert!(!MenuAction::SaveClip.enabled(&tray));
+        assert!(tray.tooltip().contains("watching for a game"));
+        assert_eq!(
+            dispatch(MenuAction::ToggleRecording, &watcher),
+            Outcome::RecordingStopped
+        );
+        assert_eq!(watcher.calls(), ["status", "status", "stop_recording"]);
     }
 
     #[test]

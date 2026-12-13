@@ -36,7 +36,7 @@ rest of the repository rather than invented here:
 |---|---|---|
 | `productName` | `replayed` | the product's own name, and what the installer shows; §3.3 records when it changed and why the install directory follows it |
 | `mainBinaryName` | `replayed` | without it the installed executable would be `replayed-desktop`, the Cargo package name |
-| `version` | `0.2.1` | written in six places that `scripts/check-release-version.py` keeps in step (§5.10) |
+| `version` | `0.3.0-rc.1` | written in six places that `scripts/check-release-version.py` keeps in step (§5.10) |
 | `identifier` | `io.github.fisifla.replayed` | reverse-DNS of the project's owner (`github.com/FisiFla`, the maintainer's address in the git history). Fixed now on purpose: it is the Windows uninstall key and the macOS bundle id |
 | `publisher` | `FisiFla` | the copyright holder in `LICENSE-MIT` and the GitHub account that owns the repository |
 | `copyright` | `Copyright (c) 2026 FisiFla` | verbatim from `LICENSE-MIT` |
@@ -84,23 +84,13 @@ templates):
 
 ### 2.3 How the app finds them (`crates/media/src/binaries.rs`)
 
-`FfmpegBinaries::discover` searches, in this order, and takes the first directory holding both
-binaries:
+Desktop release builds use `FfmpegBinaries::bundled`. Both files must be present in the
+directory in §2.2. A missing file, symlink or Windows junction blocks recording. The app
+can still open the library and explain how to repair the install.
 
-1. **an explicit directory**, if the caller named one (nothing in the application does today);
-2. **next to the executable** — `<exe dir>/binaries/`. On Windows this is the installation
-   directory, i.e. exactly where the installer's resource mapping puts them;
-3. **inside the installed bundle's resources** — `<exe dir>/../Resources/binaries/`, which is
-   the macOS `.app` layout. This is the candidate that did not exist before, and without it a
-   packaged macOS app never looks inside itself;
-4. **a checkout's `binaries/`**, found by walking up from the executable to the first directory
-   with a `Cargo.toml` — the *development-only* fallback that a `cargo run` executable needs,
-   since it lives in `target/<profile>/`;
-5. **`PATH`**, last, because a system ffmpeg is the one source replayed cannot vouch for (the
-   LGPL-only, hardware-encoder-only assumptions of spec §2 do not hold for an arbitrary build).
-
-Everything an installer can produce outranks everything a developer's machine can produce, and
-the failure message names every location it searched, in order.
+The CLI and development builds use `FfmpegBinaries::discover`. They can also use an
+explicit path, the checkout's `binaries/` directory, or `PATH`. An FFmpeg launcher that
+spawns another process cannot authenticate as the audio peer. Point at the actual binary.
 
 ### 2.4 Why `binaries/.gitkeep` is tracked
 
@@ -121,13 +111,9 @@ compiled, before any installer is written — if `binaries/` does not hold the p
 names the host platform needs, and prints the sizes and destination of what it is about to
 embed. It is not run by `tauri dev`.
 
-What that check does **not** do: prove the files are a real, working, correctly-licensed
-ffmpeg. Only `cargo xtask sidecars fetch` proves that, by verifying the archive's pinned hash.
-§4.2 is the case where this matters. It also does not stop a *second* platform's sidecars being
-bundled: the mapping copies the whole directory, so a checkout holding both the fetched Windows
-pair and a macOS one embeds both (§4.1 shows the 201 MiB difference that makes). The check
-prints what else it found rather than failing on it, because a developer working across both
-platforms from one checkout is a normal thing to be doing.
+The staging check rejects linked files and unexpected contents. On macOS it permits the
+Windows pair alongside the host pair for the CI exercise in §4.1. The installer check in
+§5.10 verifies the actual media bytes against the archive pin after unpacking.
 
 ---
 
@@ -162,8 +148,8 @@ produced from macOS**, because the installer cannot be built here — §3.5 reco
 that was built on the Windows test machine, and it is named as above):
 
 ```text
-apps\desktop\src-tauri\target\x86_64-pc-windows-msvc\release\bundle\nsis\replayed_0.2.1_x64-setup.exe
-apps\desktop\src-tauri\target\x86_64-pc-windows-msvc\release\bundle\msi\replayed_0.2.1_x64_en-US.msi   # only with --bundles msi
+apps\desktop\src-tauri\target\x86_64-pc-windows-msvc\release\bundle\nsis\replayed_0.3.0-rc.1_x64-setup.exe
+apps\desktop\src-tauri\target\x86_64-pc-windows-msvc\release\bundle\msi\replayed_0.3.0-rc.1_x64_en-US.msi   # only with --bundles msi
 ```
 
 **This is a compile-and-bundle step and nothing else. It does not launch the application.**
@@ -179,16 +165,14 @@ installer with a per-user install and no UAC prompt.
 Read from Tauri v2's NSIS template (`crates/tauri-bundler/src/bundle/windows/nsis/installer.nsi`),
 not from a run:
 
-- installs the executable and every resource to `$INSTDIR`, per-user by default:
-  `%LOCALAPPDATA%\replayed` (all-users, `C:\Program Files\replayed`, is
-  available in the UI
-  and needs elevation). `tauri.windows.conf.json` pins `installMode: currentUser` explicitly so
-  this is a decision rather than an inherited default;
+- installs the executable and resources under `%LOCALAPPDATA%\replayed` by default.
+  The Windows configuration sets
+  `bundle.windows.nsis.installMode` to `currentUser`.
 - creates a Start Menu shortcut (and an optional desktop shortcut offered by the finish page),
   and an Add/Remove Programs entry (`DisplayName`, `Publisher`, `InstallLocation`, `DisplayIcon`)
   plus `uninstall.exe`;
-- **checks and installs the WebView2 runtime if it is missing**, which by default means
-  downloading Microsoft's bootstrapper — see §5.4;
+- includes the dual license statement in `LICENSE.txt` (§1).
+- embeds the offline WebView2 installer for machines missing the runtime (§5.4).
 - refuses to install while replayed is running, and reuses the existing installation record
   when it is run over an existing one (a non-NSIS install of the same product is detected and
   the user is asked to remove it first).
@@ -203,27 +187,20 @@ not from a run:
   is not enabled; the app writes its own per-user Run entry only if you turn on *Start with
   Windows*, and the installer does not);
 - it does not check for a GPU or a hardware encoder. replayed fails loudly at *runtime* when
-  the machine cannot encode (spec §3.2), which is deliberate;
-- it has no licence page (§1).
+  the machine cannot encode (spec §3.2), which is deliberate.
 
-### 3.3 Two Windows-specific things a release has to decide
+### 3.3 Preserve the library during an upgrade or uninstall
 
-Both *were* read out of the NSIS template; §3.5 records what they actually did when the installer was first built and run on 2026-09-26.
+The default Windows installation directory and application data directory currently share
+`%LOCALAPPDATA%\replayed`. The library also supports custom clip and session locations.
+The standard Tauri data cleanup targets the bundle identifier's profile folders. The
+recording library uses a different path. Never recursively remove the installation
+directory in an installer hook.
 
-1. ~~**The install directory is also the application's data directory.**~~ *Decided and set
-   2026-09-26:* the installer gets its own directory. `productName` is now `replayed`
-   while `mainBinaryName` stays `replayed`, and Tauri derives the per-user install path from
-   the former and the installed binary's name from the latter — so an install lands in
-   `%LOCALAPPDATA%\replayed` with the exe still called `replayed.exe`, while the
-   app's data stays at `%LOCALAPPDATA%\replayed` exactly where it was and **no migration is
-   needed**. The alternative — moving the data into a subdirectory — would have been a
-   recorder/store change plus a migration for the existing install, for the same result.
-2. **The uninstaller's "delete app data" checkbox does not delete replayed's data.** It
-   removes `%APPDATA%\<identifier>` and `%LOCALAPPDATA%\<identifier>` — Tauri's directories,
-   which this app does not use. The checkbox is therefore misleading in the *safe* direction:
-   clips and the index survive an uninstall. A release should either point it at
-   `%LOCALAPPDATA%\replayed` through an NSIS hook, or drop the checkbox and say plainly that
-   recordings are never deleted by the uninstaller.
+On a clean Windows profile, seed a disposable library with a favourite clip, a saved
+session and custom settings. Compare them before and after upgrade and uninstall, then
+reinstall and confirm the files still play. Repeat with a custom library location. The
+test in §3.5 used an older build and cannot certify this candidate.
 
 ### 3.4 Checking an installer without installing it
 
@@ -311,11 +288,9 @@ this build ran: the product was renamed to `better-outplayed` on 2026-09-26 (§3
 | the host pair and `.gitkeep` | 13,064 KiB (12.8 MiB) | 1,004 bytes of placeholders |
 | the host pair *and* the fetched Windows pair | **214 MB** | 105,423,872 + 105,221,120 bytes of `.exe` files that macOS never runs |
 
-The second row is what a checkout that has fetched the Windows sidecars produces — including
-this one while the verification above was run — and the build log says so: the check prints
-`note: binaries/ also holds ffmpeg.exe, ffprobe.exe -- bundled as well`, because the mapping
-copies the **whole directory**. The `.exe` files are inert on macOS, but they are 201 MiB of
-ballast in an installer, so a real Windows build must not be staged with a macOS pair either.
+The packaging check permits the extra Windows pair on macOS so CI can inspect it.
+Windows builds accept only the two Windows programs and `.gitkeep`. Unexpected files or
+linked tools stop bundling because the resource mapping copies the whole directory.
 The listing below is from the first, smaller build:
 
 ```console
@@ -432,7 +407,7 @@ signing step. **The app was not launched to find out what Gatekeeper does with i
 | 5.4 | ~~**The installer may need the network.**~~ *Decided and set 2026-09-26:* `bundle.windows.webviewInstallMode` is now `offlineInstaller`, so the installer embeds the WebView2 runtime and the install touches no network at all. Resolved, and deliberately at the cost of size — the installer carries ~127 MB more on top of the ~201 MiB of ffmpeg sidecars, which principle 1 is worth | — | — |
 | 5.5 | **The icon is a placeholder** (§6) | it is a teal play triangle on near-black, generated at scaffold time; shipping it would look unfinished | real artwork, then `npm run tauri -- icon` |
 | 5.6 | **No uninstaller verification on Windows** — *done 2026-09-26, see §3.5.* Installed, run, uninstalled and reinstalled silently on the Windows test machine | the install lands where §3.3 said, both sidecars are inside it, the app launches and stays up, the uninstall removes the installation and the shortcut, and **the user's clips and index survive throughout** — the misleading checkbox errs in the safe direction, as §3.2 inferred | still open: an upgrade across *different* versions, and MSI |
-| 5.7 | ~~**No CI packaging job.**~~ **Done 2026-10-19.** A `package` job on `macos-latest` fetches the sidecars, builds the frontend, runs `tauri build --bundles app` and asserts the bundle actually carries the pinned ffmpeg sidecar; a `package-windows` job builds and inspects the NSIS installer. **Both now run on pushes to `main`, not only on pull requests.** A separate `.github/workflows/release.yml` turns a pushed version tag into a published GitHub Release (§5.10: four jobs, signed installer, `.sig`, `SHA256SUMS`, `latest.json`), and the unsigned installer is also kept as a workflow artifact, so a failed publish still leaves what was built | bundling is exercised on every push, the bundle configuration — the identifier, `webviewInstallMode`, the resource mapping — is read by something rather than only by hand, and there is now a path from a tag to a download. The release body says plainly that the build is **not code-signed** (5.1) and gives the SmartScreen steps | — |
+| 5.7 | ~~**No CI packaging job.**~~ **Done 2026-10-19.** A `package` job on `macos-latest` fetches the sidecars, builds the frontend, runs `tauri build --bundles app` and asserts the bundle actually carries the pinned ffmpeg sidecar; a `package-windows` job builds and inspects the NSIS installer. **Both now run on pushes to `main`, not only on pull requests.** A separate `.github/workflows/release.yml` turns a pushed version tag into a published GitHub Release (§5.10: four jobs, signed installer, `.sig`, `SHA256SUMS`, `latest.json`), and the unsigned installer is also kept as a workflow artifact, so a failed publish still leaves what was built | bundling is exercised on every push, the bundle configuration — the identifier, `webviewInstallMode`, the resource mapping — is read by something rather than only by hand, and there is now a path from a tag to a download. The release body says plainly that the build is **not code-signed** (5.1) and explains how to check the download | — |
 | 5.8 | **The `.app` has never been launched** — *the installer half is done 2026-09-26*: built on Windows and run in a real session 1, where it stayed up for 30 seconds (§3.5) | the macOS half of this row remains a statement about the artifact as *files* | a login session on macOS, which is out of scope for a headless task (§7) |
 
 Not on this list, because it is done: the sidecars *are* bundled, and discovery *does* look
@@ -489,7 +464,15 @@ jobs, and each holds only the authority it needs.
 is reachable from the default branch; every version agrees with the tag and `CHANGELOG.md` has
 its section (`scripts/check-release-version.py`); and the `CI` workflow has a successful `push` (or manual)
 run on that commit (it waits up to 30 minutes for one still running; a `pull_request` run does
-not count). The release does not re-run the tests; it refuses a commit they have not passed.
+not count). The publish job checks the tag against the same commit again before publishing.
+
+**Verify the media tools** with Python 3.11 or later. After unpacking NSIS, run
+`python -I scripts/check-bundled-sidecars.py <directory-containing-replayed.exe>` from the
+checkout that fetched the archive. The script rechecks the archive hash in `xtask/sidecars.toml`
+and compares both installed executables to its contents. Missing, duplicate, misplaced or
+modified tools fail the job. The macOS packaging job applies the same check to the inert
+Windows tools staged under `Contents/Resources`. Release desktop builds only use the
+installed pair. The CLI and development builds can still discover tools on `PATH`.
 
 **Where the signing secrets must live.** Only as two secrets used by the `sign` job, which runs
 in the **`release` environment**: add them as environment secrets of `release`, so no other job
@@ -503,9 +486,8 @@ itself, once before the draft exists and once on the bytes GitHub stored.
 with `--prerelease`, so it can never be GitHub's "latest" and so can never be what
 `releases/latest/download/latest.json` serves to installed copies. A prerelease is the safe way
 to rehearse this whole path. `workflow_dispatch` re-cuts a release: name the tag in the `tag`
-input. A stale **draft** of the tag is replaced; a release that is already **published** is
-never replaced in place (installed copies may have updated from it), so delete it by hand,
-deliberately, to re-cut.
+input. An existing draft or published release blocks the retry. Inspect a draft before
+deciding how to resolve it. Use a new version for changes to a published release.
 
 **Assets on the release:**
 

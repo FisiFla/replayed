@@ -25,8 +25,9 @@ See [CI](.github/workflows/ci.yml) for the full set of checks.
 - **The Windows cross-check needs the test feature.** From macOS, lint the Windows-only code with
   `cargo clippy --locked -p replayed-capture -p replayed-encoder -p replayed-events -p replayed-replay -p replayed-media -p xtask --features replayed-encoder/test-encoders --all-targets --target x86_64-pc-windows-msvc -- -D warnings`.
   Without `--features replayed-encoder/test-encoders` the integration tests do not compile. The
-  store, recorder, CLI and desktop shell cannot be cross-checked from macOS (bundled SQLite needs
-  MSVC); the `windows` CI job lints and tests them.
+  store, recorder, CLI and desktop shell also need a Windows C toolchain for SQLite and
+  other native dependencies. The Mac cross-check in [the production review](docs/production-review.md)
+  covers Rust type checking. The `windows` CI job builds and runs them with MSVC.
 - **`apps/desktop/src-tauri` needs `apps/desktop/dist` to exist** before `cargo test` (Tauri embeds
   it). `npm run build` creates it; an empty directory is enough for the Rust tests.
 - **Frontend tests** sit beside their component as `*.test.ts`. A test that has to hold its props
@@ -35,6 +36,7 @@ See [CI](.github/workflows/ci.yml) for the full set of checks.
 - **`tao` and `muda` are vendored** in `apps/desktop/src-tauri/vendor/` with the code that calls
   `SendInput` removed. A Tauri upgrade that needs a different `tao` means re-vendoring: follow
   `apps/desktop/src-tauri/vendor/README.md`. The guard scans that directory too.
+- **Release helper tests** require Python 3.11 or newer. Run `python3 -I -m unittest discover -s scripts`.
 - **Cutting a release** is a tag; read `docs/packaging.md` §5.10 first. Before tagging, run
   `python3 -I scripts/check-release-version.py --tag vX.Y.Z`: the version is written in six places and
   `CHANGELOG.md` needs a `## [X.Y.Z]` section.

@@ -82,11 +82,18 @@
 
     <div class="middle">
       {#if mode === 'recording' && status !== null}
-        <p class="live num">
-          {formatDuration(status.span_ms)} of media · {formatRate(status)} ·
-          {status.clips}
-          {status.clips === 1 ? 'clip' : 'clips'} saved
-        </p>
+        <div class="readout">
+          <p class="scope" role="status">
+            {status.saving_session ? 'Saving full session' : 'Stop discards unsaved footage'}
+            {#if status.pending_clips > 0}
+              · <strong>Saving {status.pending_clips} {status.pending_clips === 1 ? 'clip' : 'clips'}…</strong>
+            {/if}
+          </p>
+          <p class="live num muted">
+            {formatDuration(status.span_ms)} of media · {formatRate(status)} ·
+            {status.clips} {status.clips === 1 ? 'clip' : 'clips'} saved
+          </p>
+        </div>
       {:else if autoRecord !== null}
         <p class="muted auto">{autoRecord}</p>
       {/if}
@@ -98,6 +105,8 @@
     <div class="controls">
       {#if mode === 'recording'}
         <button class="primary" type="button" onclick={onStop} disabled={busy}>Stop recording</button>
+      {:else if status?.watching_games}
+        <button class="primary" type="button" onclick={onStop} disabled={busy}>Stop watching</button>
       {:else}
         <button class="primary" type="button" onclick={onStart} disabled={busy}>Start recording</button>
       {/if}
@@ -199,8 +208,8 @@
     display: flex;
     align-items: center;
     gap: var(--s-3);
-    height: 52px;
-    padding: 0 var(--s-4);
+    min-height: 52px;
+    padding: var(--s-1) var(--s-4);
   }
 
   .middle {
@@ -212,8 +221,15 @@
     font-size: 12px;
   }
 
+  .readout {
+    min-width: 0;
+  }
+
   .middle p {
     margin: 0;
+  }
+
+  .middle p:not(.scope) {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

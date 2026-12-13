@@ -50,6 +50,28 @@ use std::sync::{Mutex, MutexGuard};
 /// is relative to this file.
 pub const EXAMPLE_CONFIG: &str = include_str!("../../../../config.example.toml");
 
+/// Only an absent config gets defaults. A dangling link, directory or read error must
+/// never silently re-enable recording with the example's settings.
+fn read_config(path: &Path) -> Result<(String, bool), CommandError> {
+    match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            tracing::info!("no config at {}. Using config.example.toml", path.display());
+            return Ok((EXAMPLE_CONFIG.to_string(), false));
+        }
+        Err(err) => return Err(CommandError::io("checking the config", path, err)),
+        Ok(meta) if !meta.is_file() && !path.is_file() => {
+            return Err(CommandError::new(
+                ErrorCode::Io,
+                format!("expected a config file at {}", path.display()),
+            ));
+        }
+        Ok(_) => {}
+    }
+    std::fs::read_to_string(path)
+        .map(|text| (text, true))
+        .map_err(|err| CommandError::io("reading the config", path, err))
+}
+
 /// The `[storage]` section of the config file.
 ///
 /// **Deliberately more forgiving than the CLI's own `StorageSection`**, which requires all
@@ -62,6 +84,8 @@ pub const EXAMPLE_CONFIG: &str = include_str!("../../../../config.example.toml")
 pub struct StorageConfig {
     /// Empty means "the `clips` directory under the application data directory".
     pub clips_dir: String,
+    /// Only the configured sessions directory may supply session artifacts to the shell.
+    pub sessions_dir: String,
     /// Total bytes the clips directory may occupy, favourites included.
     pub max_total_bytes: u64,
     /// A non-favourited clip older than this many days is deleted.
@@ -95,11 +119,14 @@ impl StorageConfig {
             clips_dir: Option<String>,
             max_total_bytes: Option<u64>,
             max_age_days: Option<u64>,
+            #[serde(default)]
+            sessions: replayed_recorder::SessionStorageRules,
         }
         config_schema::parse::<File>(text)
             .map(|f| f.storage)
             .map(|storage| Self {
                 clips_dir: storage.clips_dir.unwrap_or_default(),
+                sessions_dir: storage.sessions.sessions_dir,
                 max_total_bytes: storage.max_total_bytes.unwrap_or(DEFAULT_MAX_TOTAL_BYTES),
                 max_age_days: storage.max_age_days.unwrap_or(DEFAULT_MAX_AGE_DAYS),
             })
@@ -117,26 +144,7 @@ impl StorageConfig {
     /// their cap must not be shown an app quietly behaving as if they had not. The CLI also
     /// refuses to start on a bad file.
     pub fn load(path: &Path) -> Result<Self, CommandError> {
-        Self::from_toml(&Self::text_or_example(path)?)
-    }
-
-    /// The file's text, or the example's when there is no file.
-    ///
-    /// The example is compiled in, so a fresh install has the values the repository documents.
-    fn text_or_example(path: &Path) -> Result<String, CommandError> {
-        if !path.is_file() {
-            tracing::info!(
-                "no config at {}; using the values from config.example.toml",
-                path.display()
-            );
-            return Ok(EXAMPLE_CONFIG.to_string());
-        }
-        std::fs::read_to_string(path).map_err(|err| {
-            CommandError::new(
-                ErrorCode::Io,
-                format!("could not read the config file {}: {err}", path.display()),
-            )
-        })
+        Self::from_toml(&read_config(path)?.0)
     }
 
     /// The settings a shell that could not read the file starts with.
@@ -147,6 +155,7 @@ impl StorageConfig {
     pub fn fallback() -> Self {
         Self::example().unwrap_or_else(|_| Self {
             clips_dir: String::new(),
+            sessions_dir: String::new(),
             max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
             max_age_days: DEFAULT_MAX_AGE_DAYS,
         })
@@ -163,8 +172,8 @@ impl StorageConfig {
     /// A key the file omits is a warning too, not silence: the cap in force is the example's,
     /// and the user should hear that theirs was not read.
     pub fn load_or_example(path: &Path) -> (Self, Option<String>) {
-        let text = match Self::text_or_example(path) {
-            Ok(text) => text,
+        let text = match read_config(path) {
+            Ok((text, _)) => text,
             Err(err) => {
                 tracing::error!("{err}");
                 return (
@@ -241,21 +250,16 @@ pub struct RecordingConfig {
     pub storage: StorageSection,
     #[serde(default)]
     pub capture: CaptureSection,
-    /// The `[audio]` section: only the game-audio track's rate.
-    ///
-    /// The CLI owns the whole section (the track's codec and whether it exists at all), and the
-    /// shell has no switch for a video-only recording. The **bitrate** is read because the
-    /// encoder panel offers it: a rate the panel can change has to reach the encoder, and the
-    /// encoder's own default is 192 kbps when nothing is configured.
     #[serde(default)]
     pub audio: AudioSection,
 }
 
-/// The `[audio]` section, as far as the shell cares: the game-audio track's rate.
-///
-/// Absent means the encoder's own default, not zero: a track recorded at 0 kbps is not a track.
+/// A missing section keeps the default. An explicit opt-out must reach the recorder.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct AudioSection {
+    pub enabled: Option<bool>,
+    source: Option<String>,
+    codec: Option<String>,
     /// The game-audio track's rate, in kilobits per second.
     #[serde(default)]
     pub bitrate_kbps: Option<u32>,
@@ -268,15 +272,22 @@ impl RecordingConfig {
     }
 
     pub fn from_toml(text: &str) -> Result<Self, CommandError> {
-        config_schema::parse::<Self>(text).map_err(|err| {
-            CommandError::new(
-                ErrorCode::InvalidInput,
-                format!(
-                    "the config file's [buffer], [encode] and [storage] sections could not \
-                     be read, so a recording cannot be started: {err}"
-                ),
-            )
-        })
+        let settings = config_schema::parse::<Self>(text).map_err(|err| {
+            CommandError::new(ErrorCode::InvalidInput,
+                format!("the config file's [buffer], [encode] and [storage] sections or audio settings could not be read, so a recording cannot be started: {err}"))
+        })?;
+        for (key, value, supported) in [
+            ("audio.source", &settings.audio.source, "loopback"),
+            ("audio.codec", &settings.audio.codec, "aac"),
+        ] {
+            if value.as_deref().is_some_and(|v| v != supported) {
+                return Err(CommandError::new(
+                    ErrorCode::InvalidInput,
+                    format!("{key} only supports {supported}"),
+                ));
+            }
+        }
+        Ok(settings)
     }
 
     /// Read the recording settings from `path`, or fall back to the example when the file does not
@@ -285,20 +296,7 @@ impl RecordingConfig {
     /// A file that exists but is malformed is an error, not a silent fallback: a user who typo'd
     /// `encode.fps` must not be recorded at a rate they did not ask for.
     pub fn load(path: &Path) -> Result<Self, CommandError> {
-        if !path.is_file() {
-            tracing::info!(
-                "no config at {}; recording with the values from config.example.toml",
-                path.display()
-            );
-            return Self::example();
-        }
-        let text = std::fs::read_to_string(path).map_err(|err| {
-            CommandError::new(
-                ErrorCode::Io,
-                format!("could not read the config file {}: {err}", path.display()),
-            )
-        })?;
-        Self::from_toml(&text)
+        Self::from_toml(&read_config(path)?.0)
     }
 }
 
@@ -401,21 +399,7 @@ impl BackgroundConfig {
     /// Read the background settings from `path`, or fall back to the example when the file does not
     /// exist. A malformed file is an error: a typo'd hotkey must be reported, not replaced.
     pub fn load(path: &Path) -> Result<Self, CommandError> {
-        if !path.is_file() {
-            tracing::info!(
-                "no config at {}; the clip hotkey and [app] settings come from \
-                 config.example.toml",
-                path.display()
-            );
-            return Self::example();
-        }
-        let text = std::fs::read_to_string(path).map_err(|err| {
-            CommandError::new(
-                ErrorCode::Io,
-                format!("could not read the config file {}: {err}", path.display()),
-            )
-        })?;
-        Self::from_toml(&text)
+        Self::from_toml(&read_config(path)?.0)
     }
 }
 
@@ -477,22 +461,7 @@ impl EngineOptionsConfig {
     }
 
     pub fn load(path: &Path) -> Result<Self, CommandError> {
-        if !path.is_file() {
-            // The siblings log this path too; a quiet one would hide "the panel is showing example values"
-            // from the log exactly when it matters.
-            tracing::info!(
-                "no config file at {}: starting with the example's [mic] and [games]",
-                path.display()
-            );
-            return Self::example();
-        }
-        let text = std::fs::read_to_string(path).map_err(|err| {
-            CommandError::new(
-                ErrorCode::Io,
-                format!("could not read the config file {}: {err}", path.display()),
-            )
-        })?;
-        Self::from_toml(&text)
+        Self::from_toml(&read_config(path)?.0)
     }
 }
 
@@ -838,9 +807,8 @@ fn validate_output_size(size: &str) -> Result<(), CommandError> {
 ///   * not a root: `/`, `\`, `C:/`, and (behind its prefix) `\\?\C:/`;
 ///   * for a share, not the bare `\\server\share`; it must name a directory inside one.
 ///
-/// This is not the engine's rule (`resolve_dir` validates nothing), so like the fps band it
-/// belongs to the write path alone; on read it would make the panel unrenderable for a file the
-/// recorder runs.
+/// Apply this when opening a library or saving its location. The settings reader must still
+/// be able to display a bad path so the user can repair it.
 fn clips_dir_problem(dir: &str) -> Option<&'static str> {
     // Both platforms separate with these, and which one the string used says nothing about whether
     // it names a whole volume.
@@ -874,7 +842,7 @@ fn clips_dir_problem(dir: &str) -> Option<&'static str> {
 
 /// `[storage] clips_dir` as the panel will write it: empty (the default), or an absolute path
 /// to a directory inside a volume. See `clips_dir_problem`.
-fn validate_clips_dir(dir: &str) -> Result<(), CommandError> {
+pub(crate) fn validate_clips_dir(dir: &str) -> Result<(), CommandError> {
     if dir.is_empty() {
         return Ok(());
     }
@@ -1056,23 +1024,7 @@ fn known_presets() -> Vec<&'static str> {
 /// and is the only surface that could repair the file. The panel's stricter policy lives on the
 /// write path (`validate_edit`), as a helpful refusal rather than a lockout.
 pub fn read_effective_settings(path: &Path) -> Result<EffectiveSettings, CommandError> {
-    let config_exists = path.is_file();
-    let text = if config_exists {
-        std::fs::read_to_string(path).map_err(|err| {
-            CommandError::new(
-                ErrorCode::Io,
-                format!("could not read the config file {}: {err}", path.display()),
-            )
-        })?
-    } else {
-        // The siblings log this path (`StorageConfig::load`, `RecordingConfig::load`,
-        // `BackgroundConfig::load`); a quiet one hides that the panel shows example values.
-        tracing::info!(
-            "no config file at {}: showing the example's values",
-            path.display()
-        );
-        EXAMPLE_CONFIG.to_string()
-    };
+    let (text, config_exists) = read_config(path)?;
     config_schema::check(&text).map_err(|err| {
         CommandError::new(
             ErrorCode::InvalidInput,
@@ -1399,16 +1351,7 @@ pub(crate) fn write_settings_locked(
         return Ok(());
     }
 
-    let text = if path.is_file() {
-        std::fs::read_to_string(path).map_err(|err| {
-            CommandError::new(
-                ErrorCode::Io,
-                format!("could not read the config file {}: {err}", path.display()),
-            )
-        })?
-    } else {
-        EXAMPLE_CONFIG.to_string()
-    };
+    let (text, _) = read_config(path)?;
     // Refuse to rewrite a layout this build does not understand: an edit would stamp it as current
     // and corrupt whatever the newer version meant.
     config_schema::check(&text).map_err(|err| {
@@ -1575,17 +1518,7 @@ pub(crate) fn write_settings_locked(
 /// value the recorder would accept is returned however odd it looks, because the panel renders
 /// only once this succeeds and is the one surface that can repair the file.
 pub fn read_encoder_settings(path: &Path) -> Result<EncoderSettings, CommandError> {
-    let config_exists = path.is_file();
-    let text = if config_exists {
-        std::fs::read_to_string(path).map_err(|err| {
-            CommandError::new(
-                ErrorCode::Io,
-                format!("could not read the config file {}: {err}", path.display()),
-            )
-        })?
-    } else {
-        EXAMPLE_CONFIG.to_string()
-    };
+    let (text, _) = read_config(path)?;
     let doc: toml_edit::DocumentMut = text.parse().map_err(|err| {
         CommandError::new(
             ErrorCode::InvalidInput,
@@ -3440,6 +3373,18 @@ mod tests {
             "got: {}",
             err.message
         );
+    }
+
+    #[test]
+    fn a_directory_is_never_treated_as_an_absent_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        assert!(RecordingConfig::load(path).is_err());
+        assert!(StorageConfig::load(path).is_err());
+        assert!(BackgroundConfig::load(path).is_err());
+        assert!(EngineOptionsConfig::load(path).is_err());
+        assert!(read_effective_settings(path).is_err());
+        assert!(read_encoder_settings(path).is_err());
     }
 
     #[test]

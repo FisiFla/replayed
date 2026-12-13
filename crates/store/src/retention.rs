@@ -726,74 +726,17 @@ fn unlink(path: &Path) -> Removal {
     }
 }
 
-/// Remove a session's scratch directory and everything in it, measuring the tree first.
-///
-/// The one place this crate removes something it did not write, and the path comes from a TEXT
-/// column a bug or hand-edited index could fill with anything. `remove_dir_all` given `/`, `.`,
-/// `..` or a bare relative name is a catastrophe, so the path must look like a directory this
-/// application could have created before an entry is touched:
-///
-/// * non-empty with a final path component, which rules out `.`, `..` and filesystem roots;
-/// * a real directory, not a symlink (the walk would go wherever it points) and not a plain file.
-///
-/// Anything else is [`Removal::Refused`] with the reason. A path that is simply gone is
-/// [`Removal::Missing`], an ordinary end state (a session-mode recorder may remove its own
-/// scratch directory once the final file exists), not a refusal.
-///
-/// The tree is measured before removal, best-effort: the measurement is for the report and never
-/// decides whether the tree goes (see [`tree_bytes`]).
+/// A session owns only its flat recording files, even when its directory
+/// passed the library containment check.
 fn remove_scratch_dir(path: &Path) -> Removal {
-    if path.as_os_str().is_empty() || path.file_name().is_none() {
-        return Removal::Refused(
-            "no final path component: it names a filesystem root, '.' or '..'",
-        );
-    }
-    if !crate::cleanup::is_absolute_and_clean(path) {
-        return Removal::Refused("it is relative or contains `..`, so it names no fixed place");
-    }
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Removal::Missing,
-        Err(err) => return Removal::Failed(err),
-    };
-    if meta.is_symlink() {
-        return Removal::Refused("it is a symlink, and removing it would reach past the path");
-    }
-    if !meta.is_dir() {
-        return Removal::Refused("it is not a directory");
-    }
-    // Measured for the report only: a size that cannot be read must never be the reason a tree
-    // whose row is already gone stays on disk, so an unreadable entry counts as zero.
-    let bytes = tree_bytes(path);
-    match std::fs::remove_dir_all(path) {
-        Ok(()) => Removal::Removed(bytes),
+    match crate::roots::remove_session_files(path) {
+        Ok(bytes) => Removal::Removed(bytes),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Removal::Missing,
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => Removal::Refused(
+            "not a directory of session files, or a symlink or unrelated entry was found",
+        ),
         Err(err) => Removal::Failed(err),
     }
-}
-
-/// The bytes a directory tree holds: every regular file in it, to any depth. Symlinks count as
-/// zero and are never followed; a symlink is a path elsewhere, not bytes this application wrote.
-///
-/// Best-effort by design: this number only feeds the report, so an entry that cannot be read (it
-/// vanished mid-walk, permissions) counts as zero instead of failing the whole measurement, which
-/// used to leave a multi-gigabyte tree orphaned after its row was already deleted.
-fn tree_bytes(path: &Path) -> u64 {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return 0;
-    };
-    if meta.is_file() {
-        return meta.len();
-    }
-    if !meta.is_dir() {
-        return 0;
-    }
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return 0;
-    };
-    entries.flatten().fold(0, |total, entry| {
-        total.saturating_add(tree_bytes(&entry.path()))
-    })
 }
 
 #[cfg(test)]
@@ -1356,7 +1299,7 @@ mod tests {
     #[test]
     fn a_file_where_a_scratch_directory_should_be_is_refused_not_unlinked() {
         let dir = tempfile::tempdir().expect("a temp dir");
-        let file = dir.path().join("not-a-dir");
+        let file = dir.path().join("session-1");
         std::fs::write(&file, b"bytes").expect("write it");
 
         match remove_scratch_dir(&file) {
@@ -1372,7 +1315,7 @@ mod tests {
         let elsewhere = dir.path().join("elsewhere");
         std::fs::create_dir_all(&elsewhere).expect("create the target");
         std::fs::write(elsewhere.join("keep.bin"), b"not ours").expect("write into it");
-        let link = dir.path().join("link");
+        let link = dir.path().join("session-1");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&elsewhere, &link).expect("symlink");
         #[cfg(windows)]
@@ -1391,23 +1334,23 @@ mod tests {
     #[test]
     fn a_scratch_directory_that_is_already_gone_is_missing_not_an_error() {
         let dir = tempfile::tempdir().expect("a temp dir");
-        let removal = remove_scratch_dir(&dir.path().join("never-existed"));
+        let removal = remove_scratch_dir(&dir.path().join("session-1"));
         assert!(matches!(removal, Removal::Missing), "got {removal:?}");
     }
 
     #[test]
     fn removing_a_scratch_directory_reports_the_bytes_the_tree_really_held() {
         let dir = tempfile::tempdir().expect("a temp dir");
-        let scratch = dir.path().join("scratch-1");
-        std::fs::create_dir_all(scratch.join("nested")).expect("create the tree");
-        std::fs::write(scratch.join("seg-1.mkv"), vec![0u8; 400]).expect("segment");
-        std::fs::write(scratch.join("nested").join("seg-2.mkv"), vec![0u8; 300]).expect("segment");
+        let scratch = dir.path().join("session-1");
+        std::fs::create_dir_all(&scratch).expect("create the tree");
+        std::fs::write(scratch.join("seg-000001.mp4"), vec![0u8; 400]).expect("segment");
+        std::fs::write(scratch.join("seg-000002.mp4"), vec![0u8; 300]).expect("segment");
 
         // What is really on disk, read back file by file: the measurement is checked against the files written, not a number the code produced.
-        let seg_1 = std::fs::metadata(scratch.join("seg-1.mkv"))
+        let seg_1 = std::fs::metadata(scratch.join("seg-000001.mp4"))
             .expect("stat")
             .len();
-        let seg_2 = std::fs::metadata(scratch.join("nested").join("seg-2.mkv"))
+        let seg_2 = std::fs::metadata(scratch.join("seg-000002.mp4"))
             .expect("stat")
             .len();
         assert_eq!(

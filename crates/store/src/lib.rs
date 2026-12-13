@@ -393,10 +393,9 @@ pub struct SessionEvent {
 /// committed gone; these are the paths it named.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionPaths {
-    /// The concatenated session file, when the session had one.
+    /// The concatenated session file, when no other item names it.
     pub final_path: Option<String>,
-    /// The session's scratch directory: its segments, possibly still growing if the session never
-    /// ended cleanly (see [`Store::delete_session_returning_paths`]).
+    /// Empty when no directory may be removed (shared or buffer scratch).
     pub scratch_dir: String,
 }
 
@@ -669,28 +668,28 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// One clip (or screenshot) with its tags. A deleted or unknown id returns `None`.
+    pub fn get_clip(&self, id: i64) -> Result<Option<Clip>> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT {CLIP_COLUMNS} FROM clips WHERE id = ?1"))?;
+        let Some(mut clip) = stmt.query_row([id], read_clip).optional()? else {
+            return Ok(None);
+        };
+        let mut tags = self
+            .conn
+            .prepare("SELECT tag FROM clip_tags WHERE clip_id = ?1 ORDER BY tag")?;
+        clip.tags = tags
+            .query_map([id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Some(clip))
+    }
+
     pub fn list_clips(&self) -> Result<Vec<Clip>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, path, started_at, duration_ms, size_bytes, codec, favourite, created_at,
-                    title, game, kind
-             FROM clips ORDER BY started_at DESC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(Clip {
-                id: r.get(0)?,
-                kind: r.get(10)?,
-                path: PathBuf::from(r.get::<_, String>(1)?),
-                started_at_ms: to_u64(r.get::<_, i64>(2)?),
-                duration_ms: to_u64(r.get::<_, i64>(3)?),
-                size_bytes: to_u64(r.get::<_, i64>(4)?),
-                codec: r.get(5)?,
-                favourite: r.get::<_, i64>(6)? != 0,
-                created_at_ms: r.get(7)?,
-                title: r.get(8)?,
-                game: r.get(9)?,
-                tags: Vec::new(),
-            })
-        })?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {CLIP_COLUMNS} FROM clips ORDER BY started_at DESC"
+        ))?;
+        let rows = stmt.query_map([], read_clip)?;
         let mut clips = rows.collect::<rusqlite::Result<Vec<_>>>()?;
 
         let mut tags: std::collections::HashMap<i64, Vec<String>> =
@@ -856,8 +855,8 @@ impl Store {
     /// footage, so they are kept with `clip_id` NULL (the state a marker has). Both writes are one
     /// transaction, so a crash cannot leave events detached from a clip that still exists.
     pub fn delete_clip_returning_path(&self, id: i64) -> Result<Option<String>> {
-        let path: Option<String> = self
-            .conn
+        let tx = self.immediate_tx()?;
+        let path: Option<String> = tx
             .query_row("SELECT path FROM clips WHERE id = ?1", params![id], |r| {
                 r.get(0)
             })
@@ -865,13 +864,17 @@ impl Store {
         let Some(path) = path else {
             return Ok(None);
         };
-        let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "UPDATE events SET clip_id = NULL WHERE clip_id = ?1",
             params![id],
         )?;
         tx.execute("DELETE FROM clip_tags WHERE clip_id = ?1", params![id])?;
         let removed = tx.execute("DELETE FROM clips WHERE id = ?1", params![id])?;
+        if removed == 1 && self.path_is_indexed(Target::ClipFile, Path::new(&path))? {
+            anyhow::bail!(
+                "clip #{id} shares its file with another library item; refusing to delete it"
+            );
+        }
         tx.commit()?;
         Ok((removed == 1).then_some(path))
     }
@@ -1112,25 +1115,24 @@ impl Store {
     ///   session". (`ON DELETE SET NULL` on the two foreign keys would need a table rebuild, a
     ///   migration of its own; see the `retention` module for the same note.)
     pub fn delete_session_returning_paths(&self, id: i64) -> Result<Option<SessionPaths>> {
-        let row: Option<(Option<i64>, Option<String>, String)> = self
-            .conn
-            .query_row(
-                "SELECT ended_at, final_path, scratch_dir FROM sessions WHERE id = ?1",
-                params![id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        let Some((ended_at, final_path, scratch_dir)) = row else {
+        let tx = self.immediate_tx()?;
+        let Some(Session {
+            ended_at_ms,
+            mode,
+            mut final_path,
+            mut scratch_dir,
+            ..
+        }) = self.get_session(id)?
+        else {
             return Ok(None);
         };
-        if ended_at.is_none() {
+        if ended_at_ms.is_none() {
             anyhow::bail!(
                 "session #{id} is still recording (ended_at IS NULL); refusing to delete it — \
                  its scratch directory is the recording. End it with end_session first."
             );
         }
 
-        let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "UPDATE events SET session_id = NULL WHERE session_id = ?1",
             params![id],
@@ -1140,6 +1142,20 @@ impl Store {
             params![id],
         )?;
         let removed = tx.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
+        // Only hand the caller paths the removed row owned exclusively. Legacy replay buffers
+        // named the user's shared scratch directory and never owned it.
+        if mode != SESSION_MODE_SESSION
+            || self.path_is_indexed(Target::SessionDir, Path::new(&scratch_dir))?
+        {
+            scratch_dir.clear();
+        }
+        if let Some(path) = &final_path {
+            if mode != SESSION_MODE_SESSION
+                || self.path_is_indexed(Target::SessionFile, Path::new(path))?
+            {
+                final_path = None;
+            }
+        }
         tx.commit()?;
         Ok((removed == 1).then_some(SessionPaths {
             final_path,
@@ -1253,11 +1269,13 @@ impl Store {
             return Ok(Eviction::Gone);
         }
         let mut queued = Vec::new();
-        if let Some(final_path) = final_path {
-            queued.push(queue_tombstone(&tx, Target::SessionFile, &final_path)?);
-        }
-        if mode == SESSION_MODE_SESSION && !shared {
-            queued.push(queue_tombstone(&tx, Target::SessionDir, &scratch_dir)?);
+        if mode == SESSION_MODE_SESSION {
+            if let Some(final_path) = final_path {
+                queued.push(queue_tombstone(&tx, Target::SessionFile, &final_path)?);
+            }
+            if !shared {
+                queued.push(queue_tombstone(&tx, Target::SessionDir, &scratch_dir)?);
+            }
         }
         tx.commit()?;
         Ok(Eviction::Evicted(queued))
@@ -1306,9 +1324,13 @@ impl Store {
     /// removed: it is somebody's footage again.
     pub(crate) fn path_is_indexed(&self, target: Target, path: &Path) -> Result<bool> {
         let sql = match target {
-            Target::ClipFile => "SELECT EXISTS(SELECT 1 FROM clips WHERE path = ?1)",
-            Target::SessionFile => "SELECT EXISTS(SELECT 1 FROM sessions WHERE final_path = ?1)",
-            Target::SessionDir => "SELECT EXISTS(SELECT 1 FROM sessions WHERE scratch_dir = ?1)",
+            Target::ClipFile | Target::SessionFile => {
+                "SELECT EXISTS(SELECT 1 FROM clips WHERE path = ?1 COLLATE NOCASE)
+                     OR EXISTS(SELECT 1 FROM sessions WHERE final_path = ?1 COLLATE NOCASE)"
+            }
+            Target::SessionDir => {
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE scratch_dir = ?1 COLLATE NOCASE)"
+            }
         };
         Ok(self
             .conn
@@ -1384,6 +1406,26 @@ fn queue_tombstone(tx: &Transaction<'_>, target: Target, path: &str) -> Result<T
         id: tx.last_insert_rowid(),
         target,
         path: PathBuf::from(path),
+    })
+}
+
+const CLIP_COLUMNS: &str = "id, path, started_at, duration_ms, size_bytes, codec, favourite, \
+     created_at, title, game, kind";
+
+fn read_clip(r: &rusqlite::Row<'_>) -> rusqlite::Result<Clip> {
+    Ok(Clip {
+        id: r.get(0)?,
+        kind: r.get(10)?,
+        path: PathBuf::from(r.get::<_, String>(1)?),
+        started_at_ms: to_u64(r.get::<_, i64>(2)?),
+        duration_ms: to_u64(r.get::<_, i64>(3)?),
+        size_bytes: to_u64(r.get::<_, i64>(4)?),
+        codec: r.get(5)?,
+        favourite: r.get::<_, i64>(6)? != 0,
+        created_at_ms: r.get(7)?,
+        title: r.get(8)?,
+        game: r.get(9)?,
+        tags: Vec::new(),
     })
 }
 
@@ -2962,6 +3004,43 @@ mod tests {
     }
 
     #[test]
+    fn manual_delete_never_hands_out_buffer_or_shared_session_paths() {
+        let s = Store::open_in_memory().unwrap();
+        s.migrate().unwrap();
+        let file = "/sessions/session-1.mp4";
+        let scratch = "/sessions/session-1";
+        let legacy = ended_session(&s, SESSION_MODE_BUFFER, scratch, Some(file));
+        let nothing = SessionPaths {
+            scratch_dir: String::new(),
+            final_path: None,
+        };
+        assert_eq!(
+            s.delete_session_returning_paths(legacy).unwrap(),
+            Some(nothing.clone())
+        );
+
+        let first = ended_session(&s, SESSION_MODE_SESSION, scratch, Some(file));
+        let second = ended_session(&s, SESSION_MODE_SESSION, scratch, Some(file));
+        assert_eq!(
+            s.delete_session_returning_paths(first).unwrap(),
+            Some(nothing)
+        );
+        let clip = s.insert_clip(&new_clip(file)).unwrap();
+        assert!(s.delete_clip_returning_path(clip).is_err());
+        assert!(
+            s.get_clip(clip).unwrap().is_some(),
+            "the refused delete rolls back"
+        );
+        let paths = s.delete_session_returning_paths(second).unwrap().unwrap();
+        assert_eq!(paths.scratch_dir, scratch);
+        assert!(paths.final_path.is_none(), "the clip still names this file");
+        assert_eq!(
+            s.delete_clip_returning_path(clip).unwrap().as_deref(),
+            Some(file)
+        );
+    }
+
+    #[test]
     fn evicting_a_favourited_clip_deletes_nothing_and_queues_nothing() {
         let s = Store::open_in_memory().unwrap();
         s.migrate().unwrap();
@@ -3233,6 +3312,27 @@ mod tests {
         let s = Store::open_in_memory().unwrap();
         s.migrate().unwrap();
         upgrade_to_v5(&s.conn).expect("columns and table already exist");
+    }
+
+    #[test]
+    fn getting_one_clip_matches_the_library_including_its_own_tags() {
+        let s = Store::open_in_memory().unwrap();
+        s.migrate().unwrap();
+        let id = s.insert_clip(&new_clip("/clips/a.mp4")).unwrap();
+        let shot = s
+            .insert_screenshot(&NewScreenshot {
+                path: "/clips/b.png".into(),
+                size_bytes: 987,
+            })
+            .unwrap();
+        s.set_clip_title(id, "Play").unwrap();
+        s.set_clip_tags(id, &["win".into(), "ace".into()]).unwrap();
+        s.set_clip_tags(shot, &["other".into()]).unwrap();
+        s.set_favourite(shot, true).unwrap();
+        for clip in s.list_clips().unwrap() {
+            assert_eq!(s.get_clip(clip.id).unwrap(), Some(clip));
+        }
+        assert_eq!(s.get_clip(shot + 1).unwrap(), None);
     }
 
     #[test]

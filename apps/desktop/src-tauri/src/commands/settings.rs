@@ -355,7 +355,7 @@ pub fn update_settings_file(
     let restart_required = recorder_running && !engine_changed.is_empty();
     let restart_reason = restart_required.then(|| {
         format!(
-            "a recording is running: {} takes effect when the next recording starts",
+            "Stop recording or watching for games and start again to apply {}.",
             engine_changed.join(", ")
         )
     });
@@ -473,15 +473,17 @@ pub fn hotkey_change_note(requested: &str, in_force: Option<&str>) -> String {
     }
 }
 
-/// Resolve the clips directory a configuration names, and create it on disk.
-///
-/// Split out so the ordering that matters is testable without a window: this must succeed
-/// before `[storage] clips_dir` is written. The next launch reads that value before it can open
-/// a window, and when the directory cannot be made `AppState::open` logs and calls
-/// `std::process::exit(1)`, so a directory persisted before it is proved usable leaves an
-/// application with no UI left to repair it.
+/// Validate the library before saving its location, opening it or starting the recorder.
+/// The asset protocol serves the entire subtree, so check the real location too.
 pub fn prepare_clips_dir(app_data_dir: &Path, clips_dir: &str) -> Result<AppPaths, CommandError> {
+    crate::config::validate_clips_dir(clips_dir)?;
     let paths = AppPaths::resolve(app_data_dir, clips_dir);
+    if !paths.clips_dir.is_absolute() {
+        return Err(CommandError::new(
+            ErrorCode::InvalidInput,
+            "Choose an absolute clips directory.",
+        ));
+    }
     std::fs::create_dir_all(&paths.clips_dir).map_err(|e| {
         CommandError::new(
             ErrorCode::Io,
@@ -491,6 +493,19 @@ pub fn prepare_clips_dir(app_data_dir: &Path, clips_dir: &str) -> Result<AppPath
             ),
         )
     })?;
+    let root = paths
+        .clips_dir
+        .canonicalize()
+        .map_err(|e| CommandError::io("resolving the clips directory", &paths.clips_dir, e))?;
+    let data = app_data_dir
+        .canonicalize()
+        .map_err(|e| CommandError::io("resolving the data directory", app_data_dir, e))?;
+    if root.parent().is_none() || data.starts_with(&root) {
+        return Err(CommandError::new(
+            ErrorCode::InvalidInput,
+            "Choose a dedicated clips folder. A drive or a folder containing replayed's settings and index cannot be served as media.",
+        ));
+    }
     Ok(paths)
 }
 
@@ -1130,6 +1145,27 @@ mod tests {
             before,
             "an unusable directory must not reach the file the next launch reads"
         );
+    }
+
+    #[test]
+    fn a_clips_directory_cannot_expose_the_settings_and_index_to_the_window() {
+        let (dir, path) = settings_case();
+        let app = dir.path().join("app");
+        std::fs::create_dir(&app).unwrap();
+        for root in [app.as_path(), dir.path()] {
+            let err = update_settings_and_prepare(
+                &app,
+                &path,
+                &SettingsUpdate {
+                    clips_dir: Some(root.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidInput);
+            assert!(!path.exists());
+        }
     }
 
     #[test]

@@ -59,9 +59,10 @@ const settings: SettingsDto = {
 };
 /** Running, so that the recorder bar offers to take a clip. */
 const recording: RecordingStatus = {
+  saving_session: false, pending_clips: 0,
   running: true, frames: 0, segments: 0, bytes: 0, span_ms: 0, dropped: 0, dropped_audio: 0,
   skipped: 0, fps: 0, configured_fps: 60, effective_fps: 0, drift_ms: 0, clips: 0, error: null,
-  watching_games: true, matched_game: null, recorder_mode: 'buffer', mic_enabled: false, ended: null, stalled_for_ms: null,
+  watching_games: false, matched_game: null, recorder_mode: 'buffer', mic_enabled: false, ended: null, stalled_for_ms: null,
 };
 const recorded: RecordedClip = {
   id: 2, path: '/c/b.mp4', duration_ms: 30_000, size_bytes: 5_000_000, codec: 'h264',
@@ -199,6 +200,51 @@ describe('the window and the recorder', () => {
     appHandle.current = undefined;
     document.body.innerHTML = '';
     vi.useRealTimers();
+  });
+
+  it('shows whether Stop keeps the full session and tracks clips through post-roll', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    let status = recording;
+    const target = mountApp(fakeSource({ recordingStatus: async () => status }));
+    await settle();
+    const bar = () => target.querySelector('[data-region="recorder"] .bar')!.textContent;
+    expect(bar()).toContain('Stop discards unsaved footage');
+
+    // The full session can be saved alongside a replay buffer. The mode alone cannot tell.
+    status = { ...recording, saving_session: true, pending_clips: 1 };
+    await vi.advanceTimersByTimeAsync(500);
+    expect(bar()).toContain('Saving full session');
+    expect(bar()).not.toContain('discards');
+    expect(bar()).toContain('Saving 1 clip');
+
+    status = { ...status, pending_clips: 2 };
+    await vi.advanceTimersByTimeAsync(500);
+    expect(bar()).toContain('Saving 2 clips');
+
+    status = { ...status, pending_clips: 0, clips: 2 };
+    await vi.advanceTimersByTimeAsync(500);
+    expect(bar()).not.toContain('Saving 2 clips');
+    expect(bar()).toContain('2 clips saved');
+  });
+
+  it('can stop an armed watcher before a game starts', async () => {
+    const idle = { ...recording, running: false };
+    const stopRecording = vi.fn(async () => idle);
+    const target = mountApp(fakeSource({
+      recordingStatus: async () => idle,
+      startRecording: async () => ({ ...idle, watching_games: true }),
+      stopRecording,
+    }));
+    await settle();
+    recorderButton(target, 'Start recording').click();
+    await settle();
+    expect(target.textContent).toContain('Watching for a game');
+    expect(target.textContent).not.toContain('The buffer fills in the background');
+    expect(recorderButton(target, 'Save clip').disabled).toBe(true);
+    recorderButton(target, 'Stop watching').click();
+    await settle();
+    expect(stopRecording).toHaveBeenCalledOnce();
+    expect(recorderButton(target, 'Start recording').disabled).toBe(false);
   });
 
   it('reads the sessions and the storage again after Stop, so the session is no longer "recording"', async () => {

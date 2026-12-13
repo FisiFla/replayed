@@ -11,21 +11,17 @@
     diskIsLow,
     needsAttention,
   } from '../health';
-  import { activeSource, errorMessage } from '../ipc';
+  import { errorMessage } from '../ipc';
   import type { ClipSource, DiagnosticsReport } from '../ipc';
   import type { Health } from '../types';
   import Icon from './Icon.svelte';
 
   interface Props {
     health: Health;
-    /**
-     * The command seam: the real Tauri IPC, or whatever a test or the screenshot harness
-     * injects. See `activeSource`.
-     */
-    source?: ClipSource;
+    source: ClipSource;
   }
 
-  let { health, source = activeSource() }: Props = $props();
+  let { health, source }: Props = $props();
   const attention = $derived(needsAttention(health));
   const recorderBad = $derived(health.recorder_state === 'failed');
   const encoderBad = $derived(!health.ffmpeg_available);

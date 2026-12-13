@@ -329,14 +329,13 @@ Apache-2.0 licences is in this repository as `LICENSE-MIT` and `LICENSE-APACHE`.
 
 ### The npm packages compiled into the window — Apache-2.0 OR MIT
 
-The window bundles the Tauri IPC API and the frontend code for the dialog
-and updater plugins. The Tauri CLI runs only during the build.
+The frontend depends on the Tauri IPC API and the dialog plugin package.
+The Tauri CLI runs only during the build.
 
 | Package | Version | Licence | Upstream |
 |---|---|---|---|
 | `@tauri-apps/api` | 2.12.4 | Apache-2.0 OR MIT | <https://github.com/tauri-apps/tauri> |
 | `@tauri-apps/plugin-dialog` | 2.8.3 | MIT OR Apache-2.0 | <https://github.com/tauri-apps/plugins-workspace> |
-| `@tauri-apps/plugin-updater` | 2.14.0 | MIT OR Apache-2.0 | <https://github.com/tauri-apps/plugins-workspace> |
 
 ### The Rust crates used to build the application
 

@@ -151,12 +151,12 @@
       <h3>Nothing recorded yet</h3>
       <ol>
         <li>
-          <strong>Press Start recording</strong> in the bar above. The buffer fills in memory and
-          writes nothing until something is kept.
+          <strong>Press Start recording</strong> in the bar above. Check the bar to see whether
+          replayed is saving the full session or keeping only clips.
         </li>
         <li>
-          <strong>Play.</strong> Press <kbd>{hotkey ?? 'Ctrl+F8'}</kbd> — or
-          <strong>Save clip</strong> — and the last 30 seconds plus the next 5 are written.
+          <strong>Play.</strong> Press {#if hotkey !== null}<kbd>{hotkey}</kbd> or{' '}{/if}<strong>Save clip</strong>
+          to keep the last 30 seconds plus the next 5 by default.
         </li>
         <li>
           <strong>Find it here.</strong> The clip is indexed and appears in this grid; the Storage

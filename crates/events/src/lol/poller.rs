@@ -16,10 +16,9 @@
 //!   run, and does not end the game: one bad poll is not evidence the game stopped, so the
 //!   tracker keeps what it knew.
 //!
-//! The same two seconds bound shutdown. [`LolHandle::stop`] waits for a poll in flight, and a
-//! poll can be sitting in that connect, so stopping the poller can take about that long on
-//! Windows when no game is running (a game that is running answers at once). The wait is bounded
-//! by the client's timeouts, never open-ended.
+//! [`LolHandle::stop`] waits for a poll in flight. A failed connect takes up to two
+//! seconds. After a successful connect the handshake and HTTP exchange share a separate
+//! [`crate::lol::client::IO_TIMEOUT`] budget, even if the peer keeps sending small reads.
 //!
 //! Derived events are logged as derived (`debug` each, `info` for transitions) and handed to
 //! the sink. The poller does not decide what they are worth: a driver does
@@ -113,13 +112,15 @@ impl LolPoller {
     pub fn poll_once(&mut self) -> Vec<GameEvent> {
         let document = match self.client.get() {
             Ok(Response::Body(body)) => {
-                if let Some(condition) = self.quiet.recovered() {
-                    tracing::info!(
-                        "the League Live Client is answering normally again ({condition})"
-                    );
-                }
                 match crate::lol::payload::parse(&body) {
-                    Ok(snapshot) => snapshot,
+                    Ok(snapshot) => {
+                        if let Some(condition) = self.quiet.recovered() {
+                            tracing::info!(
+                                "the League Live Client is answering normally again ({condition})"
+                            );
+                        }
+                        snapshot
+                    }
                     Err(err) => {
                         // A body we cannot read is a warning, once per run, and the tracker is left alone: one
                         // unreadable poll is not the end of a game.

@@ -5,7 +5,7 @@ The version of replayed is written in six places, and a release is only coherent
 all say the same thing:
 
   - `Cargo.toml`, `[workspace.package]`: the version of every crate in the workspace, and so
-    of `replayed --version` and of the logs in a bug report;
+    of `replayed-cli --version` and of the logs in a bug report;
   - `apps/desktop/src-tauri/Cargo.toml`, `[package]`: the desktop shell, a separate workspace
     that does not inherit the one above;
   - `apps/desktop/package.json` and `apps/desktop/package-lock.json` (twice: the top-level

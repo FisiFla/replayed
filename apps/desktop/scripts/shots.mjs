@@ -4,12 +4,12 @@
  *
  * WHAT THIS IS FOR
  * ----------------
- * This application's window has never been opened on any machine: the Rust half is tested,
- * the frontend logic is unit-tested with vitest, and `svelte-check` type-checks the
+ * The Rust half is tested, the frontend logic is unit-tested with vitest, and
+ * `svelte-check` type-checks the
  * components — but none of that can tell you whether the clip list is legible, whether the
  * trim handles are on top of the playhead, or whether the storage panel's "this cap cannot
  * be met" verdict reads as a warning. Those are properties of pixels, so this script makes
- * pixels: it builds the frontend, serves `dist/` over HTTP, loads it in headless Chromium
+ * pixels: it builds the frontend in `shots` mode, serves it over HTTP, loads it in headless Chromium
  * with the Tauri IPC replaced by a mock (the seam in `src/main.ts`, armed with
  * `?test-clip-source=1` plus a `globalThis.__replayedClipSource`), drives the real UI with
  * real pointer events, and writes PNGs to `<repo>/target/desktop-shots/`.
@@ -21,7 +21,7 @@
  * WHAT THIS DOES NOT PROVE (say it out loud, or the screenshots will be read as more than
  * they are)
  *   * The Tauri shell. No window was opened and no webview was launched: this is Chromium
- *     loading the same built bundle the webview loads. Window chrome, the OS title bar,
+ *     loading a separate build with the test seam enabled. Window chrome, the OS title bar,
  *     `tauri.conf.json` sizing (1280x800 is imposed here), DPI scaling and the real
  *     WebKit/WebView2 engines are all unverified.
  *   * The asset protocol. The `<video>` and the thumbnails are served by a throwaway static
@@ -48,7 +48,7 @@ const repoDir = resolve(appDir, '..', '..'); // the repository root
 const shotsDir = join(repoDir, 'target', 'desktop-shots');
 const mediaDir = join(shotsDir, 'media');
 const browsersDir = join(shotsDir, 'browsers');
-const distDir = join(appDir, 'dist');
+const distDir = join(shotsDir, 'dist');
 
 /** The window the screenshots are taken at. Tauri's configured default, 1x scale. */
 const VIEWPORT = { width: 1280, height: 800 };
@@ -99,21 +99,18 @@ function report(state, description) {
  */
 const EXPECTED_ERRORS = [
   {
-    pattern: /reading 'invoke'/,
-    why: 'state 00 has no Tauri runtime and no test seam, so the first IPC call throws by design',
-  },
-  {
-    pattern: /\.trim-\d+-\d+\.[a-z0-9]+/i,
+    state: '06-trimmed-notice',
+    pattern: /404.*\.trim-\d+-\d+\.[a-z0-9]+/i,
     why: 'the trimmed clip names the file a real ffmpeg stream copy would have written; the mock does not run ffmpeg, so that clip plays black',
   },
 ];
 
 /** Split what the page reported into "explained" and "must not happen". */
-function partitionErrors(errors) {
+function partitionErrors(state, errors) {
   const explained = [];
   const surprises = [];
   for (const error of errors) {
-    const match = EXPECTED_ERRORS.find((expected) => expected.pattern.test(error));
+    const match = EXPECTED_ERRORS.find((expected) => expected.state === state && expected.pattern.test(error));
     if (match) explained.push({ error, why: match.why });
     else surprises.push(error);
   }
@@ -316,6 +313,8 @@ const RECORDING_STATUS = {
   effective_fps: 30,
   drift_ms: 1_258,
   clips: 1,
+  pending_clips: 1,
+  saving_session: false,
   error: null,
 };
 
@@ -423,6 +422,8 @@ const SETTINGS_FIXTURE = {
     watching_games: false,
     matched_game: null,
     recorder_mode: 'buffer',
+    pending_clips: 0,
+    saving_session: false,
     mic_enabled: false,
   },
   settings: {
@@ -541,6 +542,8 @@ function installMockSource(fixture) {
     watching_games: false,
     matched_game: null,
     recorder_mode: 'buffer',
+    pending_clips: 0,
+    saving_session: false,
     mic_enabled: false,
     ...(fixture.recording ?? {}),
   };
@@ -586,6 +589,15 @@ function installMockSource(fixture) {
     fps: 60,
     output_size: '',
     mic_enabled: false,
+    mic_device: '',
+    output_device: '',
+    save_session: false,
+    clip_hotkey: 'Ctrl+F8',
+    start_with_system: false,
+    bitrate_kbps: 20000,
+    quality: 'balanced',
+    capture_monitor: 0,
+    capture_window: '',
     auto_record: false,
     watch_games: [
       { name: 'League of Legends', exe: 'League of Legends.exe', signal: 'live_client_api' },
@@ -835,11 +847,16 @@ function installMockSource(fixture) {
       // Nothing here starts a capture — a fixture cannot, and must not: the real
       // `start_recording` opens a session on the display. The state it would move to is
       // what this returns.
-      recording = fixture.recordingAfterStart ?? fixture.recording ?? { ...recording, running: true };
+      recording = fixture.recordingAfterStart ?? {
+        ...recording,
+        running: !settings.auto_record,
+        watching_games: settings.auto_record,
+        saving_session: !settings.auto_record && settings.save_session,
+      };
       return { ...recording };
     },
     async stopRecording() {
-      recording = { ...recording, running: false };
+      recording = { ...recording, running: false, watching_games: false, saving_session: false, pending_clips: 0 };
       return { ...recording };
     },
     async recordingStatus() {
@@ -903,10 +920,7 @@ function installMockSource(fixture) {
         const b = JSON.stringify(before.watch_games);
         if (a !== b) engineChanged.push('games.watch');
       }
-      const restartRequired = recording.running && engineChanged.length > 0;
-      // The idle mock has no engine restart to wait for: the next start would arm what
-      // was saved, so mirror it straight away and the recorder line stays truthful.
-      recording.watching_games = settings.auto_record;
+      const restartRequired = (recording.running || recording.watching_games) && engineChanged.length > 0;
       return {
         settings: await this.getSettings(),
         applied,
@@ -1007,7 +1021,7 @@ function installMockSource(fixture) {
         game: null,
         tags: [],
       });
-      recording = { ...recording, clips: recording.clips + 1 };
+      recording = { ...recording, clips: recording.clips + 1, pending_clips: 0 };
       return { ...written };
     },
     // Where Tauri would hand back an `asset:` URL, this hands back the static server's.
@@ -1399,7 +1413,7 @@ const states = [
       check(this.name, /Error\./.test(text), 'the banner names the failure');
       check(
         this.name,
-        await page.getByText('No clips are indexed yet').isVisible(),
+        await page.getByRole('heading', { name: 'Nothing recorded yet' }).isVisible(),
         'the clip list is empty rather than absent',
       );
       // The rail is the app's frame: it is there even when every command failed.
@@ -1428,7 +1442,13 @@ const states = [
     group: 'empty',
     fixture: EMPTY_FIXTURE,
     async verify(page) {
-      check(this.name, await page.getByText('No clips are indexed yet').isVisible(), 'the list explains how to record a clip');
+      const checklist = page.locator('[data-region=first-run-checklist]');
+      check(
+        this.name,
+        (await checklist.getByText('Press Start recording').isVisible()) &&
+          (await checklist.getByText('Save clip', { exact: true }).isVisible()),
+        'the list explains how to record a clip',
+      );
       check(
         this.name,
         (await page.locator('[data-region=library]').getByText('0 indexed').count()) === 1,
@@ -1745,8 +1765,10 @@ const states = [
       );
 
       const legend = (await page.locator('.legend .mono').first().textContent()) ?? '';
-      const panel = (await page.locator('.panel.trim .selection .mono').textContent()) ?? '';
-      const selected = (await page.locator('.panel.trim .selection .muted').textContent()) ?? '';
+      // The export section shares the trim panel's styling and has its own muted note.
+      const trim = page.locator('.panel.trim').filter({ has: page.getByRole('heading', { name: 'Trim', exact: true }) });
+      const panel = (await trim.locator('.selection .mono').textContent()) ?? '';
+      const selected = (await trim.locator('.selection .muted').textContent()) ?? '';
       check(this.name, /^\d:\d\d\.\d{3} → \d:\d\d\.\d{3}$/.test(legend.trim()), `the timeline legend shows the partial range (${legend.trim()})`);
       check(this.name, legend.trim() === panel.trim(), `the trim panel agrees with the legend (${panel.trim()})`);
       check(this.name, !legend.trim().startsWith('0:00.000 → 0:12.960'), 'the readout is a partial range, not the whole clip');
@@ -1926,6 +1948,8 @@ const states = [
       // The readout, field by field, against the status the engine published.
       const readout = ((await panel.textContent()) ?? '').replace(/\s+/g, ' ');
       for (const expected of [
+        'Stop discards unsaved footage',
+        'Saving 1 clip…',
         '0:12.0 of media',
         '12 (40 MiB)',
         '480',
@@ -2261,19 +2285,15 @@ const states = [
         ((await notice.textContent()) ?? '').includes('Saved games.auto_record.'),
         'the notice names the key that was saved',
       );
-      // The recorder line follows on the status poll, not on the apply call.
-      await page.waitForFunction(
-        () =>
-          (document.querySelector('.recorder .auto')?.textContent ?? '').includes(
-            'Watching for a game',
-          ),
-        null,
-        { timeout: 5_000 },
-      );
+      // Saving the preference alone leaves the recorder idle. Start arms the watcher.
+      const recorder = page.locator('[data-region=recorder]');
+      await recorder.getByRole('button', { name: 'Start recording' }).click();
+      const stop = recorder.getByRole('button', { name: 'Stop watching' });
+      await stop.waitFor({ state: 'visible', timeout: 5_000 });
       check(
         this.name,
-        true,
-        'the recorder line follows the toggle once it settles',
+        (await stop.isEnabled()) && ((await recorder.locator('.auto').textContent()) ?? '').includes('Watching for a game'),
+        'Start arms the configured watcher and the recorder offers Stop watching',
       );
 
       await panel.locator('input[type="number"]').first().fill('999');
@@ -2509,12 +2529,12 @@ async function main() {
     process.exit(install.status ?? 1);
   }
 
-  if (!existsSync(distDir)) {
-    log('  dist/ is missing — building');
-  } else {
-    log('  building the frontend (vite build)');
-  }
-  const build = spawnSync('npm', ['run', 'build'], { cwd: appDir, stdio: 'inherit' });
+  log('  building the screenshot frontend (vite build --mode shots)');
+  const build = spawnSync(
+    process.execPath,
+    [join(appDir, 'node_modules', 'vite', 'bin', 'vite.js'), 'build', '--mode', 'shots', '--outDir', distDir, '--emptyOutDir'],
+    { cwd: appDir, stdio: 'inherit' },
+  );
   if (build.status !== 0) {
     log('  ! vite build failed');
     process.exit(build.status ?? 1);
@@ -2638,7 +2658,7 @@ async function main() {
         log(`    → ${extra.name}.png`);
       }
 
-      const { explained, surprises } = partitionErrors(consoleErrors);
+      const { explained, surprises } = partitionErrors(state.name, consoleErrors);
       for (const { error, why } of explained) {
         report(state.name, `expected: ${error} — ${why}`);
       }

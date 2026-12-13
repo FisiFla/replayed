@@ -17,6 +17,10 @@ use anyhow::{bail, Result};
 fn main() -> Result<()> {
     // Before the tracing subscriber: `--help` is not a run and should print nothing else.
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.as_slice(), [flag] if flag == "--version" || flag == "-V") {
+        println!("replayed-cli {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print!("{}", replayed_cli::help());
         return Ok(());

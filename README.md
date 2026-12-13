@@ -38,10 +38,10 @@ from the real window: WebView2, real-DPI sizing and Inter on Windows have not be
 **This section is for people who want to clip their gameplay.** Everything below it is for
 reviewers and developers, and assumes you are reading the source.
 
-- **Install.** The installer is the NSIS package `replayed_<version>_x64-setup.exe`, published on
-  the project's [GitHub Releases](https://github.com/FisiFla/replayed/releases) page. **The build
-  is not code-signed**, so Windows SmartScreen shows it as coming from an *unknown publisher*:
-  choose **More info → Run anyway**.
+- **Install.** There is no published installer yet. For a test build, follow
+  [the Windows packaging instructions](docs/packaging.md). Check the
+  [release status](docs/production-review.md) before relying on it for important recordings.
+  The Windows installer currently lacks an Authenticode signature.
 - **What you need.** Windows 10 1903+ or Windows 11, 64-bit, and a GPU with a hardware encoder
   (NVIDIA, Intel or AMD). The capture path is Windows-only, and there is no software-encoder
   fallback a user can reach.
@@ -103,12 +103,10 @@ records what has since been re-measured on Windows and what has not. The *captur
 targets Windows only; off Windows the pipeline runs a synthetic stub, so a green `cargo
 test` proves none of the eight acceptance criteria.
 
-**The production-readiness pass after 0.2.1** (a code review of the whole tree and the fixes it
-produced) is described in the `[Unreleased]` section of [`CHANGELOG.md`](CHANGELOG.md) and its
-evidence, with the runs still to be made marked as pending, is in
-[`docs/verification-status.md`](docs/verification-status.md) §56. Its tests pass on the
-development host and on the Windows test machine; **none of it has been run against a real game,
-and a signed update has never been offered to an installed copy.**
+**The local 0.3.0-rc.1 candidate is awaiting Windows validation.** The
+[production review](docs/production-review.md) covers the findings, fixes and release gates.
+The [verification ledger](docs/verification-status.md) separates earlier Windows runs from
+this candidate's Mac tests. Game events have only been exercised with fixtures and mock servers.
 
 ---
 
@@ -375,7 +373,7 @@ this yet: the payloads are canned fixtures and the servers are mocks in the test
 
 ## Prerequisites (target: Windows 10 1903+ / Windows 11)
 
-- **Rust** stable (MSVC toolchain)
+- **Rust** 1.99.1 via rustup (MSVC toolchain on Windows, pinned in `rust-toolchain.toml`)
 - **Node.js** 22.x (22.22.2 or newer in that series, as required by the frontend tests) and npm
 - **WebView2 Runtime** (preinstalled on Win11, evergreen on Win10)
 - A GPU with a hardware encoder: NVIDIA (NVENC), Intel (QuickSync), or AMD (AMF)
@@ -405,12 +403,10 @@ the SHA-256 in the manifest. Use `fetch` alone for a normal build.
 
 `record` writes a **trust-on-first-use** pin: it cannot attest who served the archive, only
 the bytes to expect from then on, so the URL and the hash are meant to be reviewed in the
-diff and committed. At runtime the app looks, in order, for `binaries/` **next to the
-executable** (the Windows installation directory, i.e. where the installer's resource mapping
-puts it), then for the **resources of an installed bundle** (`Contents/Resources/binaries`
-inside a macOS `.app`), then — for a `cargo run` checkout only — for a `binaries/` directory at
-the root of the project the executable lives under, and finally on `PATH`. Installing `ffmpeg`
-system-wide is therefore not required, which is the point. The packaging story — what
+diff and committed. A release build of the desktop app requires both tools in its installed
+`binaries/` directory, beside the executable on Windows or inside `Contents/Resources` on macOS.
+Missing or linked tools stop recording. The CLI and development builds can also discover
+tools in a checkout or on `PATH`. The packaging story — what
 `tauri build` produces, where the sidecars land, and what a release still needs — is in
 [`docs/packaging.md`](docs/packaging.md).
 

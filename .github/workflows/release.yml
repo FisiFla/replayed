@@ -93,9 +93,8 @@
 # The release is created as a draft, which no one can download and the updater cannot see. The
 # `publish` job then downloads what GitHub actually stored, checks the installer's SHA-256
 # against what was built and verifies the signature on the stored bytes, and only then turns the
-# draft into a release. A re-cut deletes a stale DRAFT of the tag; a release that is already
-# PUBLISHED is never replaced in place (installed copies may already have updated from it):
-# delete it by hand, deliberately, to re-cut.
+# draft into a release. Existing drafts and published releases require owner review.
+# A retry must never delete another run's assets.
 #
 # ---------------------------------------------------------------------------
 # PERMISSIONS
@@ -183,7 +182,6 @@ jobs:
         run: |
           set -euo pipefail
           tag="${REQUESTED_TAG:-}"
-          tag="${tag//[[:space:]]/}"
           if [ -z "$tag" ]; then tag="$REF_NAME"; fi
           # The whole tag, anchored at both ends: semantic versioning, no build metadata. The
           # old check anchored only the start, so `v1.2.3 anything` passed it. The pre-release
@@ -363,9 +361,7 @@ jobs:
         working-directory: apps/desktop
         run: npm run tauri -- build --target x86_64-pc-windows-msvc --no-sign -- --locked
 
-      - name: Check the installer exists and carries the sidecars
-        # The check CI runs, before anything is published: the NSIS archive is listed with
-        # 7-Zip (preinstalled on the runner); it is not run.
+      - name: Identify the installer and record its hash
         id: installer
         shell: pwsh
         run: |
@@ -374,26 +370,13 @@ jobs:
           if ($found.Count -ne 1) { throw "expected exactly one NSIS installer in $dir, found $($found.Count)" }
           $exe = $found[0]
           Write-Host "installer: $($exe.FullName) ($($exe.Length) bytes)"
-          $listing = & 7z l $exe.FullName | Out-String
-          foreach ($name in 'ffmpeg.exe', 'ffprobe.exe', 'replayed.exe') {
-            if ($listing -notmatch [regex]::Escape($name)) {
-              Write-Host $listing
-              throw "the installer does not contain $name"
-            }
-          }
           $hash = (Get-FileHash -Algorithm SHA256 -Path $exe.FullName).Hash.ToLowerInvariant()
           Write-Host "sha256: $hash"
           "path=$($exe.FullName)" >> $env:GITHUB_OUTPUT
           "name=$($exe.Name)" >> $env:GITHUB_OUTPUT
           "sha256=$hash" >> $env:GITHUB_OUTPUT
 
-      - name: Anti-cheat guard on the executable the installer ships
-        # The binary half of docs/anti-cheat.md. The source guard cannot see a dependency that
-        # calls `SendInput`; the import table of the executable that ships can, and so can the
-        # string scan for a name looked up at run time. The installer is unpacked with 7-Zip and
-        # the `replayed.exe` inside it is the file that is read: that is what a user runs, not
-        # merely what cargo produced. The sidecar `ffmpeg.exe` / `ffprobe.exe` are third-party
-        # binaries and are not checked here.
+      - name: Verify the installed media tools and run the binary guard
         shell: pwsh
         env:
           INSTALLER_PATH: ${{ steps.installer.outputs.path }}
@@ -404,6 +387,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "7z could not unpack the installer" }
           $exes = @(Get-ChildItem -Path $out -Recurse -Filter 'replayed.exe' -File)
           if ($exes.Count -ne 1) { throw "expected one replayed.exe in the installer, found $($exes.Count)" }
+          & python -I scripts/check-bundled-sidecars.py $exes[0].Directory.FullName
+          if ($LASTEXITCODE -ne 0) { throw "the installer media tools do not match the reviewed pair" }
           & bash scripts/check-forbidden-apis.sh --binary $exes[0].FullName
           if ($LASTEXITCODE -ne 0) {
             throw "the executable the installer ships names a forbidden Windows API (docs/anti-cheat.md)"
@@ -482,8 +467,8 @@ jobs:
           VERSION: ${{ needs.gate.outputs.version }}
         run: |
           set -euo pipefail
-          if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
-            echo "::error::this release needs the updater's signing key: set the repository (or release environment) secret TAURI_SIGNING_PRIVATE_KEY (the base64 private minisign key) and TAURI_SIGNING_PRIVATE_KEY_PASSWORD. The public half of that key pair is the one pinned in plugins.updater.pubkey in tauri.conf.json."
+          if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ] || [ -z "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" ]; then
+            echo "::error::configure both TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD in the protected release environment"
             exit 1
           fi
           ./node_modules/.bin/tauri signer sign --app-version "$VERSION" "../../release/$INSTALLER"
@@ -598,18 +583,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # A release that is already PUBLISHED is never replaced in place: installed copies may
-          # have updated from it, and swapping the bytes under them is exactly what the signature
-          # is there to prevent. A stale DRAFT (an earlier run that failed after creating it) is
-          # this pipeline's own leftover and is replaced.
-          if state="$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)"; then
-            if [ "$state" = "true" ]; then
-              echo "a draft release for $TAG is left over from an earlier run; deleting it"
-              gh release delete "$TAG" --yes
-            else
-              echo "::error::the release $TAG is already published. Published releases are not replaced in place; delete it by hand (and think about who has updated from it) to re-cut."
-              exit 1
-            fi
+          # A draft can hold other work. Never assume a retry owns it.
+          if gh release view "$TAG" --json isDraft >/dev/null 2>&1; then
+            echo "::error::a draft or published release already exists for $TAG. Inspect it before retrying."
+            exit 1
           fi
 
           flags=(--draft --verify-tag --title "replayed $VERSION ($TAG)" --notes-file release/RELEASE_NOTES.md)
@@ -663,5 +640,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # A tag can move during the build or while signing awaits review.
+          test "$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha)" = "$SHA" || {
+            echo "::error::the release tag no longer identifies the verified commit"
+            exit 1
+          }
           gh release edit "$TAG" --draft=false
           gh release view "$TAG" --json url,isDraft,isPrerelease --jq '"\(.url)  draft=\(.isDraft)  prerelease=\(.isPrerelease)"'

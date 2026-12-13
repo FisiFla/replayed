@@ -193,16 +193,7 @@ pub fn clip_file(deps: &Deps<'_>, id: i64) -> Result<PathBuf, CommandError> {
             ),
         ));
     }
-    if !is_inside_library(&clip.path, deps.paths) {
-        return Err(CommandError::new(
-            ErrorCode::InvalidInput,
-            format!(
-                "clip #{id} points outside the clips and application data directories ({}); \
-                 refusing to hand it to the system",
-                clip.path.display()
-            ),
-        ));
-    }
+    require_clip_source(&clip, deps.paths)?;
     Ok(clip.path)
 }
 
@@ -259,6 +250,7 @@ pub fn trim_clip(
         ));
     }
 
+    require_clip_source(&clip, deps.paths)?;
     let dst = free_output_path(trim_output_path(&clip.path, start_ms, end_ms))?;
     if let Some(dir) = dst.parent() {
         std::fs::create_dir_all(dir)
@@ -414,6 +406,7 @@ pub fn thumbnail(deps: &Deps<'_>, id: i64, at_ms: u64) -> Result<ThumbnailRef, C
         ));
     }
 
+    require_clip_source(&clip, deps.paths)?;
     let bins = deps.binaries()?;
     let dst = deps
         .paths
@@ -499,10 +492,10 @@ pub fn delete_clip(deps: &Deps<'_>, id: i64) -> Result<DeleteOutcome, CommandErr
 
     // The row is the only authority for the path, and the index is a user-writable SQLite file: a
     // row pointing outside the library must cost the user a row, never a file.
-    if path.exists() && !is_inside_library(&path, deps.paths) {
+    if !is_inside_library(&path, deps.paths) {
         tracing::warn!(
-            "clip #{id}: refusing to unlink {} because it is outside the clips and \
-             application data directories; the index row is gone, the file is untouched",
+            "clip #{id}: refusing to unlink {} because it is outside the \
+             clips directories; the index row is gone, the file is untouched",
             path.display()
         );
         outcome.orphaned_path = Some(path.to_string_lossy().into_owned());
@@ -659,16 +652,7 @@ pub fn combine_clips(deps: &Deps<'_>, ids: &[i64]) -> Result<ClipDto, CommandErr
                 ),
             ));
         }
-        if !is_inside_library(&clip.path, deps.paths) {
-            return Err(CommandError::new(
-                ErrorCode::InvalidInput,
-                format!(
-                    "clip #{id} points outside the clips and application data directories ({}); \
-                     refusing to read it",
-                    clip.path.display()
-                ),
-            ));
-        }
+        require_clip_source(&clip, deps.paths)?;
         clips.push(clip);
     }
 
@@ -753,16 +737,7 @@ pub fn export_clip(deps: &Deps<'_>, id: i64, preset: &str) -> Result<ExportOutco
             ),
         ));
     }
-    if !is_inside_library(&clip.path, deps.paths) {
-        return Err(CommandError::new(
-            ErrorCode::InvalidInput,
-            format!(
-                "clip #{id} points outside the clips and application data directories ({}); \
-                 refusing to read it",
-                clip.path.display()
-            ),
-        ));
-    }
+    require_clip_source(&clip, deps.paths)?;
 
     let stem = clip
         .path
@@ -807,25 +782,35 @@ pub fn export_clip(deps: &Deps<'_>, id: i64, preset: &str) -> Result<ExportOutco
 // Helpers
 // ---------------------------------------------------------------------------------------
 
-/// Whether `path`'s real parent directory is the clips directory or lives under the application
-/// data directory. Parents are canonicalised (resolving `..`, symlinks and junctions) but the
-/// file itself is not, so a symlink at the path is unlinked as a link, never followed.
-pub(super) fn is_inside_library(path: &Path, paths: &AppPaths) -> bool {
-    crate::paths::ensure_within(path, &library_roots(paths)).is_ok()
+/// Match the two roots that can serve clips to the window. The application data directory
+/// also contains settings, credentials and the index, none of which is a clip.
+fn is_inside_library(path: &Path, paths: &AppPaths) -> bool {
+    let default = paths.db_path.with_file_name("clips");
+    crate::paths::ensure_within(path, &[&paths.clips_dir, &default]).is_ok()
 }
 
-/// The directories the shell owns: the clips directory and the application data directory.
-pub(super) fn library_roots(paths: &AppPaths) -> Vec<&Path> {
-    [Some(paths.clips_dir.as_path()), paths.db_path.parent()]
-        .into_iter()
-        .flatten()
-        .collect()
+/// An unlink removes a link itself, but ffmpeg and the OS open its target.
+fn require_clip_source(clip: &Clip, paths: &AppPaths) -> Result<(), CommandError> {
+    if is_inside_library(&clip.path, paths)
+        && clip
+            .path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && !replayed_store::roots::is_link_or_reparse_point(&m))
+    {
+        return Ok(());
+    }
+    Err(CommandError::new(
+        ErrorCode::InvalidInput,
+        format!(
+            "clip #{} at {} is not a regular file in a clips directory",
+            clip.id,
+            clip.path.display()
+        ),
+    ))
 }
 
-/// Whether a session's recorded file or scratch directory read from the index may be removed or
-/// cut from: inside the library, or shaped like what the recorder names its session artifacts (a
-/// configured `sessions_dir` can live anywhere), and never something that contains the clips,
-/// thumbnails or application data directories.
+/// A session artifact must belong to the configured session directory and must never
+/// contain the clips, thumbnails or application data directories.
 pub(super) fn session_artifact_ok(
     path: &Path,
     file: bool,
@@ -837,15 +822,13 @@ pub(super) fn session_artifact_ok(
         paths.db_path.parent(),
     ];
     let protected: Vec<&Path> = protected.into_iter().flatten().collect();
-    crate::paths::ensure_session_artifact(path, file, &library_roots(paths), &protected).map(|_| ())
+    crate::paths::ensure_session_artifact(path, file, &paths.sessions_dir, &protected).map(|_| ())
 }
 
 pub(super) fn find_clip(store: &Store, id: i64) -> Result<Clip, CommandError> {
     store
-        .list_clips()
+        .get_clip(id)
         .map_err(|e| CommandError::store("reading the clip index", e))?
-        .into_iter()
-        .find(|c| c.id == id)
         .ok_or_else(|| CommandError::clip_not_found(id))
 }
 
@@ -1361,6 +1344,44 @@ mod tests {
             clip_file(&f.deps(), rogue + 9).unwrap_err().code,
             ErrorCode::ClipNotFound
         );
+    }
+
+    #[test]
+    fn clip_media_commands_require_an_ordinary_library_file() {
+        let f = Fixture::new();
+        let outside = tempfile::tempdir().unwrap();
+        let foreign = outside.path().join("foreign.mp4");
+        std::fs::write(&foreign, b"").unwrap();
+        let good = f.add_row("in.mp4", 0, 1000, 1);
+        let mut paths = vec![foreign, f.paths.db_path.clone()];
+        #[cfg(unix)]
+        {
+            let link = f.paths.clips_dir.join("link.mp4");
+            std::os::unix::fs::symlink(&paths[0], &link).unwrap();
+            paths.push(link);
+        }
+        for path in paths.drain(..) {
+            let id = f
+                .store
+                .insert_clip(&NewClip {
+                    path,
+                    started_at_ms: 0,
+                    duration_ms: 1000,
+                    size_bytes: 1,
+                    codec: "mpeg4".into(),
+                })
+                .unwrap();
+            let deps = f.deps();
+            for error in [
+                clip_file(&deps, id).unwrap_err(),
+                trim_clip(&deps, id, 0, 500).unwrap_err(),
+                thumbnail(&deps, id, 0).unwrap_err(),
+                combine_clips(&deps, &[good, id]).unwrap_err(),
+                export_clip(&deps, id, "gif").unwrap_err(),
+            ] {
+                assert_eq!(error.code, ErrorCode::InvalidInput, "{error}");
+            }
+        }
     }
 
     #[test]

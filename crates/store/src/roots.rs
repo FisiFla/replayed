@@ -15,7 +15,7 @@
 //! | what a row names                  | must be                                                    |
 //! |-----------------------------------|------------------------------------------------------------|
 //! | a clip's file                     | inside `clips_dir`                                         |
-//! | a session's concatenated file     | inside `sessions_dir`                                      |
+//! | a session's concatenated file     | a direct child of `sessions_dir` named `session-<digits>[-<digits>].mp4` |
 //! | a session's scratch directory     | a *direct child* of `sessions_dir` named `session-<digits>[-<digits>]` (what the recorder creates), and never `clips_dir` or one of its ancestors |
 //!
 //! "Inside" is decided on **canonical** paths: the parent directory is resolved through every
@@ -53,7 +53,7 @@ pub(crate) enum Target {
     ClipFile,
     /// A session's concatenated file: inside the sessions directory.
     SessionFile,
-    /// A session's scratch directory, removed as a tree.
+    /// A session's scratch directory, containing only recorder-owned files.
     SessionDir,
 }
 
@@ -105,6 +105,30 @@ impl LibraryRoots {
         &self.sessions_dir
     }
 
+    /// Recovery reads through the final component, so it must also be a real session
+    /// directory. A missing directory or an unavailable volume is not an empty recording.
+    pub fn check_session_dir(&self, path: &Path) -> io::Result<()> {
+        self.admit(Target::SessionDir, path)
+            .map_err(|gate| match gate {
+                Gate::Missing => io::Error::from(io::ErrorKind::NotFound),
+                Gate::Refused(reason) => io::Error::new(io::ErrorKind::InvalidInput, reason),
+                Gate::Failed(err) => err,
+            })?;
+        let canonical = std::fs::canonicalize(path)?;
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.is_dir()
+            || is_link_or_reparse_point(&meta)
+            || canonical.parent() != Some(std::fs::canonicalize(&self.sessions_dir)?.as_path())
+            || canonical.file_name() != path.file_name()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the session directory is linked or not a directory",
+            ));
+        }
+        Ok(())
+    }
+
     /// Whether `path` may be removed as `target`; the one decision every removal passes through.
     pub(crate) fn admit(&self, target: Target, path: &Path) -> Result<(), Gate> {
         if !crate::cleanup::is_absolute_and_clean(path) {
@@ -129,12 +153,19 @@ impl LibraryRoots {
                 CLIPS_MISSING,
                 "it is outside the clips directory",
             ),
-            Target::SessionFile => within(
-                &self.sessions_dir,
-                &parent,
-                SESSIONS_MISSING,
-                "it is outside the sessions directory",
-            ),
+            Target::SessionFile => {
+                if parent != canonical_root(&self.sessions_dir, SESSIONS_MISSING)?
+                    || !name
+                        .to_str()
+                        .and_then(|n| n.strip_suffix(".mp4"))
+                        .is_some_and(is_session_dir_name)
+                {
+                    return Err(Gate::Refused(
+                        "it is not a recorded session file in the sessions directory",
+                    ));
+                }
+                Ok(())
+            }
             Target::SessionDir => {
                 if !is_session_dir_name(&name.to_string_lossy()) {
                     return Err(Gate::Refused(
@@ -187,7 +218,7 @@ fn within(
 
 /// `session-<digits>` or `session-<digits>-<digits>`: the names `create_session_dir` produces, and
 /// the shape the desktop's own `is_session_name` accepts.
-fn is_session_dir_name(name: &str) -> bool {
+pub fn is_session_dir_name(name: &str) -> bool {
     let Some(rest) = name.strip_prefix("session-") else {
         return false;
     };
@@ -196,6 +227,83 @@ fn is_session_dir_name(name: &str) -> bool {
         part.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
     };
     digits(parts.next()) && parts.next().is_none_or(|p| digits(Some(p))) && parts.next().is_none()
+}
+
+/// The replay buffer's optional continuous recording, stored instead of numbered segments.
+pub const SESSION_PART: &str = "recording.part";
+
+/// A recovery or deletion may use only the recorder's flat files. Validate the
+/// whole directory first, so an unexpected entry protects every file in it.
+pub fn session_files(dir: &Path) -> io::Result<Vec<(PathBuf, u64)>> {
+    let invalid = |reason| io::Error::new(io::ErrorKind::InvalidInput, reason);
+    let meta = dir.symlink_metadata()?;
+    if !meta.is_dir() || is_link_or_reparse_point(&meta) {
+        return Err(invalid("the session path is linked or not a directory"));
+    }
+    let mut files = Vec::new();
+    let mut part = false;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = path.symlink_metadata()?;
+        if !meta.is_file() || is_link_or_reparse_point(&meta) {
+            return Err(invalid("the session contains a link or non-file"));
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == SESSION_PART {
+            part = true;
+        } else if !name
+            .strip_prefix("seg-")
+            .and_then(|n| n.strip_suffix(".mp4"))
+            .and_then(|n| n.parse::<u64>().ok())
+            .is_some_and(|seq| name == format!("seg-{seq:06}.mp4"))
+        {
+            return Err(invalid("the session contains an unrelated file"));
+        }
+        files.push((path, meta.len()));
+    }
+    if part && files.len() != 1 {
+        return Err(invalid(
+            "the session contains both a recording and segments",
+        ));
+    }
+    Ok(files)
+}
+
+/// Check metadata read without following the last path component.
+pub fn is_link_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Reject directory junctions and other reparse points as well as symlinks.
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    meta.is_symlink()
+}
+
+/// Remove a session directory after its caller verified ownership. Never
+/// recurse: a file added after the scan must survive the final remove_dir.
+pub fn remove_session_files(dir: &Path) -> io::Result<u64> {
+    if !crate::cleanup::is_absolute_and_clean(dir)
+        || !dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_session_dir_name)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid session directory name",
+        ));
+    }
+    let mut bytes = 0u64;
+    for (path, size) in session_files(dir)? {
+        std::fs::remove_file(path)?;
+        bytes = bytes.saturating_add(size);
+    }
+    std::fs::remove_dir(dir)?;
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -230,6 +338,21 @@ mod tests {
         let session_file = roots.sessions_dir().join("session-1.mp4");
         assert!(refused(roots.admit(Target::ClipFile, &session_file)));
         assert!(roots.admit(Target::SessionFile, &session_file).is_ok());
+        assert!(roots
+            .admit(
+                Target::SessionFile,
+                &roots.sessions_dir().join("session-1-2.mp4")
+            )
+            .is_ok());
+        assert!(refused(roots.admit(
+            Target::SessionFile,
+            &roots.sessions_dir().join("other.mp4")
+        )));
+        let nested = roots.sessions_dir().join("private");
+        std::fs::create_dir(&nested).unwrap();
+        assert!(refused(
+            roots.admit(Target::SessionFile, &nested.join("session-1.mp4"))
+        ));
         assert!(refused(roots.admit(Target::SessionFile, &inside)));
     }
 

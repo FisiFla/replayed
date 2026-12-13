@@ -138,17 +138,10 @@ impl AppState {
             )
         })?;
 
-        let paths = AppPaths::resolve(app_data_dir, &storage.clips_dir);
-        std::fs::create_dir_all(&paths.clips_dir).map_err(|e| {
-            CommandError::new(
-                ErrorCode::Io,
-                format!(
-                    "could not create the clips directory {}: {e}",
-                    paths.clips_dir.display()
-                ),
-            )
-        })?;
-
+        let mut paths = commands::prepare_clips_dir(app_data_dir, &storage.clips_dir)?;
+        if !storage.sessions_dir.is_empty() {
+            paths.sessions_dir = PathBuf::from(&storage.sessions_dir);
+        }
         let store = Store::open(&paths.db_path).map_err(|e| {
             CommandError::new(
                 ErrorCode::Store,
@@ -181,10 +174,13 @@ impl AppState {
             }
         }
 
-        // ffmpeg is a startup warning, not a failure: everything except trimming and thumbnails works
-        // without it, and the user can fix a missing sidecar while the app runs. The warning goes to
-        // the storage panel, where it is visible, not only to a log nobody reads.
-        let (bins, warnings) = match FfmpegBinaries::discover(None) {
+        // A damaged install must never launch a different ffmpeg from PATH. Keep
+        // the library available so the user can still inspect existing clips.
+        #[cfg(any(debug_assertions, test))]
+        let media = FfmpegBinaries::discover(None);
+        #[cfg(not(any(debug_assertions, test)))]
+        let media = FfmpegBinaries::bundled();
+        let (bins, warnings) = match media {
             Ok(bins) => {
                 tracing::info!("using ffmpeg at {}", bins.ffmpeg.display());
                 (Some(bins), Vec::new())
@@ -192,7 +188,7 @@ impl AppState {
             Err(err) => {
                 tracing::warn!("{err:#}");
                 let warning = format!(
-                    "ffmpeg was not found, so clips cannot be trimmed or thumbnailed: {err:#}"
+                    "Recording, trimming and thumbnails are unavailable. Repair the FFmpeg installation and restart replayed. {err:#}"
                 );
                 (None, vec![warning])
             }
@@ -369,27 +365,16 @@ impl AppState {
 
     /// Whether `dir` is a clips directory this shell may use.
     ///
-    /// Empty is the default and always allowed. Anything else must be an approved root or live
-    /// inside one: the webview may not widen the asset protocol's scope to a path it named.
-    ///
-    /// A path with a `..` segment is refused whatever it starts with: the scope is resolved and
-    /// not canonicalised, so `<approved>/../elsewhere` is a directory the approval does not name.
+    /// Only the exact selection is approved. A descendant can be a junction to another drive.
     pub fn clips_dir_allowed(&self, dir: &str) -> bool {
         if dir.is_empty() {
             return true;
-        }
-        let wanted = PathBuf::from(dir);
-        if wanted
-            .components()
-            .any(|component| matches!(component, std::path::Component::ParentDir))
-        {
-            return false;
         }
         self.approved_roots
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .iter()
-            .any(|root| wanted == *root || wanted.starts_with(root))
+            .any(|root| Path::new(dir) == root)
     }
 
     /// Record that `dir` was taken out of the asset protocol's scope, for good.
@@ -403,7 +388,7 @@ impl AppState {
         }
     }
 
-    /// Refuse a clips directory that overlaps one withdrawn earlier in this run.
+    /// Refuse overlap with a root already withdrawn or about to be withdrawn by this move.
     ///
     /// Overlap in both directions: a directory inside a withdrawn one is forbidden with it (the
     /// forbid is recursive), and a directory that contains a withdrawn one would be only partly
@@ -417,14 +402,35 @@ impl AppState {
             return Ok(());
         }
         let wanted = AppPaths::resolve(&self.app_data_dir, dir).clips_dir;
+        // Moving away from a custom library recursively forbids its entire subtree.
+        // Check the selected path and its real location before persisting the move.
+        let current = self
+            .paths
+            .lock()
+            .map_err(|_| Self::poisoned("the paths lock"))?
+            .clips_dir
+            .clone();
+        let resolved = wanted.canonicalize().ok();
+        let overlaps = |other: &Path| {
+            wanted.starts_with(other)
+                || other.starts_with(&wanted)
+                || resolved.as_ref().is_some_and(|new| {
+                    other
+                        .canonicalize()
+                        .is_ok_and(|old| new.starts_with(&old) || old.starts_with(new))
+                })
+        };
+        if current != self.default_clips_dir() && current != wanted && overlaps(&current) {
+            return Err(CommandError::new(
+                ErrorCode::InvalidInput,
+                "Choose a separate clips folder. Moving to a parent or subfolder of the current library would block playback.",
+            ));
+        }
         let withdrawn = self
             .withdrawn_roots
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        match withdrawn
-            .iter()
-            .find(|old| wanted.starts_with(old) || old.starts_with(&wanted))
-        {
+        match withdrawn.iter().find(|old| overlaps(old)) {
             None => Ok(()),
             Some(old) => Err(CommandError::new(
                 ErrorCode::InvalidInput,
@@ -1022,6 +1028,97 @@ async fn prepare_for_update(
     .await
 }
 
+/// The manifest is unsigned. Accept only the installer the release workflow
+/// produces for this version, even before asking the plugin to verify its bytes.
+fn validate_installer_url(version: &str, url: &str) -> Result<(), CommandError> {
+    let expected = format!(
+        "https://github.com/FisiFla/replayed/releases/download/v{version}/replayed_{version}_x64-setup.exe"
+    );
+    if url != expected {
+        return Err(CommandError::new(
+            ErrorCode::InvalidInput,
+            "The update does not name this release's Windows installer.",
+        ));
+    }
+    Ok(())
+}
+
+/// Only the shell's fixed check can produce a resource accepted by `install_update`.
+struct CheckedUpdate(tauri_plugin_updater::Update);
+
+impl tauri::Resource for CheckedUpdate {}
+
+#[derive(serde::Serialize)]
+struct UpdateOfferDto {
+    rid: tauri::ResourceId,
+    current_version: String,
+    version: String,
+    notes: Option<String>,
+    date: Option<String>,
+}
+
+/// The updater plugin's own IPC command accepts a proxy, headers and a target
+/// from the page. Keep those controls out of the webview, including for downloads.
+#[tauri::command(rename_all = "snake_case")]
+async fn check_update(webview: tauri::Webview) -> Result<Option<UpdateOfferDto>, CommandError> {
+    use tauri_plugin_updater::UpdaterExt;
+
+    let updater = webview
+        .updater_builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|err| CommandError::new(ErrorCode::Io, err.to_string()))?;
+    let Some(update) = updater
+        .check()
+        .await
+        .map_err(|err| CommandError::new(ErrorCode::Io, err.to_string()))?
+    else {
+        return Ok(None);
+    };
+    validate_installer_url(&update.version, update.download_url.as_str())?;
+    Ok(Some(UpdateOfferDto {
+        current_version: update.current_version.clone(),
+        version: update.version.clone(),
+        notes: update.body.clone(),
+        date: update.raw_json["pub_date"].as_str().map(str::to_owned),
+        rid: webview.resources_table().add(CheckedUpdate(update)),
+    }))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn install_update(
+    app: AppHandle,
+    webview: tauri::Webview,
+    rid: tauri::ResourceId,
+    progress: tauri::ipc::Channel<(u64, Option<u64>)>,
+) -> Result<(), CommandError> {
+    let offer = webview
+        .resources_table()
+        .get::<CheckedUpdate>(rid)
+        .map_err(|_| CommandError::new(ErrorCode::InvalidInput, "Check for updates again."))?;
+    let mut update = offer.0.clone();
+    update.timeout = Some(Duration::from_secs(30 * 60));
+    let mut received = 0;
+    let bytes = update
+        .download(
+            |chunk, total| {
+                received += chunk as u64;
+                let _ = progress.send((received, total));
+            },
+            || {},
+        )
+        .await
+        .map_err(|err| CommandError::new(ErrorCode::Io, err.to_string()))?;
+    blocking(&app, move |state| {
+        state.recorder.install_if_idle(|| {
+            update
+                .install(bytes)
+                .map_err(|err| CommandError::new(ErrorCode::Io, err.to_string()))
+        })
+    })
+    .await
+}
+
 /// The live recording status. Answers "not running" before anything has been started.
 #[tauri::command(rename_all = "snake_case")]
 async fn recording_status(state: State<'_, AppState>) -> Result<RecordingStatusDto, CommandError> {
@@ -1108,9 +1205,9 @@ fn encoder_settings(state: State<'_, AppState>) -> Result<EncoderSettings, Comma
 #[tauri::command(async, rename_all = "snake_case")]
 fn update_encoder_settings(
     state: State<'_, AppState>,
-    settings: EncoderSettings,
+    settings: serde_json::Map<String, serde_json::Value>,
 ) -> Result<EncoderSettings, CommandError> {
-    commands::update_encoder_settings(&state.config_path(), &settings)
+    commands::update_encoder_settings(&state.config_path(), settings)
 }
 
 /// Which encoder was chosen, and what it can do.
@@ -1227,23 +1324,20 @@ fn capture_displays(
 /// the write is allowed.
 #[tauri::command(async, rename_all = "snake_case")]
 fn choose_clips_dir(app: AppHandle, state: State<'_, AppState>) -> Result<String, CommandError> {
-    let path = pick_clips_folder(&app, None)?;
+    let path = pick_clips_folder(&app)?;
     state.approve_clips_root(Path::new(&path));
     Ok(path)
 }
 
 /// The native folder picker, and what the user picked in it.
 ///
-/// `start_at` is where the dialog opens, when the caller knows a folder the user was aiming at.
+/// Never probe a path from the webview before the user chooses it, including a network share.
 /// The picker runs on the main thread and the answer comes back on this one, so the command
 /// that waits for it must not be the UI thread's.
-fn pick_clips_folder(app: &AppHandle, start_at: Option<&str>) -> Result<String, CommandError> {
+fn pick_clips_folder(app: &AppHandle) -> Result<String, CommandError> {
     use tauri_plugin_dialog::DialogExt;
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut builder = app.dialog().file().set_title("Choose the clips directory");
-    if let Some(start) = start_at.map(Path::new).filter(|start| start.is_dir()) {
-        builder = builder.set_directory(start);
-    }
+    let builder = app.dialog().file().set_title("Choose the clips directory");
     builder.pick_folder(move |folder| {
         let _ = tx.send(folder);
     });
@@ -1295,7 +1389,7 @@ fn update_settings(
     let mut update = update;
     if let Some(dir) = update.clips_dir.clone() {
         if !state.clips_dir_allowed(&dir) {
-            let picked = pick_clips_folder(&app, Some(&dir))?;
+            let picked = pick_clips_folder(&app)?;
             state.approve_clips_root(Path::new(&picked));
             update.clips_dir = Some(picked);
         }
@@ -1331,7 +1425,7 @@ fn update_settings(
     if let Some(dir) = &update.clips_dir {
         state.check_clips_dir_not_withdrawn(dir)?;
     }
-    let running = state.recorder().is_running()?;
+    let running = state.recorder().is_active()?;
     // `update_settings_and_prepare` creates the new clips directory before it writes anything, so
     // what is left here, committing it to the running shell and re-scoping the asset protocol, is
     // all that needs a window.
@@ -1388,7 +1482,7 @@ fn commit_clips_dir(
             .lock()
             .map_err(|_| AppState::poisoned("the paths lock"))?;
         let previous = guard.clips_dir.clone();
-        *guard = paths.clone();
+        guard.clips_dir.clone_from(&paths.clips_dir);
         previous
     };
     state
@@ -1487,10 +1581,9 @@ fn open_state(
     if let Some(warning) = warning {
         state.warn(warning);
     }
-    // The directories the clips directory may be: the application data directory, and whatever
-    // the config file names. The config file is the user's own, and the shell only ever writes
-    // a directory into it that the user approved (see `update_settings`).
-    state.approve_clips_root(app_data_dir);
+    // The default library is already covered by the static asset scope. Its parent holds
+    // the index and credentials and is never approved for playback.
+    state.approve_clips_root(&state.default_clips_dir());
     let configured = state
         .storage
         .lock()
@@ -1718,6 +1811,8 @@ pub fn run() {
             start_recording,
             stop_recording,
             prepare_for_update,
+            check_update,
+            install_update,
             recording_status,
             clip_now,
             app_status,
@@ -2413,7 +2508,23 @@ mod tests {
         serde_json::from_str(&text).unwrap_or_else(|e| panic!("parsing {file}: {e}"))
     }
 
-    /// **The webview's permissions are exactly the three it needs, and a new one is a decision.**
+    #[test]
+    fn updater_only_accepts_the_exact_release_installer() {
+        let url = "https://github.com/FisiFla/replayed/releases/download/v1.2.3/replayed_1.2.3_x64-setup.exe";
+        validate_installer_url("1.2.3", url).unwrap();
+        for other in [
+            url.replace("github.com", "example.org"),
+            url.replace("https:", "http:"),
+            url.replace("FisiFla", "Other"),
+            format!("{url}?redirect"),
+            url.replace("v1.2.3", "v2.0.0"),
+        ] {
+            assert!(validate_installer_url("1.2.3", &other).is_err());
+        }
+        assert!(validate_installer_url("2.0.0", url).is_err());
+    }
+
+    /// **The webview has only core permissions. Even updater checks must go through Rust.**
     ///
     /// The capability file used to grant the folder picker (`dialog:allow-open`) and the notification
     /// plugin's defaults, neither of which the page uses: the picker and the toast are driven from
@@ -2436,15 +2547,11 @@ mod tests {
 
         assert_eq!(
             permissions,
-            [
-                "core:default",
-                "updater:allow-check",
-                "updater:allow-download-and-install"
-            ],
+            ["core:default"],
             "the capability changed: update docs/SECURITY.md's account of what the webview may do"
         );
         let description = capability["description"].as_str().unwrap();
-        for claimed_absent in ["dialog", "notification"] {
+        for claimed_absent in ["dialog", "notification", "updater"] {
             assert!(
                 description.contains(claimed_absent),
                 "the description must say that {claimed_absent} is not granted"
@@ -2704,6 +2811,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_move_cannot_revoke_the_new_library_at_the_same_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("library").join("clips");
+        let mut settings = storage();
+        settings.clips_dir = current.to_string_lossy().into_owned();
+        let state = AppState::open(&dir.path().join("replayed"), settings, log_path()).unwrap();
+
+        for overlap in [current.join("sub"), dir.path().join("library")] {
+            let err = state
+                .check_clips_dir_not_withdrawn(overlap.to_str().unwrap())
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidInput);
+        }
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("alias");
+            std::os::unix::fs::symlink(&current, &alias).unwrap();
+            assert!(state
+                .check_clips_dir_not_withdrawn(alias.to_str().unwrap())
+                .is_err());
+        }
+        state
+            .check_clips_dir_not_withdrawn(current.to_str().unwrap())
+            .unwrap();
+        state
+            .check_clips_dir_not_withdrawn(dir.path().join("other").to_str().unwrap())
+            .unwrap();
+    }
+
     /// **A clips directory the asset scope was taken off cannot silently come back.**
     ///
     /// Taking a directory out of the asset protocol's scope is irreversible for the life of the
@@ -2879,7 +3016,8 @@ mod tests {
             "the installed exe is replayed, as the crates and the CLI are"
         );
         assert_eq!(
-            config["version"], "0.2.1",
+            config["version"],
+            env!("CARGO_PKG_VERSION"),
             "in step with the workspace version"
         );
 
@@ -2925,10 +3063,13 @@ mod tests {
         }
     }
 
-    /// The installer targets, the only reason the platform configs exist: a build must not try to
-    /// produce another platform's artifact.
+    /// Only build artifacts for the host. A Windows install must remain per-user.
     #[test]
     fn every_platform_config_narrows_the_bundle_targets() {
+        assert_eq!(
+            config("tauri.windows.conf.json")["bundle"]["windows"]["nsis"]["installMode"],
+            "currentUser"
+        );
         for (file, expected) in [
             ("tauri.windows.conf.json", vec!["nsis"]),
             ("tauri.macos.conf.json", vec!["app"]),
@@ -3058,6 +3199,20 @@ mod tests {
     }
 
     #[test]
+    fn the_session_root_follows_the_recorders_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_dir = dir.path().join("replayed");
+        let sessions = dir.path().join("matches");
+        let configured = StorageConfig::from_toml(&format!(
+            "[storage.sessions]\nsessions_dir = '{}'\n",
+            sessions.display()
+        ))
+        .unwrap();
+        let state = AppState::open(&app_dir, configured, log_path()).unwrap();
+        assert_eq!(state.paths.lock().unwrap().sessions_dir, sessions);
+    }
+
+    #[test]
     fn a_capture_only_config_file_does_not_stop_the_shell_from_opening() {
         // The shell reads `[storage]` and nothing else (see `config.rs`), so a file with a capture
         // setting the CLI would reject still opens the review UI.
@@ -3176,21 +3331,21 @@ mod tests {
     ///
     /// The asset protocol is the window's only read channel (`capabilities/default.json` grants
     /// no filesystem permission), so a clips directory the webview could name for itself is a
-    /// directory the webview could read. Only the default, the application data directory, and
+    /// directory the webview could read. Only the default, the configured clips directory, and
     /// the directories the user picked in the native folder picker are allowed; a path the
     /// webview names is asked for in that picker instead (`update_settings`).
     #[test]
     fn only_an_approved_clips_directory_is_accepted() {
         let dir = tempfile::tempdir().unwrap();
         let app_dir = dir.path().join("replayed");
-        let state = AppState::open(&app_dir, storage(), log_path()).unwrap();
-        state.approve_clips_root(&app_dir);
+        let state = open_state(&app_dir, &app_dir.join("config.toml"), log_path()).unwrap();
 
         assert!(state.clips_dir_allowed(""), "the default is always allowed");
         assert!(
             state.clips_dir_allowed(&app_dir.join("clips").to_string_lossy()),
-            "and so is the application data directory"
+            "and so is its absolute path"
         );
+        assert!(!state.clips_dir_allowed(&app_dir.to_string_lossy()));
         assert!(
             !state.clips_dir_allowed(r"C:\Users\victim\Documents"),
             "a path the webview named is not"
@@ -3199,6 +3354,7 @@ mod tests {
         let picked = dir.path().join("picked");
         std::fs::create_dir_all(&picked).unwrap();
         state.approve_clips_root(&picked);
+        assert!(!state.clips_dir_allowed(&picked.join("unapproved").to_string_lossy()));
         assert!(
             state.clips_dir_allowed(&picked.to_string_lossy()),
             "a directory the user picked in the native picker is"

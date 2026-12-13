@@ -76,7 +76,13 @@ fn track_seconds(bin: &FfmpegBinaries, path: &Path, kind: &str) -> f64 {
 /// The capture clock is the test's own: it starts at `picture_origin`, which is not zero, as a
 /// real monotonic clock is not.
 fn record(audio_starts_at: i64) -> (f64, f64) {
-    let bin = FfmpegBinaries::discover(None).expect("ffmpeg on PATH");
+    record_with(
+        FfmpegBinaries::discover(None).expect("ffmpeg on PATH"),
+        audio_starts_at,
+    )
+}
+
+fn record_with(bin: FfmpegBinaries, audio_starts_at: i64) -> (f64, f64) {
     let dir = tempfile::tempdir().expect("a scratch temp dir");
     let cfg = EncodeConfig::for_tests_software(
         VideoCodec::H264,
@@ -165,5 +171,36 @@ fn audio_that_started_after_the_picture_is_padded_up_to_it() {
         (video - audio).abs() < TOLERANCE.as_secs_f64(),
         "video {video:.3}s, audio {audio:.3}s: the audio started at the picture's start instead \
          of 300 ms into it"
+    );
+}
+
+/// Reproduce a slow start independently of the host's load. exec preserves the
+/// authenticated child pid. The video clock must start after the delay.
+#[cfg(unix)]
+#[test]
+fn a_slow_ffmpeg_start_does_not_shorten_the_picture() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let mut bin = FfmpegBinaries::discover(None).expect("ffmpeg on PATH");
+    let dir = tempfile::tempdir().unwrap();
+    symlink(
+        bin.ffmpeg.canonicalize().unwrap(),
+        dir.path().join("real-ffmpeg"),
+    )
+    .unwrap();
+    bin.ffmpeg = dir.path().join("delayed-ffmpeg");
+    std::fs::write(
+        &bin.ffmpeg,
+        r#"#!/bin/sh
+sleep 0.3
+exec "${0%/*}/real-ffmpeg" "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin.ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (video, audio) = record_with(bin, 0);
+    assert!(
+        (video - audio).abs() < TOLERANCE.as_secs_f64(),
+        "video {video:.3}s, audio {audio:.3}s after a delayed ffmpeg launch"
     );
 }
