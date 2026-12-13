@@ -5,7 +5,7 @@ Two third-party crates live here as patched copies, wired in with `[patch.crates
 
 | Directory | Upstream | Patch (applied with `patch -p1`) |
 | --- | --- | --- |
-| `tao/`  | `tao 0.37.1` from crates.io  | `scripts/patches/tao-0.37.1-no-sendinput.patch`   |
+| `tao/`  | `tao 0.37.1` from crates.io  | `scripts/patches/tao-0.37.1-no-sendinput.patch` and `scripts/patches/tao-0.37.1-dependencies.patch` |
 | `muda/` | `muda 0.20.0` from crates.io | `scripts/patches/muda-0.20.0-no-sendinput.patch`  |
 
 ## Why
@@ -26,7 +26,7 @@ found `SendInput` in the import table of `replayed-desktop.exe`, through:
   menus (the tray menu in `src/lib.rs`) use none of those items, so no behaviour changes; a
   future predefined edit item would do nothing rather than type.
 
-Both patches degrade to a no-op or a plain `SetForegroundWindow`; neither replaces the input
+Both input patches degrade to a no-op or a plain `SetForegroundWindow`; neither replaces the input
 with another way of injecting it.
 
 Newer releases do not help (checked when this was vendored): `tao 0.37.2` and `muda 0.21.2`
@@ -48,8 +48,11 @@ still contain the same `SendInput` calls.
 Each directory is the crates.io tarball as published (normalised `Cargo.toml`, `Cargo.toml.orig`,
 `LICENSE*`, `README.md`, `src/`, `examples/` for tao), with exactly these differences:
 
-- the patch above applied (the only edited files are `tao/src/platform_impl/windows/window.rs`
-  and `muda/src/platform_impl/windows/mod.rs`);
+- the input patches applied to `tao/src/platform_impl/windows/window.rs` and
+  `muda/src/platform_impl/windows/mod.rs`;
+- the dependency patch applied to the normalised `tao/Cargo.toml`, leaving `Cargo.toml.orig`
+  intact. It updates `parking_lot` to 0.13 and `windows-version` to 0.100. These dependencies
+  require Rust 1.95 on the affected targets, covered by the repository's pinned toolchain;
 - the crate's own `Cargo.lock` and the `.cargo-ok` marker removed: neither is used when the crate
   is a dependency.
 
@@ -80,6 +83,7 @@ advisory lands on either crate (Dependabot will not tell you).
    new version in its name, so `scripts/patches/` stays the record of what differs from upstream:
    ```sh
    (cd vendor/tao  && patch -p1 < ../../../../../scripts/patches/tao-<ver>-no-sendinput.patch)
+   (cd vendor/tao  && patch -p1 < ../../../../../scripts/patches/tao-<ver>-dependencies.patch)
    (cd vendor/muda && patch -p1 < ../../../../../scripts/patches/muda-<ver>-no-sendinput.patch)
    ```
    Then `grep -rni sendinput vendor/` must show only the `// replayed:` comments. Also look for
