@@ -25,11 +25,11 @@ See the [production review](docs/production-review.md) for the remaining release
   both bundled media tools, and the installer checks compare them with the pinned archive.
 
 ### Security
-- **The bundled SQLite is 3.54.1** (`rusqlite` 0.41.1, `libsqlite3-sys` 0.39.1), for RUSTSEC-2026-0459:
+- **The bundled SQLite is 3.54.1** (`rusqlite` 0.42.0, `libsqlite3-sys` 0.40.0), for RUSTSEC-2026-0459:
   an older SQLite could return uninitialised memory when a database was opened with a crafted `-wal`
   file beside it. The app only opens its own library database, so the exposure was small, but the
   advisory failed `cargo deny`.
-- **The updater's archive reader is `zip` 9.5.1** (`tauri-plugin-updater` 2.14.1), for
+- **The updater's archive reader is `zip` 9.9.0** (`tauri-plugin-updater` 2.14.1), for
   RUSTSEC-2026-0429: `zip` 4.x aborted the process on a crafted symlink entry. A yanked
   `async-executor` (1.14.0, under the notification and single-instance plugins) is now 1.14.1.
 - **The audio link authenticates its peer process.** ffmpeg reads the game's and the microphone's PCM
