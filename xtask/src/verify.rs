@@ -36,7 +36,7 @@
 //! * the live-source clock divergence between the WGC video clock and the WASAPI audio clock;
 //! * whatever the machine's own state makes impossible: a machine whose every encoder works has
 //!   no unusable vendor to test, and a natively 48 kHz endpoint never exercises the
-//!   engine-side conversion.
+//!   engine-side resampling.
 //!
 //! It also cannot tell whether the pixels were the desktop, only that frames flowed: the
 //! frame-content check refuses a single-colour frame, but a black screen would pass as one.
@@ -96,7 +96,8 @@ impl RunConfig {
     /// The whole config file, as the CLI parses it.
     ///
     /// `vendor` is `auto` for the buffer run; the unusable-vendor check gets a `vendor`-forced
-    /// copy. The event sources are off: this run must touch nothing but its own capture.
+    /// copy. This check always needs the render endpoint, even if a watched game
+    /// is running. The CLI's default would instead switch to process loopback.
     fn to_toml(&self, vendor: &str) -> String {
         format!(
             "# Written by `cargo xtask verify`. A bounded verification configuration, not a\n\
@@ -114,6 +115,9 @@ impl RunConfig {
              bitrate_kbps = {bitrate}\n\
              fps = {fps}\n\
              output_size = \"\"\n\
+             \n\
+             [capture]\n\
+             game_audio = \"system\"\n\
              \n\
              [audio]\n\
              enabled = true\n\
@@ -270,6 +274,8 @@ Runs the Phase 1 acceptance checks against the replayed CLI and writes one Markd
 report. It starts the buffer with a bounded configuration (stated in the report), drives
 the clip through the CLI's `--self-test-clip-after` trigger — which sends no keyboard or
 mouse input — probes the clip it produced, and exits non-zero if any check failed.
+On Windows it records the primary display and all audio on the default output.
+The microphone and game event sources are off.
 
 options:
   --seconds <N>        how much media to buffer before the self-test clip (default 45)
@@ -1243,8 +1249,8 @@ impl Session {
                 "achieved {:.1} fps against {} declared (median of {} steady-state samples; \
                  tolerance {:.1}); encode.fps asked for {}{}",
                 steady_fps,
-                steady.len(),
                 last.declared,
+                steady.len(),
                 floor,
                 last.configured,
                 if last.configured == last.declared {
@@ -1517,27 +1523,14 @@ impl Session {
                         w.requested_format,
                         w.converting
                     );
-                    if w.converting {
-                        self.pass(
-                            "wasapi_autoconversion",
-                            "the WASAPI endpoint was opened through the engine's sample-rate conversion",
-                            "criterion 8 / commit 0848fc7",
-                            "a non-48 kHz native endpoint with converting=true, and 48 kHz stereo \
-                             audio in the clip",
-                            &measured,
-                        );
-                    } else {
-                        self.not_performed(
-                            "wasapi_autoconversion",
-                            "the WASAPI endpoint was opened through the engine's sample-rate conversion",
-                            "criterion 8 / commit 0848fc7",
-                            "a non-48 kHz native endpoint with converting=true",
-                            &measured,
-                            "the default render endpoint is natively 48 kHz stereo s16, so there \
-                             was nothing to convert. Set the default playback device to 44.1 kHz \
-                             or 96 kHz and run again to exercise the conversion",
-                        );
-                    }
+                    self.push(
+                        "wasapi_autoconversion",
+                        "the WASAPI endpoint was opened through the engine's sample-rate conversion",
+                        "criterion 8 / commit 0848fc7",
+                        "a non-48 kHz native endpoint with converting=true, and 48 kHz stereo audio in the clip",
+                        &measured,
+                        w.sample_rate_conversion(),
+                    );
                 }
                 None => {
                     if self.hardware_path {
@@ -1580,10 +1573,8 @@ impl Session {
                     "the warning appears once when an engine-converted endpoint delivers a long \
                      unbroken run of silence",
                     "the warning did not appear",
-                    "it only fires on the converted-but-silent path: the default playback device \
-                     must be non-48 kHz AND nothing audible must have been played. That is a \
-                     machine-setup condition, not a defect — it is recorded here so a run that \
-                     was set up for it is not forgotten",
+                    "this check needs a converted endpoint and at least 30 seconds of \
+                     uninterrupted silence from the start of capture",
                 ),
             }
         } else {
@@ -1980,14 +1971,6 @@ impl Session {
         }
 
         // Exactly one video and one audio stream, with the expected codecs.
-        let videos = stream_counts
-            .iter()
-            .filter(|t| t.as_str() == "video")
-            .count();
-        let audios = stream_counts
-            .iter()
-            .filter(|t| t.as_str() == "audio")
-            .count();
         let video_codec = info
             .video
             .as_ref()
@@ -2007,24 +1990,20 @@ impl Session {
             "video: {video_codec} {resolution}; audio: {audio_desc}; streams: {}",
             stream_counts.join(", ")
         );
-        if videos == 1 && audios == 1 {
-            self.pass(
-                "clip_streams",
-                "the clip carries exactly one video and one audio stream",
-                "criterion 8",
-                "1 video + 1 audio, video h264/hevc per config, audio aac 48 kHz stereo",
-                &measured,
-            );
-        } else {
-            self.fail(
-                "clip_streams",
-                "the clip carries exactly one video and one audio stream",
-                "criterion 8",
-                "1 video + 1 audio",
-                &measured,
-                "the container is not the two-stream clip criterion 8 requires",
-            );
-        }
+        self.push(
+            "clip_streams",
+            "the clip carries the configured video and audio streams",
+            "criterion 8",
+            "one H.264 video stream and one 48 kHz stereo AAC audio stream",
+            &measured,
+            if expected_clip_streams(&info, &stream_counts) {
+                Outcome::Pass
+            } else {
+                Outcome::Fail(
+                    "the stream count or format differs from the verification configuration".into(),
+                )
+            },
+        );
 
         // Stream copy: the clip's codec family is the encoder's, and the splice was quick.
         let expected_family = if video_codec.starts_with("hevc") {
@@ -2153,12 +2132,11 @@ impl Session {
                 }
                 self.note(
                     "A/V drift",
-                    "The splice's own line, plus the same quantity re-derived by ffprobe.\n\n```\n\
-                     log:    video {video_ms}ms audio {audio_ms}ms drift {drift_ms}ms\n\
-                     ffprobe: {drift_context}\n```\n\n\
-                     This measures drift *within the produced clip*. It is not a measurement of \
-                     the live WGC-clock vs WASAPI-clock divergence, which is not instrumented in \
-                     this build (see the runbook's Known gaps).",
+                    format!(
+                        "The splice log and ffprobe measure drift within the saved clip.\n\n\
+                         {measured}\n\n\
+                         The live WGC and WASAPI clocks are not instrumented."
+                    ),
                 );
             }
             None => self.not_performed(
@@ -2837,6 +2815,28 @@ struct WasapiInfo {
     converting: bool,
 }
 
+impl WasapiInfo {
+    fn sample_rate_conversion(&self) -> Outcome {
+        if self.requested_sample_rate != 48_000
+            || self.requested_channels != 2
+            || self.requested_format != "s16"
+        {
+            return Outcome::Fail("the backend did not request 48 kHz stereo s16".into());
+        }
+        // The WASAPI converting flag also covers channel and sample format changes.
+        if self.native_sample_rate == self.requested_sample_rate {
+            return Outcome::NotPerformed(
+                "the endpoint is already at 48 kHz. A format or channel change does not test resampling".into(),
+            );
+        }
+        if self.converting && self.native_sample_rate != 0 {
+            Outcome::Pass
+        } else {
+            Outcome::Fail("no evidence of conversion from the native sample rate".into())
+        }
+    }
+}
+
 fn parse_wasapi(line: &str) -> Option<WasapiInfo> {
     if !line.contains("WASAPI loopback capture started") {
         return None;
@@ -2850,7 +2850,7 @@ fn parse_wasapi(line: &str) -> Option<WasapiInfo> {
         requested_format: field(line, "requested_sample_format")?
             .trim_matches('"')
             .to_string(),
-        converting: field(line, "converting")?.starts_with("true"),
+        converting: field(line, "converting")?.parse().ok()?,
     })
 }
 
@@ -2875,12 +2875,23 @@ fn parse_epoch_ms(text: &str) -> Option<u64> {
     {
         return None;
     }
+    // Truncating both log lines to whole seconds can move a clip across the
+    // post-roll deadline in either direction. Keep millisecond precision.
+    let (fraction, _) = text.get(20..)?.split_once('Z')?;
+    if !(1..=9).contains(&fraction.len()) || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let millis: u64 = fraction
+        .bytes()
+        .zip([100, 10, 1])
+        .map(|(digit, place)| u64::from(digit - b'0') * place)
+        .sum();
     let days = days_from_civil(year, month, day);
     let secs = days * 86_400 + (hour * 3600 + minute * 60 + second) as i64;
     if secs < 0 {
         return None;
     }
-    Some(secs as u64 * 1000)
+    Some(secs as u64 * 1000 + millis)
 }
 
 /// Days since 1970-01-01 for a proleptic-Gregorian date (Howard Hinnant's `days_from_civil`).
@@ -2909,10 +2920,11 @@ fn rfc3339_utc(ms: u64) -> String {
     let rem = secs.rem_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
     format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
         rem / 3600,
         (rem % 3600) / 60,
-        rem % 60
+        rem % 60,
+        ms % 1000
     )
 }
 
@@ -3201,6 +3213,18 @@ fn parse_ps_time(text: &str) -> Option<f64> {
 // ffprobe / ffmpeg on the clip
 // ---------------------------------------------------------------------------------------
 
+/// The verification config explicitly requests H.264 and 48 kHz stereo AAC.
+fn expected_clip_streams(info: &MediaInfo, stream_counts: &[String]) -> bool {
+    stream_counts.len() == 2
+        && stream_counts.iter().any(|kind| kind == "video")
+        && stream_counts.iter().any(|kind| kind == "audio")
+        && info.video.as_ref().is_some_and(|v| v.codec == "h264")
+        && info
+            .audio
+            .as_ref()
+            .is_some_and(|a| a.codec == "aac" && a.sample_rate == 48_000 && a.channels == 2)
+}
+
 /// The clip's stream types, in ffprobe's own order.
 fn ffprobe_stream_counts(bin: &FfmpegBinaries, clip: &Path) -> Result<Vec<String>> {
     let out = Command::new(&bin.ffprobe)
@@ -3479,6 +3503,18 @@ mod tests {
     }
 
     #[test]
+    fn verification_always_measures_the_render_endpoint() {
+        let config: toml::Value = toml::from_str(&RUN_CONFIG.to_toml("auto")).unwrap();
+        assert_eq!(
+            config
+                .get("capture")
+                .and_then(|c| c.get("game_audio"))
+                .and_then(toml::Value::as_str),
+            Some("system")
+        );
+    }
+
+    #[test]
     fn the_wasapi_line_carries_the_conversion_pair() {
         let line = "2026-09-23T19:20:00.000000Z  INFO replayed_capture::wasapi: \
                     native_sample_rate=44100 native_channels=2 native_sample_format=F32 \
@@ -3490,7 +3526,45 @@ mod tests {
         assert_eq!(info.requested_sample_rate, 48000);
         assert!(info.converting);
         assert_eq!(info.requested_format, "s16");
+        assert!(matches!(info.sample_rate_conversion(), Outcome::Pass));
+        let wrong_target = parse_wasapi(&line.replace("48000", "44100")).unwrap();
+        assert!(matches!(
+            wrong_target.sample_rate_conversion(),
+            Outcome::Fail(_)
+        ));
+        let same_rate = parse_wasapi(&line.replace("44100", "48000")).unwrap();
+        assert!(matches!(
+            same_rate.sample_rate_conversion(),
+            Outcome::NotPerformed(_)
+        ));
+        let refused = parse_wasapi(&line.replace("converting=true", "converting=false")).unwrap();
+        assert!(matches!(refused.sample_rate_conversion(), Outcome::Fail(_)));
         assert!(parse_wasapi("WGC capture started on the primary monitor").is_none());
+    }
+
+    #[test]
+    fn clip_streams_must_match_the_recording_format_and_count() {
+        let streams = ["video".to_string(), "audio".to_string()];
+        let json = r#"{"format":{},"streams":[
+            {"codec_type":"video","codec_name":"h264"},
+            {"codec_type":"audio","codec_name":"aac","channels":2,"sample_rate":"48000"}
+        ]}"#;
+        let info = MediaInfo::from_ffprobe_json(json).unwrap();
+        assert!(expected_clip_streams(&info, &streams));
+        assert!(!expected_clip_streams(&info, &streams[..1]));
+        assert!(!expected_clip_streams(
+            &info,
+            &["video".into(), "video".into()]
+        ));
+        for (original, wrong) in [
+            ("48000", "44100"),
+            ("aac", "opus"),
+            ("h264", "vp9"),
+            (r#""channels":2"#, r#""channels":1"#),
+        ] {
+            let other = MediaInfo::from_ffprobe_json(&json.replace(original, wrong)).unwrap();
+            assert!(!expected_clip_streams(&other, &streams), "{wrong}");
+        }
     }
 
     #[test]
@@ -3505,14 +3579,28 @@ mod tests {
     }
 
     #[test]
+    fn trigger_to_write_keeps_milliseconds_across_a_second_boundary() {
+        // A 4.5 second write used to fail the strict 5 second budget.
+        let trigger = parse_epoch_ms("2026-12-13T09:10:11.574093Z  INFO hotkey pressed").unwrap();
+        let wrote = parse_epoch_ms("2026-12-13T09:10:16.074085Z  INFO wrote clip").unwrap();
+        assert_eq!(wrote - trigger, 4_500);
+        let at_limit = parse_epoch_ms("2026-12-13T09:10:16.574093Z  INFO wrote clip").unwrap();
+        assert_eq!(at_limit - trigger, 5_000);
+    }
+
+    #[test]
     fn timestamps_round_trip_through_civil_dates() {
         // 2026-09-23T19:20:27.157909Z
         let ms = parse_epoch_ms("2026-09-23T19:20:27.157909Z  INFO whatever").expect("a timestamp");
-        assert_eq!(rfc3339_utc(ms), "2026-09-23T19:20:27Z");
+        assert_eq!(rfc3339_utc(ms), "2026-09-23T19:20:27.157Z");
+        assert_eq!(parse_epoch_ms(&rfc3339_utc(ms)), Some(ms));
+        assert_eq!(parse_epoch_ms("1970-01-01T00:00:00.4Z"), Some(400));
+        assert_eq!(parse_epoch_ms("1970-01-01T00:00:00.040000001Z"), Some(40));
+        assert_eq!(parse_epoch_ms("1970-01-01T00:00:00.123xZ"), None);
         // A leap day, and the epoch itself.
         assert_eq!(
             rfc3339_utc(parse_epoch_ms("2024-02-29T00:00:00.000000Z x").expect("a leap day")),
-            "2024-02-29T00:00:00Z"
+            "2024-02-29T00:00:00.000Z"
         );
         assert_eq!(parse_epoch_ms("1970-01-01T00:00:00.000000Z x"), Some(0));
         // Not a timestamp: the `Error: …` line anyhow prints on stderr.

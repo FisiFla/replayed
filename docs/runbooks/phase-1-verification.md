@@ -47,7 +47,12 @@ Conventions used below:
 
 ## Run the harness first (`cargo xtask verify`)
 
-There is now a command that does most of this runbook for you and writes down what it saw:
+On Windows this test records the primary display and **all sounds playing on the
+default output**. Close private windows and protected games first. Play a known
+sound on that output during the clip window. The harness explicitly sets
+`[capture] game_audio = "system"` so it can check the WASAPI endpoint even if a
+watched application is open. It leaves the microphone and game feeds off and
+uses a separate configuration in the test directory.
 
 ```powershell
 cargo xtask verify
@@ -401,18 +406,17 @@ Then, once the post-roll has elapsed (about `post_seconds` later):
 wrote <path> (<duration_ms>ms, <size_bytes> bytes, encoder=<name>)
 ```
 
-- `<path>` ends with `clip-<unix_seconds>.mp4` and the file exists in
-  `%LOCALAPPDATA%\replayed\clips\`.
+- The file exists in the configured clips directory. Its name is
+  `clip-<unix_milliseconds>.mp4`, with a numeric suffix if that name was taken.
 - The **wall-clock delta from the trigger to the `wrote` line** is **less than
   `post_seconds + 2 s`**. The trigger→write path includes waiting out the rest of the
   post-roll, up to 50 ms of polling granularity, and the splice; the 2 s budget is on top
   of `post_seconds`.
 
-To measure precisely, subtract the timestamp the log formatter prints at the start of the
-`wrote` line from the timestamp of the `hotkey pressed:` line (with the self-test trigger
-those two timestamps are the whole measurement; with a real press, use your stopwatch).
-`cargo xtask verify` does exactly this subtraction and reports it as
-`clip_trigger_to_write`.
+Subtract the timestamp of the `hotkey pressed:` line from that of the `wrote` line.
+Keep the fractional seconds. The harness reports this interval in milliseconds as
+`clip_trigger_to_write`. For a physical keypress, also time the response from the
+press itself.
 
 **FAILURE looks like**
 
@@ -736,12 +740,10 @@ The audio backend opens the loopback stream asking the audio **engine** to conve
 pipeline's 48 kHz stereo s16 (`AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
 AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY`), so a default playback device whose native mix
 format is 44.1 kHz or 96 kHz — the usual default for USB DACs and wireless gaming
-headsets — no longer refuses to start. This build has **no Rust-side resampling**; the
-engine-side conversion **has** been observed, on the Windows test machine on 2026-09-24
-(ledger §10.2: the backend logged `converting=true` and the clip had audio in it), so this
-section is the regression check for it rather than the first sighting. Set the machine's
-default playback device to 44.1 kHz (or 96 kHz) in Windows Sound
-settings first, or there is nothing to check.
+headsets — can deliver the requested stream. A native 48 kHz float endpoint also
+reports `converting=true` when the engine changes the sample format to s16. That
+run leaves the resampling check unperformed. Use a test endpoint at 44.1 kHz or
+96 kHz to exercise it.
 
 1. Play something audible (a game, a video, music), then take a clip as in criterion 3.
 2. In the log, find the line printed when audio capture starts:
@@ -795,19 +797,11 @@ not softened; do not read a pass elsewhere as coverage of them.
   but the tray, the keypress and hide-on-close are still unobserved, and every criterion
   below still needs a run
   on the **current** build. This runbook is where that gets done.
-- **Engine-side sample-rate conversion has now been observed.** The WASAPI backend
-  initialises the loopback stream with `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
-  AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY` and asks for 48 kHz stereo s16, so the audio
-  engine converts an endpoint that is not natively that instead of refusing it. **Observed on
-  the Windows test machine on 2026-09-24**: `WASAPI loopback capture started on the default render endpoint
-  native_sample_rate=48000 native_channels=2 native_sample_format=F32
-  requested_sample_format=s16 converting=true`, and the clip that came out had audio in it.
-  That is the *conversion*; the *silence detector* on the same path is still unrun. If the
-  engine declines instead, the app refuses to start: loudly, naming the requested format,
-  and **without** a silent fallback to the endpoint's own rate (that would mislabel the
-  clip's audio timeline). The remaining half of the check is criterion 8, "Checking an
-  endpoint that is not natively 48 kHz", on a machine whose default playback device is set to
-  44.1 kHz or 96 kHz.
+- **Check the native rate on each build.** The 48 kHz float endpoint in the
+  September run exercised sample format conversion. The 44.1 kHz endpoint in
+  [ledger §28](../verification-status.md#28-on-real-windows-hardware-2026-10-20)
+  exercised resampling to 48 kHz. Keep both rates and the sample formats in the
+  report. The converted-endpoint silence warning needs a separate test.
 - **Live-source clock divergence is still unmeasured.** A/V drift *within each produced
   clip* is now logged (see criterion 8), but that only checks that the two muxed streams
   line up. The divergence between the two *live* capture clocks — the WGC video clock and
@@ -830,19 +824,12 @@ not softened; do not read a pass elsewhere as coverage of them.
   development host is the selection logic (against injected results) and the smoke test's
   own plumbing (a working encoder passes, an encoder that cannot open reports ffmpeg's
   reason, a hanging child is bounded by the timeout).
-- **The harness is not a substitute for a human.** `cargo xtask verify` runs the criteria
-  it can automate and marks the rest *not performed* with a reason. It has **run on
-  Windows** twice — on 2026-10-15 and again on 2026-10-16, the second time after the
-  harness itself was corrected (ledger §21 and §23) — but a fresh run is still checking
-  the harness as much as the app. The first thing to check on the Windows test machine is that the interactive session it
-  runs in really gives the capture backend a desktop: if the report's `capture_started` row
-  says the WGC line is missing, or the geometry says `1280x720`, the session has no
-  desktop (or the stub ran) and nothing else in that report means anything. One row was
-  still *not performed* after both runs: `silence_detector`, which needs a machine whose
-  default playback device is not 48 kHz. The other, `eviction`, was unperformable only
-  because the row was written against the old disk ring — it has since been rewritten to
-  read the ring's `evicted=` counter out of the status line (ledger §25). See the harness's
-  own "What this harness does not cover" section for the full list.
+- **Check the desktop session.** The `capture_started` row should report WGC
+  and the expected display dimensions. A synthetic source cannot verify desktop
+  capture. The `silence_detector` check requires at least 30 seconds of silence
+  from the start on an endpoint needing conversion. It is separate from the
+  check for audible sound in the saved clip. See the [latest Windows CLI
+  results](../verification-status.md#59-windows-cli-capture-2026-12-13).
 - **Non-Windows runs prove none of this.** Off Windows the pipeline uses `StubCapture`,
   which captures a synthetic image and nothing real. A green macOS/Linux test run is not
   evidence for any of the eight criteria.
@@ -867,7 +854,7 @@ open with a reason):
 - anything needing a **real game** (the Phase 4 integrations);
 - the **live-source clock divergence** (not instrumented in this build);
 - whatever the machine's state made impossible that day — an endpoint that is natively
-  48 kHz never exercises the engine-side conversion, and a box whose every encoder works
+  48 kHz never exercises resampling to 48 kHz, and a box whose every encoder works
   has no unusable vendor to point criterion 7 at. The report marks those *not performed*
   with the reason, so they are visible rather than silently absent.
 

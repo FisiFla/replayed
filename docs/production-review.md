@@ -14,7 +14,10 @@ The [verification ledger](verification-status.md) records earlier Windows runs s
 [6eeeff1](https://github.com/FisiFla/replayed/commit/6eeeff157cf8a1369a4bff9045150331cf00e8d0).
 [Verification §58](verification-status.md#58-local-recording-and-review-on-macos-2026-12-13)
 covers game profiles, match boundaries, separate application audio, editing and library
-recovery. The table below describes the earlier candidate. The new build upgrades the
+recovery. [Verification §59](verification-status.md#59-windows-cli-capture-2026-12-13)
+records a native 4K30 NVENC clip with default output audio. The process-only clip
+was effectively silent. Verify that path with a known audible source before release.
+The table below describes the earlier candidate. The new build upgrades the
 index to v8 on first open and writes v2 settings on save. Follow the
 [backup and rollback instructions](runbooks/release-checklist.md#rollback-of-a-test-library)
 before trying it on an existing library.

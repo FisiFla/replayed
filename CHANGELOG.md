@@ -23,11 +23,14 @@ what has and has not been *verified* on real hardware, read
 - Fixed highlights at the first fragment and on shutdown, cross-game markers and
   timestamps, discarded settings drafts, and reusing a missing recording's filename.
   Lossless joins now reject incompatible stream clocks before writing.
+- Fixed grey keyframes in development recordings when input timestamps coincide.
+  Windows verification now tests the default output explicitly, keeps millisecond
+  timing and distinguishes audio format conversion from resampling.
 
 ## [0.3.0-rc.1]
 
-This local candidate includes the post-0.2.1 changes below. The latest review ran on macOS.
-Windows testing of earlier builds is recorded separately in the [verification ledger](docs/verification-status.md).
+This local candidate includes the post-0.2.1 changes below. The
+[verification ledger](docs/verification-status.md) records Mac and Windows results by build.
 See the [production review](docs/production-review.md) for the remaining release checks.
 
 ### Recording and recovery

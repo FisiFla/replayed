@@ -4336,3 +4336,41 @@ passed 17 checks with zero failures and 13 unavailable. The sampled frames had
 1,060 and 1,023 colours and A/V drift was 61 and 64 ms respectively. The Windows
 release CLI built successfully, passed the binary import check and both regression
 cases passed natively.
+
+## 59. Windows CLI capture (2026-12-13)
+
+Two interactive tests used the same Windows release CLI from `e99d883` and the
+pinned media tools in separate temporary libraries. Each buffered 30 seconds before
+requesting a clip with 5 seconds of pre-roll and 3 of post-roll. The microphone
+and game event sources were off. The trigger ran in process. No input was sent.
+
+| Measurement | First run | Explicit default output |
+|---|---|---|
+| Capture | WGC, 3840×2160, 30 fps, H.264 NVENC | Same |
+| Dropped video frames / audio blocks | 0 / 0 | 0 / 0 |
+| Clip | 9.035 s, 270 video frames | 8.015 s, 240 video frames |
+| Audio | Process loopback, peak −84.3 dB | Endpoint loopback, peak −40.0 dB |
+| A/V end offset | −10 ms | −7 ms |
+| Trigger to write, measured from log timestamps | 4,500 ms | 3,236 ms |
+| Peak ring use / oldest fragments evicted | 11,256,497 bytes / 24 | 12,072,160 bytes / 23 |
+
+The first report recorded **23 passes, 3 failures and 3 unavailable**. The test
+inherited the app's process audio default. It missed the endpoint log and the clip
+was effectively silent. The report also discarded fractional seconds, so it
+reported 5,000 ms for a 4,499.992 ms write. The strict limit remains under 5,000 ms.
+
+The second run used explicit system output in the test config and kept millisecond
+precision. Its report recorded 27 passes and two unavailable. One pass overstated
+coverage. Windows converted 48 kHz stereo float to 48 kHz stereo s16. The final
+verifier requires a change in sample rate for the resampling check and validates
+the saved codecs, channel count and sample rate. Rechecking the saved data gives
+**26 passes, zero failures and three unavailable**. Resampling, the silence
+warning and CPU use on a quiet screen were untested. The display offered 59.8 fps.
+
+Both clips decoded completely with their original time bases. Packet decode
+timestamps increased strictly and presentation timestamps were unique per stream.
+The final verifier's clip checks were rerun offline on Windows against the two
+saved clips and logs. The process-only clip still failed the audio level check.
+There was no reference sound to establish what the process played. Test process
+isolation with known audio before release. This check covers the CLI only.
+The [release checklist](runbooks/release-checklist.md) still applies.
