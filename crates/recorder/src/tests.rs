@@ -3301,10 +3301,7 @@ fn the_configured_audio_bitrate_reaches_the_encoder_and_unset_gets_the_default()
     );
 }
 
-/// The rate-control mode and the preset reach the encoder's configuration.
-///
-/// The two are the last of the `[encode]` keys, and the ones a settings panel can write, so they
-/// have to travel: a panel that could set them and an encoder that ignored them would be a lie.
+/// The development recorder should use the requested video settings, like hardware.
 #[test]
 fn the_configured_rate_control_and_preset_reach_the_encoder() {
     let dir = tempfile::tempdir().unwrap();
@@ -3321,13 +3318,16 @@ fn the_configured_rate_control_and_preset_reach_the_encoder() {
     );
     assert_eq!(encode.preset, "veryfast", "and so must the preset");
 
-    // And a file that does not mention them records as it always did.
+    // A verification run must use the 8 Mbps requested by the harness,
+    // even though the software encoder fixture defaults to 2 Mbps.
     cfg.encode.rate_control = "cbr".to_string();
     cfg.encode.preset = String::new();
-    let encode = build_encode_config(&cfg, dir.path(), VideoCodec::H264, None, (WIDTH, HEIGHT))
-        .expect("the default configuration");
+    cfg.encode.bitrate_kbps = 8_000;
+    let encode = build_encode_config(&cfg, dir.path(), VideoCodec::H264, None, (1280, 720))
+        .expect("the verification configuration");
     assert_eq!(encode.rate_control, replayed_encoder::RateControl::Cbr);
     assert_eq!(encode.preset, "");
+    assert_eq!(encode.bitrate_kbps, 8_000);
 }
 
 /// A mode that is not one of the three refuses the start, naming the key.

@@ -336,6 +336,13 @@ pub fn video_output_args(cfg: &EncodeConfig) -> Vec<String> {
     // `yuv420p`): forcing one name would turn a working vendor into a refused one.
     if crate::EncoderFamily::of(cfg.encoder_name()) == crate::EncoderFamily::Software {
         args.extend(["-pix_fmt".to_string(), "yuv420p".to_string()]);
+        // The raw arrival clock can stamp adjacent frames with the same tick.
+        // x264 then assigns the first frame a zero-duration rate budget and
+        // can encode a keyframe as flat gray. Use the nominal rate for x264's
+        // budget only. FFmpeg still passes through the actual frame timestamps.
+        if cfg.encoder_name() == "libx264" {
+            args.extend(["-x264-params".to_string(), "force-cfr=1".to_string()]);
+        }
     }
     // `hvc1`, not ffmpeg's default `hev1`, on this raw path too: some players refuse `hev1`, and
     // HEVC runs here where the hardware encoder refuses (`ffprobe` on such a clip reported
@@ -2350,6 +2357,70 @@ mod tests {
         );
     }
 
+    /// Two frames may land in one tick of the raw input clock. Make frame 31
+    /// share the forced keyframe's timestamp without relying on OS scheduling.
+    #[test]
+    fn tied_input_timestamps_do_not_turn_a_clip_keyframe_gray() {
+        let bin = FfmpegBinaries::discover(None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tied.mp4");
+        let cfg = EncodeConfig::for_tests_software(
+            crate::VideoCodec::H264,
+            64,
+            48,
+            30,
+            dir.path().into(),
+            1_000,
+        );
+        let encoded = replayed_media::sidecar_command(&bin.ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=64x48:r=30:d=3",
+                "-vf",
+                r"setpts=PTS-eq(N\,31)",
+            ])
+            .args(video_output_args(&cfg))
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(
+            encoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&encoded.stderr)
+        );
+        let decoded = replayed_media::sidecar_command(&bin.ffmpeg)
+            .args(["-v", "error", "-skip_frame", "nokey", "-i"])
+            .arg(&file)
+            .args([
+                "-fps_mode",
+                "passthrough",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            decoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        let (frames, tail) = decoded.stdout.as_chunks::<{ 64 * 48 }>();
+        assert!(tail.is_empty() && frames.len() >= 3);
+        for (index, frame) in frames.iter().enumerate() {
+            assert!(
+                frame.iter().any(|&pixel| pixel != frame[0]),
+                "keyframe {index} is uniform"
+            );
+        }
+    }
+
     /// The software encoders get 4:2:0 and the hardware ones are left alone.
     #[test]
     fn only_the_software_encoders_are_pinned_to_yuv420p() {
@@ -2602,6 +2673,8 @@ sleep 30;
             // The software encoder is told the chroma format (see `video_output_args`).
             "-pix_fmt",
             "yuv420p",
+            "-x264-params",
+            "force-cfr=1",
             "-b:v",
             "20000k",
             "-maxrate",
@@ -2832,6 +2905,8 @@ sleep 30;
             // The software encoder is told the chroma format (see `video_output_args`).
             "-pix_fmt",
             "yuv420p",
+            "-x264-params",
+            "force-cfr=1",
             "-b:v",
             "20000k",
             "-maxrate",

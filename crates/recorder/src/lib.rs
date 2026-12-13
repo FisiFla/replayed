@@ -4736,8 +4736,9 @@ fn build_encode_config(
                     scratch_dir.to_path_buf(),
                     segment_ms,
                 );
-                // Scales like the hardware encoder: frames arrive at native size, output is `output_size`.
+                // Match the requested output settings instead of the test fixture's defaults.
                 c.output_size = output_size;
+                c.bitrate_kbps = cfg.encode.bitrate_kbps;
                 c
             }
             #[cfg(not(any(test, feature = "test-encoders")))]

@@ -4313,3 +4313,26 @@ the [release checklist](runbooks/release-checklist.md) is complete. Native captu
 process separation, WebView2, real game feeds, GPU encoders, extended use, the NSIS
 installer and a signed upgrade still require verification. The Windows installer has
 no Authenticode signature. No release or update was published.
+
+### Follow-up on the synthetic recording check
+
+[CI on `2ded321`](https://github.com/FisiFla/replayed/actions/runs/49088572557)
+passed both packaging jobs, the Windows tests and the supply-chain checks. The three
+export tests ran against the media tools extracted from the installer. The macOS
+recording check failed because the first decoded frame had a single colour, RGB
+129/129/129. A/V drift passed at 99 ms against the 100 ms limit.
+
+Giving two adjacent frames the same timestamp reproduced the grey keyframe before
+clipping, at both 2 and 8 Mb/s. The development encoder now uses the configured
+bitrate and gives x264 a nominal frame duration for rate control. FFmpeg still passes
+through the capture timestamps. Three pairs of 1,080-frame recordings had identical
+presentation timestamps and keyframe positions before and after the change. All 220
+keyframes across four corrected timing fixtures had more than one colour. The
+hardware encoder arguments and verification thresholds are unchanged.
+
+The regression test failed on the second keyframe before the fix. All 336 encoder
+and recorder tests passed afterwards on macOS. New 30 and 45 second runs each
+passed 17 checks with zero failures and 13 unavailable. The sampled frames had
+1,060 and 1,023 colours and A/V drift was 61 and 64 ms respectively. The Windows
+release CLI built successfully, passed the binary import check and both regression
+cases passed natively.
