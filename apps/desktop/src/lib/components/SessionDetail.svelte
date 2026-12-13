@@ -12,6 +12,8 @@
    * drive.
    */
   import Icon from './Icon.svelte';
+  import HighlightBuilder from './HighlightBuilder.svelte';
+  import MarkerCounts from './MarkerCounts.svelte';
   import MatchTimeline from './MatchTimeline.svelte';
   import Timeline from './Timeline.svelte';
   import {
@@ -22,8 +24,8 @@
     sessionTitle,
   } from '../sessions';
   import type { SessionView } from '../sessions';
-  import { markerColor } from '../markers';
-  import { formatBytes, formatPrecise } from '../time';
+  import { markerColor, markerLabel } from '../markers';
+  import { formatPrecise } from '../time';
   import { validateRange } from '../trim';
   import type { MatchDto, SessionEvent, TrimRange } from '../types';
 
@@ -36,11 +38,14 @@
     busy: boolean;
     onExtract: (range: TrimRange) => void;
     onExtractMatch: (index: number) => void;
+    onExtractHighlights: (matchIndex: number | null, kinds: string[], beforeSecs: number, afterSecs: number) => void;
     onFavourite: (favourite: boolean) => void;
     onDelete: () => void;
   }
 
-  let { session, events, matches, busy, onExtract, onExtractMatch, onFavourite, onDelete }: Props = $props();
+  let {
+    session, events, matches, busy, onExtract, onExtractMatch, onExtractHighlights, onFavourite, onDelete,
+  }: Props = $props();
 
   /**
    * The range to cut out. The whole session until the user says otherwise.
@@ -56,6 +61,7 @@
 
   const blocker = $derived(extractionBlocker(session));
   const extractable = $derived(canExtract(session));
+  const linkedClips = $derived(new Set(events.map((e) => e.clip_id).filter((id) => id !== null)).size);
   /**
    * Whether the range can be cut, by the same rule the clip page uses.
    *
@@ -140,18 +146,44 @@
     </div>
   </header>
 
-  <dl class="facts">
-    <div><dt>Mode</dt><dd class="mono">{session.mode}</dd></div>
-    <div><dt>Media length</dt><dd class="mono">{sessionLengthLabel(session)}</dd></div>
-    <div><dt>On disk</dt><dd class="mono">{formatBytes(session.sizeBytes)}</dd></div>
-    <div><dt>Markers</dt><dd class="mono">{events.length}</dd></div>
-    <div class="wide">
-      <dt>Session directory</dt>
-      <dd class="mono path">{session.scratchDir}</dd>
+  <section class="summary" data-region="session-summary">
+    <div class="totals">
+      <h3>Session summary</h3>
+      <dl class="facts num">
+        <div><dt>Markers</dt><dd>{events.length}</dd></div>
+        <div><dt>Linked clips</dt><dd>{linkedClips}</dd></div>
+        {#if matches.length}
+          <div><dt>Matches</dt><dd>{matches.length}</dd></div>
+        {/if}
+      </dl>
     </div>
-  </dl>
+    {#if events.length}
+      <MarkerCounts {events} />
+    {:else}
+      <p class="muted">No markers available for this session.</p>
+    {/if}
+  </section>
+
+  {#if extractable && session.hasLength && events.length}
+    <HighlightBuilder
+      {events}
+      {matches}
+      durationMs={session.durationMs}
+      {busy}
+      {onExtractHighlights}
+    />
+  {/if}
+
+  <MatchTimeline
+    {matches}
+    durationMs={session.durationMs}
+    extractable={extractable}
+    {busy}
+    onExtract={onExtractMatch}
+  />
 
   <div class="card">
+    <h3>Extract a range</h3>
     {#if session.hasLength}
       <Timeline
         durationMs={session.durationMs}
@@ -199,14 +231,6 @@
     {/if}
   </div>
 
-  <MatchTimeline
-    {matches}
-    durationMs={session.durationMs}
-    extractable={extractable}
-    {busy}
-    onExtract={onExtractMatch}
-  />
-
   {#if events.length > 0}
     <section class="card">
       <h3>Markers</h3>
@@ -220,7 +244,7 @@
             <tr>
               <td>
                 <span class="dot" style:background={markerColor(event.kind)} aria-hidden="true"></span>
-                {event.kind}
+                {markerLabel(event.kind)}
               </td>
               <td class="mono">{formatPrecise(event.offset_ms)}</td>
               <td class="mono muted">{event.clip_id === null ? '—' : `#${event.clip_id}`}</td>
@@ -230,6 +254,12 @@
       </table>
     </section>
   {/if}
+  <details class="file">
+    <summary>Session details</summary>
+    <p>{session.mode} · {sessionLengthLabel(session)}</p>
+    <p class="muted">Session directory</p>
+    <p class="mono">{session.scratchDir}</p>
+  </details>
 </section>
 
 <style>
@@ -259,6 +289,8 @@
   h2 {
     margin: 0;
     font: var(--t-title);
+    color: var(--text);
+    overflow-wrap: anywhere;
   }
 
   .heading .muted {
@@ -272,6 +304,7 @@
 
   .toolbar {
     display: flex;
+    flex-wrap: wrap;
     gap: var(--s-2);
   }
 
@@ -301,43 +334,38 @@
     border-radius: var(--r-lg);
   }
 
-  .facts {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
-    gap: var(--s-2);
+  .summary, .file {
+    font: var(--t-small);
+    border-top: 1px solid var(--border);
+    padding-top: var(--s-3);
+  }
+  .totals, .facts, .facts div {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: var(--s-1) var(--s-4);
     margin: 0;
   }
-
-  .facts div {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    padding: var(--s-2) var(--s-3);
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: var(--r-md);
+  .totals {
+    justify-content: space-between;
+    margin-bottom: var(--s-2);
   }
-
+  .facts div {
+    gap: 6px;
+  }
   .facts dt {
     color: var(--text-muted);
-    font: var(--t-micro);
   }
-
   .facts dd {
+    font-weight: 600;
     margin: 0;
-    font: var(--t-small);
   }
-
-  /*
-   * The directory spans the grid. An absolute path is one unbreakable token several times
-   * a column wide, and `overflow-wrap: anywhere` breaks it wherever it has to — so the row
-   * that carries the path is the one row that must not be squeezed into a column.
-   */
-  .facts .wide {
-    grid-column: 1 / -1;
+  .file summary {
+    cursor: pointer;
+    font-weight: 600;
+    margin-bottom: var(--s-2);
   }
-
-  .path {
+  .file, .markers {
     overflow-wrap: anywhere;
   }
 

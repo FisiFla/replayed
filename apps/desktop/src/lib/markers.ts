@@ -38,6 +38,15 @@ const KIND_COLORS: Record<string, string> = {
   bookmark: 'var(--accent)',
   /** League highlights. */
   kill: '#f97316',
+  double_kill: '#fb923c',
+  triple_kill: '#facc15',
+  quadra_kill: '#fbbf24',
+  penta_kill: '#fde047',
+  multikill: '#fdba74',
+  first_blood: '#fb7185',
+  ace: '#c4b5fd',
+  void_grub: '#d8b4fe',
+  first_turret: '#fcd34d',
   death: '#ef4444',
   assist: '#eab308',
   /** League objectives: one colour each, so a dragon is not mistaken for a tower. */
@@ -50,6 +59,8 @@ const KIND_COLORS: Record<string, string> = {
   /** Round and match boundaries: markers rather than highlights. */
   round_start: '#38bdf8',
   round_end: '#38bdf8',
+  goal: '#34d399',
+  crossbar_hit: '#fb923c',
   bomb_planted: '#f97316',
   bomb_defused: '#38bdf8',
   match_start: '#a78bfa',
@@ -71,6 +82,15 @@ export const NEUTRAL_MARKER_COLOR = '#94a3b8';
 const KIND_LABELS: Record<string, string> = {
   bookmark: 'bookmark',
   kill: 'kill',
+  double_kill: 'double kill',
+  triple_kill: 'triple kill',
+  quadra_kill: 'quadra kill',
+  penta_kill: 'pentakill',
+  multikill: 'multi-kill',
+  first_blood: 'first blood',
+  ace: 'ace',
+  void_grub: 'void grub',
+  first_turret: 'first turret',
   death: 'death',
   assist: 'assist',
   objective: 'objective',
@@ -81,6 +101,8 @@ const KIND_LABELS: Record<string, string> = {
   inhibitor: 'inhibitor',
   round_start: 'round start',
   round_end: 'round end',
+  goal: 'goal',
+  crossbar_hit: 'crossbar hit',
   bomb_planted: 'bomb planted',
   bomb_defused: 'bomb defused',
   match_start: 'match start',
@@ -90,16 +112,16 @@ const KIND_LABELS: Record<string, string> = {
 };
 
 export function markerColor(kind: string): string {
-  return KIND_COLORS[kind] ?? NEUTRAL_MARKER_COLOR;
+  return isKnownKind(kind) ? KIND_COLORS[kind]! : NEUTRAL_MARKER_COLOR;
 }
 
 export function markerLabel(kind: string): string {
-  return KIND_LABELS[kind] ?? kind.replace(/_/g, ' ');
+  return Object.hasOwn(KIND_LABELS, kind) ? KIND_LABELS[kind]! : kind.replace(/_/g, ' ');
 }
 
 /** Whether this build has a colour and a name for the tag. */
 export function isKnownKind(kind: string): boolean {
-  return kind in KIND_COLORS;
+  return Object.hasOwn(KIND_COLORS, kind);
 }
 
 /**

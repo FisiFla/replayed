@@ -1,5 +1,6 @@
 //! `ffprobe` JSON into a typed `MediaInfo`.
 
+use crate::audio::{AudioLayout, AudioTags};
 use crate::binaries::{run_with_stdin, run_with_timeout, FfmpegBinaries};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -49,6 +50,9 @@ pub struct StreamShape {
     /// `codec_type` as ffprobe spells it: `video`, `audio`, `subtitle`, …
     pub kind: String,
     pub codec: String,
+    /// Seconds per timestamp tick, as reported by ffprobe (e.g. `1/15360`).
+    /// The concat demuxer interprets every segment on the first segment's clock.
+    pub time_base: String,
     pub width: u32,
     pub height: u32,
     pub sample_rate: u32,
@@ -59,11 +63,14 @@ impl StreamShape {
     /// One-line summary, for a refusal message a human has to read.
     pub fn summary(&self) -> String {
         match self.kind.as_str() {
-            "video" => format!("video/{} {}x{}", self.codec, self.width, self.height),
+            "video" => format!(
+                "video/{} {}x{} time base {}",
+                self.codec, self.width, self.height, self.time_base
+            ),
             "audio" => {
                 format!(
-                    "audio/{} {}Hz {}ch",
-                    self.codec, self.sample_rate, self.channels
+                    "audio/{} {}Hz {}ch time base {}",
+                    self.codec, self.sample_rate, self.channels, self.time_base
                 )
             }
             other => format!("{other}/{}", self.codec),
@@ -79,6 +86,7 @@ impl StreamShape {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamLayout {
     pub streams: Vec<StreamShape>,
+    audio: Option<AudioLayout>,
 }
 
 impl StreamLayout {
@@ -88,6 +96,33 @@ impl StreamLayout {
 
     pub fn audio_count(&self) -> usize {
         self.streams.iter().filter(|s| s.kind == "audio").count()
+    }
+
+    /// None for missing, contradictory or unsupported multi-track labels.
+    pub fn labelled_audio_layout(&self) -> Option<AudioLayout> {
+        self.audio
+    }
+
+    /// Require known roles before remapping, mixing or joining any audio tracks.
+    pub fn audio_layout(&self) -> Result<AudioLayout> {
+        self.audio
+            .context("audio track labels are missing, contradictory or in an unsupported order")
+    }
+
+    /// Two unknown clocks must never compare as safe for stream-copy concatenation.
+    pub fn validate_for_concat(&self) -> Result<()> {
+        self.audio_layout()?;
+        for stream in &self.streams {
+            if matches!(stream.kind.as_str(), "audio" | "video")
+                && !stream.time_base.split_once('/').is_some_and(|(n, d)| {
+                    n.parse::<std::num::NonZeroU32>().is_ok()
+                        && d.parse::<std::num::NonZeroU32>().is_ok()
+                })
+            {
+                bail!("{} stream has no valid time base", stream.kind);
+            }
+        }
+        Ok(())
     }
 
     /// `1 video, 2 audio`: the shape in the words a refusal message wants.
@@ -110,12 +145,19 @@ impl StreamLayout {
         }
         let raw: RawLayout = serde_json::from_str(json).context("parsing ffprobe json")?;
         Ok(Self {
+            audio: AudioLayout::from_tags(
+                raw.streams
+                    .iter()
+                    .filter(|s| s.codec_type == "audio")
+                    .map(|s| &s.tags),
+            ),
             streams: raw
                 .streams
                 .iter()
                 .map(|s| StreamShape {
                     kind: s.codec_type.clone(),
                     codec: s.codec_name.clone(),
+                    time_base: s.time_base.clone(),
                     width: s.width.unwrap_or(0),
                     height: s.height.unwrap_or(0),
                     sample_rate: s
@@ -128,6 +170,82 @@ impl StreamLayout {
                 .collect(),
         })
     }
+}
+
+/// The first video packet a seek to each requested time will actually copy.
+/// Ask for one packet per seek in one ffprobe process. Reading every frame of a
+/// multi-hour session to find a handful of cuts would be prohibitively expensive.
+pub fn keyframes_before(bin: &FfmpegBinaries, path: &Path, starts_ms: &[u64]) -> Result<Vec<u64>> {
+    if starts_ms.is_empty() {
+        return Ok(Vec::new());
+    }
+    let intervals = starts_ms
+        .iter()
+        .map(|ms| format!("{}.{:03}%+#1", ms / 1_000, ms % 1_000))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut cmd = crate::sidecar_command(&bin.ffprobe);
+    cmd.args(["-v", "error", "-select_streams", "v:0", "-read_intervals"])
+        .arg(intervals)
+        .args(["-show_entries", "packet=pts_time,flags", "-of", "json"])
+        .arg(path);
+    let out = run_with_timeout(cmd, PROBE_TIMEOUT)?;
+    if !out.status.success() {
+        bail!(
+            "seeking to the video keyframes failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    #[derive(Deserialize)]
+    struct Packet {
+        pts_time: String,
+        flags: String,
+    }
+    #[derive(Deserialize)]
+    struct SeekResult {
+        packets: Vec<Packet>,
+    }
+    let seeks: SeekResult =
+        serde_json::from_slice(&out.stdout).context("reading video keyframes")?;
+    if seeks.packets.len() != starts_ms.len() {
+        bail!("could not locate a video keyframe for every cut");
+    }
+    seeks
+        .packets
+        .iter()
+        .zip(starts_ms)
+        .map(|(packet, &start)| {
+            let seconds = packet.pts_time.parse::<f64>()?;
+            if !packet.flags.contains('K') || !seconds.is_finite() {
+                bail!("no usable keyframe at {start} ms");
+            }
+            // Round up. Seeking a fraction of a millisecond before a keyframe can
+            // land a full GOP earlier. A leading audio packet can precede video.
+            Ok(((seconds * 1_000.0).ceil() as u64).min(start))
+        })
+        .collect()
+}
+
+/// Read just the ftyp+moov of a RAM recording when the caller has no capture
+/// settings. Fragment data stays in the ring and never touches disk.
+pub fn fragment_audio_layout(bin: &FfmpegBinaries, header: &[u8]) -> Result<AudioLayout> {
+    let mut cmd = crate::sidecar_command(&bin.ffprobe);
+    cmd.args([
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_streams",
+        "pipe:0",
+    ]);
+    let out = run_with_stdin(cmd, header.to_vec(), PROBE_TIMEOUT)?;
+    if !out.status.success() {
+        bail!(
+            "reading the recording header failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    StreamLayout::from_ffprobe_json(&String::from_utf8_lossy(&out.stdout))?.audio_layout()
 }
 
 /// Probe the full stream layout of a file on disk.
@@ -195,8 +313,12 @@ struct RawProbe {
 
 #[derive(Deserialize)]
 struct RawStream {
+    #[serde(default)]
+    tags: AudioTags,
     codec_type: String,
     codec_name: String,
+    #[serde(default)]
+    time_base: String,
     width: Option<u32>,
     height: Option<u32>,
     bit_rate: Option<String>,
@@ -480,6 +602,87 @@ fn seconds_to_ms_i64_opt(seconds: Option<&str>) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concat_needs_known_matching_audio_clocks_even_with_the_same_sample_rate() {
+        let probe = |clock: &str| {
+            let json = serde_json::json!({"streams": [{
+                "codec_type":"audio", "codec_name":"aac", "sample_rate":"48000", "time_base":clock
+            }]});
+            StreamLayout::from_ffprobe_json(&json.to_string()).unwrap()
+        };
+        let good = probe("1/48000");
+        good.validate_for_concat().unwrap();
+        assert_ne!(good, probe("1/1000"));
+        for invalid in ["", "N/A", "0/1", "1/0"] {
+            probe(invalid).validate_for_concat().unwrap_err();
+        }
+    }
+
+    #[test]
+    fn multi_track_labels_must_identify_each_source_without_contradictions() {
+        use serde_json::json;
+        let probe = |second| {
+            let json = json!({"streams": [
+                {"codec_type":"audio", "codec_name":"aac", "tags":{"name":"Game Audio","handler_name":"SoundHandler"}},
+                {"codec_type":"audio", "codec_name":"aac", "tags":second}
+            ]});
+            StreamLayout::from_ffprobe_json(&json.to_string()).unwrap()
+        };
+        for good in [
+            json!({"handler_name":"Application"}),
+            json!({"name":"Application","title":"Application"}),
+        ] {
+            assert_eq!(probe(good).audio_layout().unwrap(), AudioLayout::GameApp);
+        }
+        for bad in [
+            json!({}),
+            json!({"title":"Other"}),
+            json!({"handler_name":"SoundHandler"}),
+            json!({"name":"Application","title":"Microphone"}),
+            json!({"name":"Microphone","handler_name":"Application"}),
+            json!({"name":"Game Audio"}),
+        ] {
+            let layout = probe(bad);
+            assert_eq!(layout.labelled_audio_layout(), None);
+            layout.audio_layout().unwrap_err();
+        }
+    }
+
+    #[test]
+    fn keyframe_seeks_read_one_packet_per_cut_even_with_repeated_gops() {
+        let bins = FfmpegBinaries::discover(None).expect("ffmpeg on PATH");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gops.mp4");
+        let mut cmd = crate::sidecar_command(&bins.ffmpeg);
+        cmd.args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=30:duration=5",
+            "-c:v",
+            "libx264",
+            "-g",
+            "60",
+            "-sc_threshold",
+            "0",
+        ])
+        .arg(&path);
+        let out = run_with_timeout(cmd, Duration::from_secs(30)).unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let starts = [0, 250, 1_850, 2_000, 2_250, 4_999];
+        assert_eq!(
+            keyframes_before(&bins, &path, &starts).unwrap(),
+            [0, 0, 0, 2_000, 2_000, 4_000]
+        );
+        assert!(keyframes_before(&bins, &path, &[]).unwrap().is_empty());
+    }
 
     #[test]
     fn parses_a_combined_audio_video_probe() {

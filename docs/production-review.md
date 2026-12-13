@@ -10,6 +10,15 @@ the CLI, the Svelte frontend and Tauri shell, vendored code checks, dependencies
 packaging, CI and release tooling. The tests used disposable libraries and synthetic media.
 The [verification ledger](verification-status.md) records earlier Windows runs separately.
 
+**Unreleased recording and review changes.** The next pass started at
+[6eeeff1](https://github.com/FisiFla/replayed/commit/6eeeff157cf8a1369a4bff9045150331cf00e8d0).
+[Verification §58](verification-status.md#58-local-recording-and-review-on-macos-2026-12-13)
+covers game profiles, match boundaries, separate application audio, editing and library
+recovery. The table below describes the earlier candidate. The new build upgrades the
+index to v8 on first open and writes v2 settings on save. Follow the
+[backup and rollback instructions](runbooks/release-checklist.md#rollback-of-a-test-library)
+before trying it on an existing library.
+
 ## Findings addressed
 
 | Priority | What could go wrong | What changed and how it was checked |
@@ -27,7 +36,7 @@ The release workflow also preserves existing drafts, checks the tag again before
 and requires both signing secrets. The version check now covers the running CLI in CI.
 The Rust toolchain is pinned to 1.99.1 to match the workflows.
 
-## Local verification
+## Local verification of the initial candidate
 
 | Check | Result |
 |---|---|

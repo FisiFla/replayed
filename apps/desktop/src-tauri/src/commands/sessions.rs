@@ -5,11 +5,14 @@ use super::clips::{
     validate_range,
 };
 use super::*;
-use replayed_media::edit::trim_lossless;
+use replayed_media::edit::trim_clip_lossless;
 use replayed_media::probe::MediaInfo;
 use replayed_store::Session;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+mod highlights;
+pub use highlights::extract_highlights;
 
 // ---------------------------------------------------------------------------------------
 // Sessions
@@ -131,7 +134,7 @@ impl From<&replayed_store::matches::MatchSegment> for MatchDto {
             index: m.index,
             start_ms: m.start_ms,
             end_ms: m.end_ms,
-            complete: m.complete,
+            complete: m.complete && !end.as_ref().is_some_and(|v| v["interrupted"] == true),
             start_inferred: m.start_inferred,
             game_mode: text(&start, "game_mode"),
             map: text(&start, "map"),
@@ -363,21 +366,16 @@ pub fn delete_session(
     Ok(outcome)
 }
 
-/// Cut `[start_ms, end_ms)` out of a finished session into a new clip, and index it.
-///
-/// The lossless path [`trim_clip`] uses (read that for what a stream copy can and cannot cut),
-/// with one extra refusal: a session still recording cannot be cut from, because the file the
-/// range was measured against is not the file that would be read.
-///
-/// A buffer-mode session has no concatenated file (it keeps a rolling ring), so the range has
-/// nothing to be measured against; that is refused with the reason, and the clip hotkey is what
-/// a running buffer is for.
-pub fn extract_clip(
-    deps: &Deps<'_>,
-    session_id: i64,
-    start_ms: u64,
-    end_ms: u64,
-) -> Result<ClipDto, CommandError> {
+/// A finished, trusted session file. Cuts use the duration on disk, which may
+/// differ from the stored duration after a recovery.
+struct CutSource {
+    session: Session,
+    src: PathBuf,
+    duration_ms: u64,
+    codec: String,
+}
+
+fn cut_source(deps: &Deps<'_>, session_id: i64) -> Result<CutSource, CommandError> {
     let session = load_session(deps, session_id)?;
     if session.ended_at_ms.is_none() {
         return Err(CommandError::new(
@@ -425,8 +423,7 @@ pub fn extract_clip(
     // duration that matters is the one in the file about to be cut.
     let info = MediaInfo::probe(bins, &src)
         .map_err(|e| CommandError::media("reading the session file's duration", e))?;
-    validate_range("session", session_id, info.duration_ms, start_ms, end_ms)?;
-    let Some(video) = info.video.as_ref() else {
+    let Some(video) = info.video else {
         return Err(CommandError::new(
             ErrorCode::Media,
             format!(
@@ -435,6 +432,37 @@ pub fn extract_clip(
             ),
         ));
     };
+    Ok(CutSource {
+        session,
+        src,
+        duration_ms: info.duration_ms,
+        codec: video.codec,
+    })
+}
+
+/// Cut `[start_ms, end_ms)` out of a finished session into a new clip, and index it.
+///
+/// The lossless path [`trim_clip`] uses (read that for what a stream copy can and cannot cut),
+/// with one extra refusal: a session still recording cannot be cut from, because the file the
+/// range was measured against is not the file that would be read.
+///
+/// A buffer-mode session has no concatenated file (it keeps a rolling ring), so the range has
+/// nothing to be measured against; that is refused with the reason, and the clip hotkey is what
+/// a running buffer is for.
+pub fn extract_clip(
+    deps: &Deps<'_>,
+    session_id: i64,
+    start_ms: u64,
+    end_ms: u64,
+) -> Result<ClipDto, CommandError> {
+    let CutSource {
+        session,
+        src,
+        duration_ms,
+        codec,
+    } = cut_source(deps, session_id)?;
+    validate_range("session", session_id, duration_ms, start_ms, end_ms)?;
+    let bins = deps.binaries()?;
 
     // In the **clips directory**, not beside the session file. The two are the same place only in the
     // default layout: a configured `sessions_dir` can live anywhere, and a clip written there was
@@ -443,12 +471,13 @@ pub fn extract_clip(
     // row), and the storage policy never saw it.
     let named = trim_output_path(&src, start_ms, end_ms);
     let dst = free_output_path(
+        deps.store,
         deps.paths
             .clips_dir
             .join(named.file_name().unwrap_or_default()),
     )?;
 
-    trim_lossless(bins, &src, &dst, start_ms, end_ms).map_err(|e| {
+    trim_clip_lossless(bins, &src, &dst, start_ms, end_ms).map_err(|e| {
         discard_partial(&dst);
         CommandError::media("extracting the clip from the session", e)
     })?;
@@ -463,7 +492,7 @@ pub fn extract_clip(
         deps,
         &format!("session #{session_id}"),
         parent_started_at_ms,
-        &video.codec,
+        &codec,
         &dst,
         start_ms,
         end_ms,
@@ -652,6 +681,25 @@ mod tests {
                 "start_ms"
             ]
         );
+    }
+
+    #[test]
+    fn losing_the_stats_feed_does_not_report_a_finished_match() {
+        let f = Fixture::new();
+        let (id, _) = f.add_finished_session(1, 0);
+        add_event(&f, id, "game_start", 0, None);
+        add_event(
+            &f,
+            id,
+            "game_end",
+            1500,
+            Some(r#"{"game":"rocket_league","interrupted":true}"#),
+        );
+        let matches = session_matches(&f.deps(), id).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert!(!matches[0].complete);
+        assert_eq!(matches[0].end_ms, 1500);
+        assert_eq!(matches[0].result, None);
     }
 
     #[test]
@@ -916,6 +964,7 @@ mod tests {
                 .all(|e| e.file_name().to_string_lossy() == "session-7.mp4"),
             "nothing was written next to the session file"
         );
+        f.store.set_clip_trashed(clip.id, true).unwrap();
         let outcome = delete_clip(&f.deps(), clip.id).expect("the clip can be deleted");
         assert!(outcome.row_deleted && outcome.file_removed, "{outcome:?}");
         assert!(!path.exists());

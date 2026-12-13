@@ -34,7 +34,7 @@ function status(overrides: Partial<RecordingStatus> = {}): RecordingStatus {
     bytes: 41_943_040,
     span_ms: 12_000,
     dropped: 0,
-    dropped_audio: 0,
+    dropped_audio: 0, dropped_app_audio: 0, app_audio: false, missed_highlights: 0,
     skipped: 320,
     fps: 29.83,
     configured_fps: 30,
@@ -253,13 +253,17 @@ describe("the config line", () => {
 });
 
 describe("the automatic-recording line", () => {
+  it("distinguishes a saved preference from a running watcher", () => {
+    expect(describeAutoRecord(status(), true)).toBe("Press Start recording to watch for games.");
+  });
+
   it.each([
     ["before the first status", null, null],
     ["when no watcher is armed", status(), "Automatic recording is off."],
     [
       "while watching",
       status({ watching_games: true }),
-      "Watching for a game — recording starts on match.",
+      "Watching for a game or match to start.",
     ],
     [
       "once a game matched",

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/capture",
     "crates/encoder",
+    "crates/loopback",
     "crates/replay",
     "crates/recorder",
     "crates/media",

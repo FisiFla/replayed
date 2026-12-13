@@ -79,11 +79,6 @@ impl Shutdown {
         self.0.requested.load(Ordering::SeqCst)
     }
 
-    /// Let the event driver end a coalescing wait when the console asks to quit.
-    pub(crate) fn request_flag(&self) -> &AtomicBool {
-        &self.0.requested
-    }
-
     /// Record that the recorder has stopped, releasing a close handler that is waiting for it.
     pub fn mark_finished(&self) {
         self.0.finished.store(true, Ordering::SeqCst);

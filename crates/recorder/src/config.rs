@@ -229,6 +229,9 @@ pub struct CaptureSection {
     /// `"app"`: only the running watched game (the whole output while none runs); `"system"`:
     /// everything the default output plays.
     pub game_audio: replayed_capture::GameAudioSource,
+    /// Optional second process tree on an independent track. Selecting one
+    /// makes both process inputs strict, with no whole-device fallback.
+    pub application_audio: String,
     /// The output endpoint id whose audio is recorded when the whole output is captured (`"system"`,
     /// or `"app"` with no game running). Empty is the Windows default output. A game's own process
     /// audio follows the game whatever device it plays on, so this does not apply to it.
@@ -236,6 +239,36 @@ pub struct CaptureSection {
 }
 
 impl CaptureSection {
+    pub fn validate_application_audio(
+        &self,
+        enabled: bool,
+        watch: &[replayed_events::process::WatchedGame],
+    ) -> Result<()> {
+        let exe = self.application_audio.as_str();
+        if exe.is_empty() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            enabled,
+            "capture.application_audio requires audio.enabled = true"
+        );
+        anyhow::ensure!(self.game_audio == replayed_capture::GameAudioSource::App,
+            "capture.application_audio requires capture.game_audio = \"app\" to keep the two sources separate");
+        anyhow::ensure!(
+            exe == exe.trim() && exe.len() > 4 && exe.to_ascii_lowercase().ends_with(".exe")
+            && exe.encode_utf16().count() <= 255 && !exe.chars().any(char::is_control)
+            && !exe.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']),
+            "capture.application_audio must be an executable name such as Discord.exe, without a path"
+        );
+        anyhow::ensure!(
+            !watch
+                .iter()
+                .any(|g| g.file_name().eq_ignore_ascii_case(exe)),
+            "capture.application_audio cannot be a watched game. Pick a separate application."
+        );
+        Ok(())
+    }
+
     pub fn target(&self) -> replayed_capture::target::CaptureTarget {
         replayed_capture::target::CaptureTarget::from_config(self.monitor, &self.window)
     }

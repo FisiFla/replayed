@@ -11,13 +11,31 @@
     filter: ClipFilter;
     games: { value: string; count: number }[];
     tags: { value: string; count: number }[];
+    scope: string;
+    collections: string[];
+    deleted: number;
+    onScope: (scope: string) => void;
     onChange: (filter: ClipFilter) => void;
   }
 
-  let { filter, games, tags, onChange }: Props = $props();
+  let { filter, games, tags, scope, collections, deleted, onScope, onChange }: Props = $props();
 </script>
 
 <div class="bar">
+  <select aria-label="Library view" value={scope} onchange={(e) => onScope(e.currentTarget.value)}>
+    <option value="all">All items</option>
+    <option value="favourites">Favourites</option>
+    <option value="clips">Videos</option>
+    <option value="screenshots">Screenshots</option>
+    <option value="deleted">Recently deleted ({deleted})</option>
+    {#if collections.length}
+      <optgroup label="Collections">
+        {#each collections as name (name)}
+          <option value={'collection:' + name}>{name}</option>
+        {/each}
+      </optgroup>
+    {/if}
+  </select>
   <label class="search">
     <Icon name="search" size={16} />
     <input
@@ -87,6 +105,8 @@
 
   select {
     min-width: 0;
+    max-width: min(100%, 240px);
+    text-overflow: ellipsis;
     padding: 6px 10px;
   }
 

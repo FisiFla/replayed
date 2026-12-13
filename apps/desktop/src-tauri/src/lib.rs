@@ -640,6 +640,36 @@ fn prune_missing(state: State<'_, AppState>) -> Result<PruneOutcome, CommandErro
     state.with_deps(commands::prune_missing)
 }
 
+#[tauri::command(async, rename_all = "snake_case")]
+fn set_clip_trashed(
+    state: State<'_, AppState>,
+    id: i64,
+    trashed: bool,
+) -> Result<(), CommandError> {
+    state.with_deps(|deps| commands::set_clip_trashed(deps, id, trashed))
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+fn update_collection(
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+    name: String,
+    add: bool,
+) -> Result<(), CommandError> {
+    state.with_deps(|deps| commands::update_collection(deps, &ids, &name, add))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn assemble_sequence(
+    app: AppHandle,
+    cuts: Vec<commands::sequence::Cut>,
+) -> Result<ClipDto, CommandError> {
+    blocking(&app, move |state| {
+        state.with_deps_detached(|deps| commands::sequence::assemble_sequence(deps, &cuts))
+    })
+    .await
+}
+
 /// Combine whole clips into one file, losslessly.
 ///
 /// Runs ffmpeg over every clip, so it is off the UI thread and holds no lock while it runs.
@@ -651,17 +681,27 @@ async fn combine_clips(app: AppHandle, ids: Vec<i64>) -> Result<ClipDto, Command
     .await
 }
 
-/// Re-encode a clip with one of the export presets, into a new file beside it.
-///
-/// A full re-encode: minutes for a long clip. Off the UI thread, and no lock held.
+#[tauri::command(rename_all = "snake_case")]
+async fn clip_audio_layout(
+    app: AppHandle,
+    id: i64,
+) -> Result<commands::ClipAudioLayout, CommandError> {
+    blocking(&app, move |state| {
+        state.with_deps_detached(|deps| commands::clip_audio_layout(deps, id))
+    })
+    .await
+}
+
+/// Export a new file beside the clip. Resizing can take minutes on a long clip.
 #[tauri::command(rename_all = "snake_case")]
 async fn export_clip(
     app: AppHandle,
     id: i64,
     preset: String,
+    audio: Option<commands::ExportAudioMix>,
 ) -> Result<ExportOutcome, CommandError> {
     blocking(&app, move |state| {
-        state.with_deps_detached(|deps| commands::export_clip(deps, id, &preset))
+        state.with_deps_detached(|deps| commands::export_clip(deps, id, &preset, audio))
     })
     .await
 }
@@ -921,6 +961,31 @@ async fn extract_match(
 ) -> Result<ClipDto, CommandError> {
     blocking(&app, move |state| {
         state.with_deps_detached(|deps| commands::extract_match(deps, session_id, match_index))
+    })
+    .await
+}
+
+/// Assemble the selected session events without taking the shared index lock across FFmpeg.
+#[tauri::command(rename_all = "snake_case")]
+async fn extract_highlights(
+    app: AppHandle,
+    session_id: i64,
+    match_index: Option<usize>,
+    kinds: Vec<String>,
+    before_secs: u64,
+    after_secs: u64,
+) -> Result<ClipDto, CommandError> {
+    blocking(&app, move |state| {
+        state.with_deps_detached(|deps| {
+            commands::extract_highlights(
+                deps,
+                session_id,
+                match_index,
+                &kinds,
+                before_secs,
+                after_secs,
+            )
+        })
     })
     .await
 }
@@ -1788,6 +1853,10 @@ pub fn run() {
             storage_stats,
             prune_missing,
             combine_clips,
+            assemble_sequence,
+            set_clip_trashed,
+            update_collection,
+            clip_audio_layout,
             export_clip,
             open_data_dir,
             screenshot_now,
@@ -1805,6 +1874,7 @@ pub fn run() {
             session_events,
             session_matches,
             extract_match,
+            extract_highlights,
             set_session_favourite,
             delete_session,
             extract_clip,

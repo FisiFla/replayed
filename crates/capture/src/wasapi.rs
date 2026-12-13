@@ -41,12 +41,13 @@
 //! processes), so voice chat and music stay out of the clip. Only the process id is handed to the
 //! audio service: the game is not opened, hooked or read. That virtual device follows default
 //! output changes by itself. Without a running game, or before Windows build 20348, the whole
-//! default output is captured as above ([`GameAudioOpener`]).
+//! default output is captured as above ([`GameAudioOpener`]). Explicitly isolated tracks
+//! use only the process virtual device and wait in silence when the target is missing.
 
 #![cfg(windows)]
 
-use crate::audio_recovery::{RecoveringSource, SourceGone};
-use crate::audio_target::{GameAudioOpener, LoopbackFactory};
+use crate::audio_recovery::{RecoveringSource, SourceGone, RETRY_INTERVAL};
+use crate::audio_target::{GameAudioOpener, LoopbackFactory, LoopbackOpener};
 use crate::audio_timeline::{qpc_to_hns, qpc_to_shared, AudioTimeline, PacketInfo, PacketSource};
 use crate::platform::init_com;
 use crate::{
@@ -182,16 +183,24 @@ const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
 const WAVE_FORMAT_PCM: u16 = 0x0001;
 
-/// WASAPI loopback capture of the game or the default render endpoint, opened as 48kHz stereo
+#[derive(Clone, Copy)]
+enum LoopbackMode {
+    Standard(GameAudioSource),
+    Isolated,
+}
+
+type LoopbackSource = RecoveringSource<LoopbackOpener<WasapiFactory>>;
+
+/// WASAPI loopback capture of a process or the default render endpoint, opened as 48kHz stereo
 /// s16le with the engine converting (see the module docs).
 pub struct WasapiLoopback {
-    mode: GameAudioSource,
+    mode: LoopbackMode,
     /// The output endpoint id whole-output capture listens to; empty is the Windows default.
     output_device: String,
-    /// Taken by `start`; a restarted backend captures the whole output.
+    /// Taken by `start`. A used isolated backend cannot restart without a finder.
     find_game: Option<GameFinder>,
     /// The open stream and the timeline it feeds, reopened across device changes.
-    source: Option<RecoveringSource<GameAudioOpener<WasapiFactory>>>,
+    source: Option<LoopbackSource>,
     /// The stream generation `silence_watch` was armed for.
     watched_generation: u64,
     /// Whether this thread's COM apartment was taken by us and must be given back.
@@ -260,7 +269,22 @@ impl WasapiLoopback {
         find_game: Option<GameFinder>,
         output_device: &str,
     ) -> Result<Self> {
-        Ok(Self {
+        Ok(Self::backend(
+            LoopbackMode::Standard(mode),
+            find_game,
+            output_device,
+        ))
+    }
+
+    pub(crate) fn isolated(find: GameFinder) -> Result<Self> {
+        if !process_loopback_supported() {
+            bail!("isolated application audio needs Windows process loopback (build {PROCESS_LOOPBACK_MIN_BUILD} or later)");
+        }
+        Ok(Self::backend(LoopbackMode::Isolated, Some(find), ""))
+    }
+
+    fn backend(mode: LoopbackMode, find_game: Option<GameFinder>, output_device: &str) -> Self {
+        Self {
             mode,
             output_device: output_device.to_owned(),
             find_game,
@@ -271,7 +295,7 @@ impl WasapiLoopback {
             apartment: None,
             // Disarmed until `start` learns whether the endpoint needed conversion.
             silence_watch: ConvertedSilenceWatch::new(false),
-        })
+        }
     }
 
     fn release_com(&mut self) {
@@ -299,22 +323,24 @@ impl WasapiLoopback {
         unsafe { windows::Win32::System::Com::CoUninitialize() };
         self.com_owned = false;
     }
-}
 
-impl AudioBackend for WasapiLoopback {
-    fn start(&mut self) -> Result<()> {
-        if self.source.is_some() {
-            bail!("WASAPI loopback capture is already started");
-        }
-        self.com_owned = init_com()?;
-        // The apartment is this thread's from here on, and so are the objects it holds: the
-        // backend is opened, read from and stopped on one thread, and this is the record of
-        // which one.
-        self.apartment = Some(ApartmentOwner::here());
-        // Frame 0 is the moment capture began, so a session that opens on silence still starts its
-        // audio alongside the video.
-        let now = clock_base().elapsed();
-        let find_game = match (self.mode, self.find_game.take()) {
+    fn open_source(&mut self, now: Duration) -> Result<LoopbackSource> {
+        let timeline = AudioTimeline::new(TARGET, now);
+        let LoopbackMode::Standard(mode) = self.mode else {
+            let find = self
+                .find_game
+                .take()
+                .context("isolated audio needs a fresh process finder")?;
+            tracing::info!("opening isolated application audio, with silence when unavailable");
+            let opener = LoopbackOpener::Isolated {
+                find,
+                // This open runs inside a read, including the first-block deadline.
+                // Leave time before the next retry for the timeline to deliver silence.
+                open_process: |pid| open_process_client(pid, RETRY_INTERVAL / 2),
+            };
+            return Ok(RecoveringSource::waiting(opener, timeline, now));
+        };
+        let find_game = match (mode, self.find_game.take()) {
             (GameAudioSource::App, Some(find)) if process_loopback_supported() => Some(find),
             (GameAudioSource::App, _) => {
                 tracing::warn!(
@@ -349,11 +375,25 @@ impl AudioBackend for WasapiLoopback {
             requested_sample_format = "s16",
             "opening the WASAPI game-audio backend"
         );
-        let opened = WasapiFactory::new(&self.output_device).and_then(|factory| {
-            let opener = GameAudioOpener::new(factory, find_game);
-            RecoveringSource::start(opener, AudioTimeline::new(TARGET, now), now)
-        });
-        match opened {
+        let factory = WasapiFactory::new(&self.output_device)?;
+        let opener = LoopbackOpener::Standard(GameAudioOpener::new(factory, find_game));
+        RecoveringSource::start(opener, timeline, now)
+    }
+}
+
+impl AudioBackend for WasapiLoopback {
+    fn start(&mut self) -> Result<()> {
+        if self.source.is_some() {
+            bail!("WASAPI loopback capture is already started");
+        }
+        self.com_owned = init_com()?;
+        // The apartment is this thread's from here on, and so are the objects it holds: the
+        // backend is opened, read from and stopped on one thread, and this is the record of
+        // which one.
+        self.apartment = Some(ApartmentOwner::here());
+        // Frame 0 is the moment capture began, so a session that opens on silence still starts its
+        // audio alongside the video.
+        match self.open_source(clock_base().elapsed()) {
             Ok(source) => {
                 self.source = Some(source);
                 self.watched_generation = 0;
@@ -510,7 +550,7 @@ impl LoopbackFactory for WasapiFactory {
     type Stream = Client;
 
     fn open_process(&mut self, pid: u32) -> Result<Client> {
-        open_process_client(pid)
+        open_process_client(pid, ACTIVATION_TIMEOUT)
     }
 
     fn open_system(&mut self) -> Result<(Client, String)> {
@@ -561,11 +601,11 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationDone_Impl {
 impl IAgileObject_Impl for ActivationDone_Impl {}
 
 /// Open process loopback on `pid` and its child processes and start it.
-fn open_process_client(pid: u32) -> Result<Client> {
+fn open_process_client(pid: u32, timeout: Duration) -> Result<Client> {
     // The attempt, before it is made: the activation is an asynchronous call into the audio
     // service, and it is the one step of this backend that can wait (it has its own deadline,
     // but a reader of the log needs to see that the wait started).
-    tracing::debug!(pid, "opening the WASAPI process loopback for the game");
+    tracing::debug!(pid, "opening WASAPI process loopback");
     let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
@@ -607,7 +647,7 @@ fn open_process_client(pid: u32) -> Result<Client> {
     }
     .context("ActivateAudioInterfaceAsync(process loopback)")?;
     completed
-        .recv_timeout(ACTIVATION_TIMEOUT)
+        .recv_timeout(timeout)
         .context("process loopback activation did not complete")?;
     let mut result = HRESULT(0);
     let mut activated: Option<IUnknown> = None;

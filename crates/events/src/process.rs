@@ -69,6 +69,9 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+mod profile;
+pub use profile::{CaptureMode, CaptureProfile, HighlightRule, Integration};
+
 /// How often a game is looked for by default. A few seconds is far below the time to reach a
 /// game from launch, and the replay buffer's `pre_seconds` covers the gap, so a start noticed
 /// a couple of seconds late keeps its footage.
@@ -101,6 +104,7 @@ const STOP_SLICE: Duration = Duration::from_millis(50);
 
 /// A game this build knows how to recognise.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WatchedGame {
     /// Human name shown in the tray/panel: "League of Legends".
     pub name: String,
@@ -111,6 +115,9 @@ pub struct WatchedGame {
     /// omits it. Only a title that publishes the API can be detected that way.
     #[serde(default)]
     pub signal: Signal,
+    /// Omitted for watches that use the recorder's global settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<CaptureProfile>,
 }
 
 impl WatchedGame {
@@ -120,6 +127,7 @@ impl WatchedGame {
             name: name.into(),
             exe: exe.into(),
             signal: Signal::Process,
+            capture: None,
         }
     }
 
@@ -129,6 +137,7 @@ impl WatchedGame {
             name: name.into(),
             exe: exe.into(),
             signal: Signal::LiveClientApi,
+            capture: None,
         }
     }
 
@@ -387,6 +396,7 @@ fn processes() -> Result<Vec<(String, u32)>> {
 pub fn validate_watch_list(watched: &[WatchedGame]) -> Result<()> {
     let mut seen: Vec<&str> = Vec::with_capacity(watched.len());
     for game in watched {
+        game.validate_profile()?;
         let exe = file_name(&game.exe);
         if exe.is_empty() {
             bail!("{} has no executable name to watch for", game.name);

@@ -14,7 +14,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import SessionDetail from './SessionDetail.svelte';
 import { toSessionView } from '../sessions';
 import type { SessionView } from '../sessions';
-import type { SessionDto } from '../types';
+import type { MatchDto, SessionDto, SessionEvent } from '../types';
 
 const dto: SessionDto = {
   id: 1, game: 'Valorant', mode: 'session', started_at_ms: 1_700_000_000_000,
@@ -30,7 +30,7 @@ describe('the session detail across library refreshes', () => {
     document.body.innerHTML = '';
   });
 
-  function mountDetail(props: { session: SessionView }) {
+  function mountDetail(props: { session: SessionView; events?: SessionEvent[]; matches?: MatchDto[] }) {
     const target = document.createElement('div');
     document.body.appendChild(target);
     app = mount(SessionDetail, {
@@ -39,11 +39,16 @@ describe('the session detail across library refreshes', () => {
         get session() {
           return props.session;
         },
-        events: [],
-        matches: [],
+        get events() {
+          return props.events ?? [];
+        },
+        get matches() {
+          return props.matches ?? [];
+        },
         busy: false,
         onExtract: () => {},
         onExtractMatch: () => {},
+        onExtractHighlights: () => {},
         onFavourite: () => {},
         onDelete: () => {},
       },
@@ -54,6 +59,39 @@ describe('the session detail across library refreshes', () => {
   function handle(target: HTMLElement, label: 'Trim start' | 'Trim end'): HTMLElement {
     return target.querySelector<HTMLElement>(`[aria-label="${label}"]`)!;
   }
+
+  it('keeps the reel draft on refresh but never expands a vanished match to the whole session', async () => {
+    const events = [
+      { id: 1, kind: 'kill', offset_ms: 10_000, payload: null, clip_id: null },
+      { id: 2, kind: 'assist', offset_ms: 15_000, payload: null, clip_id: null },
+    ];
+    const match: MatchDto = {
+      index: 0, start_ms: 0, end_ms: 20_000, complete: true, start_inferred: false,
+      game_mode: null, map: null, result: null, scoreboard: [], events,
+    };
+    const props = $state({ session: toSessionView(dto), events, matches: [match] });
+    const target = mountDetail(props);
+    await tick();
+    const builder = target.querySelector('[data-region=highlight-builder]')!;
+    const scope = builder.querySelector('select')!;
+    scope.value = '0';
+    scope.dispatchEvent(new Event('change', { bubbles: true }));
+    await tick();
+    const assist = () => builder.querySelector<HTMLInputElement>('input[value=assist]')!;
+    assist().click();
+    await tick();
+    props.session = toSessionView({ ...dto, favourite: true });
+    props.matches = [{ ...match }];
+    await tick();
+    expect(assist().checked).toBe(false);
+    props.matches = [];
+    await tick();
+    expect(builder.querySelector('button.primary')).toBeNull();
+    scope.value = 'all';
+    scope.dispatchEvent(new Event('change', { bubbles: true }));
+    await tick();
+    expect(assist().checked).toBe(true);
+  });
 
   it('keeps the trim range when the refresh brings back a session of the same length', async () => {
     const props = $state({ session: toSessionView(dto) });

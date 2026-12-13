@@ -15,10 +15,18 @@ that the derivation rules have a stable, reviewable input.
 |---|---|
 | `lol_in_progress.json` | a game well under way, with six events already in its history — the attach case |
 | `lol_events_next.json` | the same game a minute later, two new events (a kill and a baron) |
+| `lol_milestones.json` | first blood, a void grub assist, the first turret, and a double through pentakill ending in an ace |
 | `lol_second_game.json` | a *different* game, with the clock restarted and event ids back at 0 |
 | `lol_no_identity.json` | a document that names no player, but does report a champion kill |
 | `lol_none.json` | the JSON literal `null` — the endpoint's "no game" body |
 | `lol_empty.json` | `{}` — a client that is up with nothing to report |
+
+## Rocket League Stats API
+
+Synthetic [Stats API](https://www.rocketleague.com/developer/stats-api) envelopes.
+`rocket_league_match.json` covers match events and `rocket_league_replay.json`
+checks playback suppression. The TCP stream tests also exercise concatenated JSON,
+fragmented UTF-8 and the JSON-string form of `Data`.
 
 ## `gsi_*.json` — Valve Game State Integration bodies
 

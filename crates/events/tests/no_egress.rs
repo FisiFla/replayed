@@ -10,7 +10,7 @@
 //!   loopback address ([`certificate_verification_is_pinned_and_only_the_hostname_check_is_relaxed`]);
 //! * every `TcpListener::bind` is pinned to loopback, and the *address* is read rather than
 //!   the file ([`every_listener_is_bound_to_loopback`]);
-//! * the tree's outbound sockets are exactly the four files that may have them
+//! * the tree's outbound sockets are limited to the files listed with reasons
 //!   ([`only_the_loopback_modules_talk_to_a_socket_at_all`]).
 //!
 //! The capability check is a denylist of *names* rather than an allowlist of constructors,
@@ -83,6 +83,10 @@ const EXEMPT: &[(&str, &str)] = &[
     (
         "crates/events/tests/lol_mock",
         "the mock server the League tests drive, on loopback",
+    ),
+    (
+        "crates/events/src/rocket_league.rs",
+        "the opt-in Rocket League client: one fixed loopback endpoint, authenticated peer, no writes",
     ),
     (
         "crates/events/src/gsi.rs",
@@ -486,8 +490,36 @@ fn every_listener_is_bound_to_loopback() {
 }
 
 #[test]
+fn rocket_league_can_only_read_from_the_games_local_stats_port() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/rocket_league.rs");
+    let source = shipped_code(&code_of(&path));
+    let compact: String = source.chars().filter(|c| !c.is_whitespace()).collect();
+    assert_eq!(compact.matches("TcpStream::connect").count(), 1);
+    assert!(compact.contains("letaddress=SocketAddr::from((Ipv4Addr::LOCALHOST,49123));letsocket=TcpStream::connect_timeout(&address,POLL)?;"));
+    assert!(compact.contains("replayed_loopback::owner(address,local.port())?!=pid"));
+    for forbidden in [
+        "Write",
+        ".write",
+        "ToSocketAddrs",
+        "to_socket_addrs",
+        "UdpSocket",
+        "TcpListener",
+        "lookup_host",
+        "getaddrinfo",
+        "reqwest",
+        "ureq",
+        "hyper::",
+    ] {
+        assert!(
+            !source.contains(forbidden),
+            "Stats API must be read-only and local: {forbidden}"
+        );
+    }
+}
+
+#[test]
 fn only_the_loopback_modules_talk_to_a_socket_at_all() {
-    // The socket clients are the League module and the test mock. A new `TcpStream::connect`
+    // The socket clients are League, Rocket League and test mocks. A new `TcpStream::connect`
     // elsewhere is a new outbound path and belongs in this list deliberately.
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut connecting: Vec<String> = Vec::new();
@@ -510,11 +542,12 @@ fn only_the_loopback_modules_talk_to_a_socket_at_all() {
             // The listener's own unit tests dial its loopback socket (rate-limiter test).
             "crates/events/src/gsi.rs".to_string(),
             "crates/events/src/lol/client.rs".to_string(),
+            "crates/events/src/rocket_league.rs".to_string(),
             "crates/events/tests/gsi_listener.rs".to_string(),
             "crates/events/tests/gsi_routing.rs".to_string(),
             "crates/events/tests/lol_mock.rs".to_string(),
         ],
-        "the tree's outbound sockets are the League client and the tests that drive the \
+        "the tree's outbound sockets are the League and Rocket League clients and tests of the \
          loopback mocks; anything else needs a reason and an exemption here"
     );
 }

@@ -9,10 +9,8 @@
    * component decides is only what a person sees: three states (not recording, REC,
    * stopped with a reason), the counters while it runs, and two buttons.
    *
-   * It deliberately has no controls for things that do not exist yet: no hotkey *binding*
-   * (the chord is `[hotkeys] clip` in `config.toml`, and the panel names the file), no
-   * encoder picker, no per-game event toggle. Those are settings (spec §10) or Phase 4, and
-   * a disabled-looking control that cannot work is worse than no control.
+   * The saved automatic recording preference and the live watcher are different.
+   * Applying a preference does not start watching a game until the player presses Start.
    */
   import {
     describeAutoRecord,
@@ -36,6 +34,7 @@
     app: AppStatus | null;
     /** A command is in flight; the buttons are held while it is. */
     busy?: boolean;
+    autoRecordEnabled?: boolean;
     onStart: () => void;
     onStop: () => void;
     onClip: () => void;
@@ -49,6 +48,7 @@
     status,
     app = null,
     busy = false,
+    autoRecordEnabled = false,
     onStart,
     onStop,
     onClip,
@@ -64,7 +64,7 @@
   const frames = $derived(describeFrames(status));
   const hotkey = $derived(describeHotkey(app?.hotkey ?? null));
   const config = $derived(describeConfig(app));
-  const autoRecord = $derived(describeAutoRecord(status));
+  const autoRecord = $derived(describeAutoRecord(status, autoRecordEnabled));
 </script>
 
 <section class="recorder" data-region="recorder">
@@ -85,6 +85,7 @@
         <div class="readout">
           <p class="scope" role="status">
             {status.saving_session ? 'Saving full session' : 'Stop discards unsaved footage'}
+            {#if status.app_audio} · Application audio on{/if}
             {#if status.pending_clips > 0}
               · <strong>Saving {status.pending_clips} {status.pending_clips === 1 ? 'clip' : 'clips'}…</strong>
             {/if}
@@ -96,6 +97,12 @@
         </div>
       {:else if autoRecord !== null}
         <p class="muted auto">{autoRecord}</p>
+      {/if}
+      {#if status && status.missed_highlights > 0}
+        <p class="hotkey-alert" role="status">
+          <Icon name="triangle-alert" size={14} />
+          {status.missed_highlights} {status.missed_highlights === 1 ? 'highlight' : 'highlights'} could not be saved
+        </p>
       {/if}
       {#if hotkey !== null && hotkey.problem}
         <p class="hotkey-alert"><Icon name="triangle-alert" size={14} /> Clip hotkey is not active</p>
@@ -175,6 +182,9 @@
       {#if frames !== null}
         <p class="muted footnote">{frames}</p>
       {/if}
+      {#if status.app_audio}
+        <p class="muted footnote">Separate application track · {status.dropped_app_audio} blocks dropped</p>
+      {/if}
     {:else}
       <p class="muted footnote">
         No status has arrived yet — the readout above says which read failed, if one did.
@@ -215,8 +225,9 @@
   .middle {
     display: flex;
     flex: 1;
+    flex-wrap: wrap;
     align-items: center;
-    gap: var(--s-3);
+    gap: var(--s-1) var(--s-3);
     min-width: 0;
     font-size: 12px;
   }
@@ -235,9 +246,9 @@
     white-space: nowrap;
   }
 
-  .hotkey-alert {
+  .middle .hotkey-alert:not(.scope) {
     display: inline-flex;
-    flex: none;
+    white-space: normal;
     align-items: center;
     gap: 4px;
     color: var(--warn);

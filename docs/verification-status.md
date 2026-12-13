@@ -1,6 +1,6 @@
 # Verification status
 
-For the current candidate, see the [production review](production-review.md) and §57.
+For the current candidate, see the [production review](production-review.md) and §§57–58.
 The earlier Windows results refer to the builds tested at the time.
 
 **This document is a ledger of what has actually been proven about replayed, and how.**
@@ -4285,3 +4285,31 @@ pin and recorder-status work in §56. Two synthetic runs produced 8.061-second c
 61 ms drift. Both recorded 17 passes, zero failures and 13 unavailable checks. The Windows
 Rust targets passed cross-platform linting. Native Windows installation, capture and a
 signed update remain pending in the [release checklist](runbooks/release-checklist.md).
+
+## 58. Local recording and review on macOS (2026-12-13)
+
+This pass covers the unreleased changes on top of `6eeeff1`. The app version remains
+`0.3.0-rc.1`. All tests ran on the Mac with disposable data and synthetic media. Game
+events came from fixtures, simulated watchers and local test servers.
+
+| Check | Result |
+|---|---|
+| Rust | 1,101 workspace tests passed with test encoders. The one ignored archive test passed separately with two live downloads of the pinned Windows archive. 376 desktop unit tests and 6 updater tests passed. |
+| Desktop | Svelte checks, 472 frontend tests and the production build passed. Chromium made 259 checks across 26 screenshots, with mocked IPC. |
+| Recording | The 30, 45 and 90 second software-encoder runs each passed 17 checks with zero failures and 13 unavailable. Measured A/V drift was 61, 64 and 51 ms respectively, below the unchanged 100 ms limit. The final run evicted 85 fragments and peaked at 2,348,526 bytes in a 16 MiB ring. |
+| CLI and index | A synthetic 8.9 s session had game, microphone and application tracks. Its 5 s clip added the default mix. All streams decoded, with at most 8 ms difference in duration between video and any audio track. SQLite reported v8, a clean integrity check and no foreign key violations. The production CLI was rebuilt without test features. |
+| Exports | Real tone tests passed with the host FFmpeg and with a separate Mac build of FFmpeg 9.1 and OpenH264 2.7.0 without x264. Eight additional OpenH264 exports covered 1200×900 and 360×800 sources, Discord and Vertical, muted and mixed. Checks included all 60 frames, dimensions, decoding, track removal and individual tone levels. |
+| Packaging | The unsigned Mac bundle had the expected version and both Windows tools matched the pinned archive. CI and release now exercise the extracted pair with `export_audio`. The new PowerShell commands passed locally with Mac tools. Both Rust workspaces passed Windows-target Clippy including release builds. This did not link or execute the Windows target. |
+| Quality | Formatting, strict Clippy, both cargo-deny checks, npm audits, the forbidden API guard and its tests, 49 Python tests, actionlint and the repository-relative Gitleaks scan passed. An absolute-path scan matched a keyboard shortcut in vendored Muda documentation, covered by the existing path-specific exception. No exceptions changed. Vendored Tao still emits Mac warnings. |
+
+Reproduced and fixed stale recording starts, timestamps leaking across games, events
+from a different game, empty zero-tail clips and loss of the final partial fragment
+on stop. Also tested saving one panel while another has unsaved edits, reusing paths
+reserved by missing or trashed clips, incompatible stream clocks, migration rollback,
+collection edits and restore during a pending permanent deletion.
+
+The test builds establish local behavior only. Keep the Windows release on hold until
+the [release checklist](runbooks/release-checklist.md) is complete. Native capture and
+process separation, WebView2, real game feeds, GPU encoders, extended use, the NSIS
+installer and a signed upgrade still require verification. The Windows installer has
+no Authenticode signature. No release or update was published.

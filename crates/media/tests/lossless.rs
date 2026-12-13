@@ -4,7 +4,7 @@
 // exemption does not reach it: the same rule, stated here.
 #![allow(clippy::unwrap_used)]
 
-use replayed_media::{edit, probe::MediaInfo, FfmpegBinaries};
+use replayed_media::{edit, probe::MediaInfo, AudioLayout, FfmpegBinaries};
 use std::process::Command;
 
 fn ffmpeg() -> FfmpegBinaries {
@@ -170,6 +170,44 @@ fn audio_names(bin: &FfmpegBinaries, path: &std::path::Path) -> Vec<Option<Strin
         .collect()
 }
 
+/// Two one-second clips with the same codec and size can still have incompatible
+/// clocks. Stream-copy concat exits successfully but retimes the second clip.
+#[test]
+fn combining_different_video_time_bases_is_refused_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = ffmpeg();
+    let mut clips = [(24, "12288"), (30, "15360")].map(|(fps, timescale)| {
+        let path = dir.path().join(format!("{fps}fps.mp4"));
+        let status = Command::new(&bin.ffmpeg)
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg(format!("color=black:s=32x32:d=1:r={fps}"))
+            .args([
+                "-threads",
+                "1",
+                "-c:v",
+                "mpeg4",
+                "-video_track_timescale",
+                timescale,
+            ])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        path
+    });
+    let dst = dir.path().join("joined.mp4");
+    for _ in 0..2 {
+        let error = edit::combine_lossless(&bin, &clips, &dst).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("1/12288") && message.contains("1/15360"),
+            "{message}"
+        );
+        assert!(!dst.exists());
+        clips.reverse();
+    }
+}
+
 /// The concatenation keeps the audio tracks named.
 ///
 /// A `-c copy` through the concat demuxer does not carry per-stream metadata. The encoder's own
@@ -197,7 +235,8 @@ fn concat_keeps_the_audio_track_names_the_encoder_wrote() {
     let list = dir.path().join("concat.txt");
     let total = edit::write_concat_list(&[a, b], &list).expect("the concat list");
     let dst = dir.path().join("clip.mp4");
-    edit::concat_lossless_sized(&bin, &list, &dst, total, 2).expect("the concat");
+    edit::concat_lossless_sized(&bin, &list, &dst, total, AudioLayout::GameMic)
+        .expect("the concat");
 
     assert_eq!(
         audio_names(&bin, &dst),
@@ -441,7 +480,7 @@ fn failing_ffmpeg(dir: &std::path::Path) -> FfmpegBinaries {
     let script = dir.join("fake-ffmpeg");
     std::fs::write(
         &script,
-        "#!/bin/sh\nfor last; do :; done\nprintf 'half a file' > \"$last\"\ncat >/dev/null 2>&1 </dev/null\nexit 1\n",
+        "#!/bin/sh\nfor last; do :; done\n[ \"$last\" = - ] && exit 1\nprintf 'half a file' > \"$last\"\ncat >/dev/null 2>&1 </dev/null\nexit 1\n",
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -471,7 +510,7 @@ fn a_failed_edit_removes_the_partial_output() {
     assert!(!remuxed.exists(), "a failed remux leaves no file");
 
     let saved = dir.path().join("clip.mp4");
-    edit::remux_stream_lossless(&bin, vec![1, 2, 3], &saved, 1).unwrap_err();
+    edit::remux_stream_lossless(&bin, vec![1, 2, 3], &saved, AudioLayout::Game).unwrap_err();
     assert!(!saved.exists(), "a failed in-memory save leaves no file");
 
     let exported = dir.path().join("export.mp4");
@@ -529,8 +568,14 @@ fn a_crash_truncated_last_segment_is_dropped_and_the_rest_recovered() {
     let list = dir.path().join("list.txt");
     let total = edit::write_concat_list(&plan.kept, &list).unwrap();
     let out = dir.path().join("session.mp4");
-    edit::concat_lossless_sized(&bin, &list, &out, total, plan.layout.audio_count())
-        .expect("the prefix concatenates");
+    edit::concat_lossless_sized(
+        &bin,
+        &list,
+        &out,
+        total,
+        plan.layout.audio_layout().unwrap(),
+    )
+    .expect("the prefix concatenates");
     assert!(MediaInfo::probe(&bin, &out).unwrap().duration_ms >= 3500);
 }
 

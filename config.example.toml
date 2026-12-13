@@ -18,7 +18,7 @@
 # The version of this file's layout. Written by the app; leave it alone. A file without it
 # is read as version 1. A file declaring a version newer than the app understands is refused
 # rather than half-read — update replayed instead.
-schema_version = 1
+schema_version = 2
 
 [recorder]
 # What a recording is:
@@ -40,7 +40,8 @@ schema_version = 1
 #
 # CLI only. The CLI can override this per run with `--mode session` (or `--mode buffer`). The
 # desktop app ignores this key and records the replay buffer; of the `[recorder]` section it reads
-# only `save_session` below.
+# only `save_session` below. Use "buffer" when automatic recording and per-game
+# profiles are enabled. A CLI-only "session" mode would override those profiles.
 mode = "buffer"
 # In "buffer" mode, also write the whole recording to a session file while the replay
 # buffer keeps serving clips, from the same single encode (no extra GPU or CPU). The file
@@ -96,6 +97,12 @@ window = ""
 # child processes), so voice chat and music stay out of the clip; while none runs, and on
 # Windows builds before 20348, everything the speakers play. "system": always everything.
 game_audio = "app"
+# Optional additional application, for example "Discord.exe". Captures that process
+# and its children on a separate track in every recording. Saved clips include it
+# in their default mix. Requires game_audio = "app", audio enabled, and Windows
+# process loopback. With this enabled neither input uses desktop audio. A missing
+# game or application produces silence on that track. Leave empty to turn it off.
+application_audio = ""
 # The output device whose audio is recorded when everything the speakers play is captured
 # ("system", or "app" while no game runs). Empty is the Windows default output; otherwise an
 # endpoint id, which Settings > Audio fills in. A game's own audio follows the game whatever
@@ -211,9 +218,8 @@ output_size = ""
 # rather than recorded under a name the file does not earn.
 enabled = true
 # Only "loopback" is implemented. Anything else is refused at startup (`Config::validate`),
-# naming the implemented value, rather than recorded as loopback while the file says
-# otherwise: the pipeline captures the system loopback, and the only other audio input is the
-# microphone (`[mic]`, a second track rather than a different source for this one).
+# naming the implemented value. Optional microphone and application audio add
+# independent tracks. Disable both to record video only.
 source = "loopback"
 # Only "aac" is implemented, for the same reason. The audio codec is fixed in ffmpeg's
 # argument list; a second value here would be a second source of truth.
@@ -236,7 +242,8 @@ clips_dir = ""
 # Must be greater than 0: a zero cap is exceeded by every file, so it is refused (the
 # recording will not start) rather than deleting every clip that is not a favourite.
 max_total_bytes = 53687091200
-# Clips older than this many days are deleted; favourited clips are exempt. Must be at least
+# Items in Recently deleted still count toward the cap and normal cleanup applies.
+# Clips older than this many days are deleted. Favourited clips are exempt. Must be at least
 # 1: 0 is refused for the same reason as above.
 max_age_days = 7
 
@@ -293,21 +300,13 @@ enabled = false
 device = ""
 
 # --- Game presence, and recording that follows it (Phase 5) ---------------------
-# When `auto_record = true`, replayed watches for the titles below and records one
-# session per game: recording starts when the game starts and stops (and is
-# finalised, and the storage policy is applied) when it stops.
-#
-# **Off by default, and that is the whole safety posture of the feature**: with it
-# off, no watcher thread exists at all — nothing is polled and no game is looked
-# for. (The game-audio path still enumerates the process list, once, to find the
-# watched game's process id for the per-application capture; that is a different
-# feature and it does not run a watcher.) League of Legends is detected through Riot's own
-# Live Client Data API (a read-only GET of /liveclientdata/gamestats on 127.0.0.1:2999, which
-# only answers during a real match, and whose answer has to describe a game); every other title
-# by comparing process names in a snapshot — the same enumeration Task Manager does, with
-# nothing opened, read or injected, and no handle held between polls. A process-name match
-# means the game's executable is running, which is taken as the game being open: it cannot tell
-# a match from the main menu. Nothing is ever sent anywhere but loopback.
+# With auto_record on, pressing Start arms the watcher. Without a per-game
+# override, recording starts and stops with game presence and uses the global
+# session and event settings. With it off, Start records immediately. Live
+# event sources and process audio can still run during a manual recording.
+# League uses GET /liveclientdata/gamestats on 127.0.0.1:2999. Other games use
+# exact, case-insensitive executable names from a process snapshot. Process
+# detection includes menus. A full_match profile also requires game events.
 #
 # `poll_ms` is how often to look; it is clamped to 250..30000. A change is believed
 # after two consecutive polls, so one flickering snapshot cannot start or end a
@@ -318,14 +317,40 @@ device = ""
 # Rainbow Six Siege (`RainbowSix.exe`), Valorant (`VALORANT-Win64-Shipping.exe`) and
 # Overwatch 2 (`Overwatch.exe`) — always the *game* process, never the launcher's.
 #
-# Name your own list like this (it replaces the default one):
-#   [[games.watch]]
-#   name = "Dota 2"
-#   exe = "dota2.exe"
-#   signal = "process"            # or "live_client_api"
 [games]
 auto_record = false
 poll_ms = 2500
+
+# Defining any [[games.watch]] replaces all six defaults. Omit capture to
+# inherit the defaults for that game. The optional profile modes are:
+# manual       = buffer for hotkeys and Save clip, no game markers or session
+# highlights   = buffer plus selected events (see below), no session file
+# full_match   = separate video per detected match, plus markers and hotkeys
+# full_session = one video for the detected game, plus markers and hotkeys
+# Full match and Highlights need a supported event feed. League Full match
+# also needs signal = "live_client_api". For RocketLeague.exe see the Stats
+# API setup in docs/USER-GUIDE.md. Replayed never edits its game settings.
+#
+# [[games.watch]]
+# name = "Dota 2"
+# exe = "dota2.exe"
+# signal = "process"
+# [games.watch.capture]
+# mode = "full_match"
+#
+# [[games.watch]]
+# name = "League of Legends"
+# exe = "League of Legends.exe"
+# signal = "live_client_api"
+# [games.watch.capture]
+# mode = "highlights"
+# events = [
+#   { kind = "kill", pre_seconds = 20, post_seconds = 4 },
+#   { kind = "penta_kill", pre_seconds = 45, post_seconds = 10 },
+# ]
+# Only highlights accepts a nonempty event list. Select at least one. Each
+# event has a 1..120 second lead and 0..60 second tail. The ring expands for
+# this game, subject to ram_cap_bytes. A muted event cannot also be selected.
 
 [hotkeys]
 # A chord is any of the modifiers Ctrl, Alt and Shift plus one key, joined by "+": F1..F24,
@@ -361,9 +386,9 @@ start_with_system = false
 
 [events]
 # --- League of Legends (Riot's Live Client Data API) -------------------------------
-# Poll https://127.0.0.1:2999/liveclientdata/allgamedata while a game is running and turn
-# kills, deaths, assists, objectives and the game's start/end into clips (see the
-# highlights/markers note below).
+# Poll https://127.0.0.1:2999/liveclientdata/allgamedata while watching or
+# recording. Match starts are markers. Kills, deaths, assists, objectives and
+# match ends can trigger clips, depending on the active game profile.
 #
 # The poller only ever talks to 127.0.0.1:2999 — the game's own local API. A refused
 # connection is its normal state (no game running, or no League installed) and is not an
@@ -412,25 +437,27 @@ lol_poll_enabled = true
 gsi_port = 45671
 gsi_ephemeral_port = false
 
-# Highlights that should be recorded on the session timeline but NOT take a clip. Tags are
-# kill, death, assist, objective, dragon, baron, herald, turret, inhibitor, bomb_planted,
-# bomb_defused, game_end. "objective" mutes every objective kind (dragon, baron, ... too);
-# a single kind mutes only itself. A typo is an error, not a silent no-op.
-# Example: only clip kills, dragons and barons.
-#   mute_clips = ["death", "assist", "objective"]  # then list nothing else to keep
-#   mute_clips = ["turret", "inhibitor"]           # just the structures
+# Suppress automatic clips for these tags while retaining their markers.
+# League, CS2 and Dota 2: kill, death, assist, game_end.
+# CS2 also has bomb_planted and bomb_defused. Rocket League has goal,
+# crossbar_hit and game_end. League also has first_blood, ace, multikill,
+# double_kill, triple_kill, quadra_kill, penta_kill, dragon, baron, herald,
+# void_grub, first_turret, turret, inhibitor and objective.
+# "objective" mutes the whole League milestone and objective family.
+# "multikill" mutes every tier. "turret" also mutes first_turret.
+# Example: mute_clips = ["death", "assist"]
 mute_clips = []
 
-# Per-game clip length for event clips; an unset key uses [buffer]. Clamped to
+# Default-mode event window. An unset key uses [buffer]. Clamped to
 # [buffer] max_pre_seconds / max_post_seconds. [events.gsi] covers CS2 and Dota 2.
 #   [events.lol]
 #   pre_seconds = 25
 #   post_seconds = 8
 
 # --- What an event does -------------------------------------------------------------
-# A *highlight* (kill, death, assist, objective, bomb planted/defused, end of game) takes a
+# By default a highlight (kill, objective, game end, etc.) takes a
 # clip through the same trigger the hotkey uses: pre_seconds before it, post_seconds after
-# it, losslessly spliced. A *marker* (a game or round starting or ending) is recorded in the
+# it, losslessly spliced. A marker (game start or round boundary) is recorded in the
 # events table so the session timeline shows it, and takes no footage — a Counter-Strike
 # match would otherwise write a clip per round. Why a clip was taken is written to the same
 # table, linked to the clip.

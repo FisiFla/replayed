@@ -8,6 +8,22 @@ what has and has not been *verified* on real hardware, read
 
 ## [Unreleased]
 
+- Added per-game manual clips, selected highlights, full match and full session modes.
+  Highlight rules set lead and tail times independently. A later event can trigger its
+  own clip during post-roll. The recorder reports missed highlights.
+- Added League milestones and multi-kill tiers, isolated CS2 and Dota event state, and
+  an optional read-only Rocket League Stats API integration. All game testing used fixtures.
+- Added session and match summaries, marker-based reels, ordered sequence edits and
+  original-resolution MP4 exports. Resized exports support the bundled OpenH264 encoder.
+- Added one optional isolated application track alongside game and microphone audio.
+  Export can mix or mute individual identified sources.
+- Added collections and Recently deleted for clips and screenshots. Normal cleanup still
+  applies. Settings writes use config schema 2 and the index upgrades to schema 8.
+  [Back up before upgrading](docs/runbooks/release-checklist.md#rollback-of-a-test-library).
+- Fixed highlights at the first fragment and on shutdown, cross-game markers and
+  timestamps, discarded settings drafts, and reusing a missing recording's filename.
+  Lossless joins now reject incompatible stream clocks before writing.
+
 ## [0.3.0-rc.1]
 
 This local candidate includes the post-0.2.1 changes below. The latest review ran on macOS.

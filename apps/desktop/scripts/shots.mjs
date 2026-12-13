@@ -306,7 +306,7 @@ const RECORDING_STATUS = {
   bytes: 41_943_040,
   span_ms: 12_000,
   dropped: 0,
-  dropped_audio: 0,
+  dropped_audio: 0, dropped_app_audio: 0, app_audio: false, missed_highlights: 0,
   skipped: 320,
   fps: 29.83,
   configured_fps: 30,
@@ -337,7 +337,7 @@ const NEW_CLIP = {
 /** The library, with a recorder running and a clip ready to be taken. */
 const RECORDING_FIXTURE = {
   ...LIST_FIXTURE,
-  recording: RECORDING_STATUS,
+  recording: { ...RECORDING_STATUS, app_audio: true, missed_highlights: 1 },
   clipNow: NEW_CLIP,
 };
 
@@ -411,7 +411,7 @@ const SETTINGS_FIXTURE = {
     bytes: 0,
     span_ms: 0,
     dropped: 0,
-    dropped_audio: 0,
+    dropped_audio: 0, dropped_app_audio: 0, app_audio: false, missed_highlights: 0,
     skipped: 0,
     fps: 0,
     configured_fps: 0,
@@ -531,7 +531,7 @@ function installMockSource(fixture) {
     bytes: 0,
     span_ms: 0,
     dropped: 0,
-    dropped_audio: 0,
+    dropped_audio: 0, dropped_app_audio: 0, app_audio: false, missed_highlights: 0,
     skipped: 0,
     fps: 0,
     configured_fps: 0,
@@ -590,7 +590,7 @@ function installMockSource(fixture) {
     output_size: '',
     mic_enabled: false,
     mic_device: '',
-    output_device: '',
+    output_device: '', application_audio: '',
     save_session: false,
     clip_hotkey: 'Ctrl+F8',
     start_with_system: false,
@@ -691,6 +691,31 @@ function installMockSource(fixture) {
         cached: true,
       };
     },
+    async setClipTrashed(id, trashed) {
+      const row = find(id);
+      if (!row) throw notFound(id);
+      row.trashed_at_ms = trashed ? fixture.trimmedAtMs : null;
+    },
+    async updateCollection(ids, name, add) {
+      for (const id of ids) {
+        const row = find(id);
+        if (!row) throw notFound(id);
+        const names = new Set(row.collections ?? []);
+        if (add) names.add(name);
+        else names.delete(name);
+        row.collections = [...names];
+      }
+    },
+    async assembleSequence(cuts) {
+      globalThis.__lastSequence = cuts;
+      const base = find(cuts[0]?.id);
+      if (!base) throw notFound(cuts[0]?.id);
+      const written = { ...base, id: fixture.nextTrimId++, title: 'Edited sequence',
+        tags: ['sequence'], collections: [], favourite: false,
+        duration_ms: cuts.reduce((total, cut) => total + cut.end_ms - cut.start_ms, 0) };
+      clips.unshift(written);
+      return { ...written };
+    },
     async deleteClip(id) {
       const index = clips.findIndex((c) => c.id === id);
       const [removed] = index >= 0 ? clips.splice(index, 1) : [];
@@ -727,8 +752,13 @@ function installMockSource(fixture) {
       clips.unshift(written);
       return { ...written };
     },
-    async exportClip(id, preset) {
-      if (!['discord', 'vertical', 'gif'].includes(preset)) {
+    async clipAudioLayout(id) {
+      if (!find(id)) throw notFound(id);
+      return fixture.audioLayout ?? 'separate';
+    },
+    async exportClip(id, preset, audio) {
+      globalThis.__lastExport = { id, preset, audio };
+      if (!['original', 'discord', 'vertical', 'gif'].includes(preset)) {
         throw { code: 'invalid_input', message: `${preset} is not an export preset` };
       }
       const source = find(id);
@@ -772,6 +802,15 @@ function installMockSource(fixture) {
     // No fixture game splits into matches; an empty answer is what an untagged session returns.
     async sessionMatches() {
       return [];
+    },
+    async extractHighlights(sessionId, matchIndex, kinds, beforeSecs, afterSecs) {
+      globalThis.__lastReel = { sessionId, matchIndex, kinds, beforeSecs, afterSecs };
+      // The fixture uses disjoint windows and no match filter. Real cuts are tested in Rust.
+      const count = eventsBySession[sessionId].filter((e) => kinds.includes(e.kind)).length;
+      const written = { ...clips[0], id: fixture.nextTrimId++, tags: ['highlights'],
+        path: `${fixture.clipsDir}\\highlights.mp4`, duration_ms: count * (beforeSecs + afterSecs) * 1000 };
+      clips.unshift(written);
+      return { ...written };
     },
     async extractMatch(sessionId, matchIndex) {
       // The fixture has no matches — `sessionMatches` above returns an empty list — so
@@ -1451,7 +1490,7 @@ const states = [
       );
       check(
         this.name,
-        (await page.locator('[data-region=library]').getByText('0 indexed').count()) === 1,
+        (await page.locator('[data-region=library] .view-head').getByText('0 items', { exact: true }).count()) === 1,
         'the library header counts zero',
       );
       await showView(page, 'Sessions');
@@ -1945,11 +1984,18 @@ const states = [
         'Save clip is enabled — the trigger is reachable',
       );
 
+      await page.setViewportSize({ width: 940, height: 600 });
+      check(this.name, await panel.locator('.bar').evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+        'the missed highlight and audio warnings fit beside the controls');
+      await page.setViewportSize({ width: 1280, height: 800 });
+
       // The readout, field by field, against the status the engine published.
       const readout = ((await panel.textContent()) ?? '').replace(/\s+/g, ' ');
       for (const expected of [
         'Stop discards unsaved footage',
         'Saving 1 clip…',
+        'Application audio on',
+        '1 highlight could not be saved',
         '0:12.0 of media',
         '12 (40 MiB)',
         '480',
@@ -2287,6 +2333,8 @@ const states = [
       );
       // Saving the preference alone leaves the recorder idle. Start arms the watcher.
       const recorder = page.locator('[data-region=recorder]');
+      check(this.name, (await recorder.locator('.auto').textContent()).includes('Press Start recording'),
+        'the idle bar explains how to activate the saved watch list');
       await recorder.getByRole('button', { name: 'Start recording' }).click();
       const stop = recorder.getByRole('button', { name: 'Stop watching' });
       await stop.waitFor({ state: 'visible', timeout: 5_000 });
@@ -2461,6 +2509,148 @@ const states = [
       check(this.name, /Clips on disk\s*2/.test(text), 'the count is the clips that are on disk');
       check(this.name, /Missing files\s*9/.test(text), 'and the rows left out are named');
       check(this.name, text.includes('whose file is gone'), 'with what became of them');
+    },
+  },
+  {
+    name: '17-game-profiles',
+    title: 'game capture modes and individual event windows',
+    group: 'profiles',
+    fixture: SETTINGS_FIXTURE,
+    async verify(page) {
+      await showView(page, 'Settings');
+      const section = page.locator('#settings-automatic');
+      await section.getByLabel('Record watched games automatically').check();
+      await section.getByLabel('Capture mode for League of Legends').selectOption('highlights');
+      await section.getByLabel('Save pentakill for League of Legends').check();
+      const lead = section.getByLabel('Seconds before pentakill for League of Legends');
+      await lead.fill('121');
+      const apply = section.getByRole('button', { name: 'Apply automatic recording' });
+      check(this.name, await apply.isDisabled(), 'an invalid pre-roll cannot be saved');
+      await lead.fill('40');
+      await section.getByLabel('Capture mode for Counter-Strike 2').selectOption('full_match');
+      await section.getByLabel('Capture mode for Dota 2').selectOption('manual');
+      await apply.click();
+      await page.locator('.banner.notice').waitFor();
+      const saved = await page.evaluate(() => globalThis.__replayedClipSource.getSettings());
+      check(this.name, saved.watch_games.map((g) => g.capture.mode).join(',') === 'highlights,full_match,manual',
+        'each executable sends its own mode');
+      check(this.name, saved.watch_games[0].capture.events.find((e) => e.kind === 'penta_kill')?.pre_seconds === 40,
+        'the custom pentakill length reaches settings');
+      await page.setViewportSize({ width: 940, height: 600 });
+      await lead.scrollIntoViewIfNeeded();
+      check(this.name, await section.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+        'the profile controls fit the minimum window width');
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await page.getByRole('button', { name: 'Dismiss' }).first().click();
+      await section.locator('.watch').first().evaluate((el) => el.scrollIntoView({block:'start'}));
+    },
+  },
+  {
+    name: '18-highlight-reel',
+    title: 'assemble selected markers from a finished session',
+    group: 'reel',
+    fixture: SESSION_FIXTURE,
+    async verify(page) {
+      await showView(page, 'Sessions');
+      await page.getByRole('button', { name: /Dota 2/ }).click();
+      const builder = page.locator('[data-region=highlight-builder]');
+      const create = builder.getByRole('button', { name: 'Create highlight reel' });
+      await builder.getByRole('button', { name: 'Clear selection' }).click();
+      check(this.name, await create.isDisabled(), 'a reel needs a selected event');
+      await builder.getByLabel('bookmark').check();
+      await builder.getByLabel('Seconds before').fill('12');
+      await create.click();
+      await page.getByText(/Saved highlight reel/).waitFor();
+      const request = await page.evaluate(() => globalThis.__lastReel);
+      check(this.name, request.sessionId === 7 && request.matchIndex === null &&
+        request.kinds.join(',') === 'bookmark' && request.beforeSecs === 12 && request.afterSecs === 5,
+        'only the requested session, markers and times are sent');
+      await builder.scrollIntoViewIfNeeded();
+    },
+  },
+  {
+    name: '19-export-audio',
+    title: 'game-only export with the microphone and secondary application removed',
+    group: 'export-audio',
+    fixture: { ...LIST_FIXTURE, audioLayout: 'game_mic_app' },
+    async verify(page) {
+      await waitForThumbnails(page, 6);
+      await openFirstClip(page);
+      const panel = page.locator('[data-region=clip-export]');
+      await panel.getByLabel('Export audio').selectOption('levels');
+      await panel.getByRole('button', { name: 'Mute microphone' }).click();
+      await panel.getByRole('button', { name: 'Mute application' }).click();
+      await panel.getByRole('button', { name: 'Export MP4' }).click();
+      await page.getByText(/Exported as/).waitFor();
+      const request = await page.evaluate(() => globalThis.__lastExport);
+      check(this.name, request.preset === 'original' && request.audio.game === 100
+        && request.audio.mic === 0 && request.audio.application === 0,
+        'the game-only original-size request reaches the export command');
+      await page.getByRole('button', { name: 'Dismiss' }).first().click();
+      await panel.scrollIntoViewIfNeeded();
+    },
+  },
+  {
+    name: '20-organize',
+    title: 'collections and reversible removal',
+    group: 'organize',
+    fixture: LIST_FIXTURE,
+    async verify(page) {
+      await waitForThumbnails(page, 6);
+      const grid = page.locator('[data-region=clip-grid]');
+      const picks = grid.locator('input.pick');
+      await picks.first().check();
+      await picks.nth(1).check();
+      const collection = page.getByLabel('Collection name');
+      await collection.fill('Tournament finals');
+      await page.getByRole('button', { name: 'Add', exact: true }).click();
+      const scope = page.getByLabel('Library view');
+      await scope.selectOption('collection:Tournament finals');
+      check(this.name, await grid.locator('button.row').count() === 2, 'the collection holds the selection');
+      await grid.getByRole('button', { name: 'More actions' }).first().click();
+      await grid.getByRole('menuitem', { name: 'Move to Recently deleted' }).click();
+      await scope.selectOption('deleted');
+      const restore = grid.getByRole('button', { name: 'Restore' });
+      await restore.waitFor();
+      check(this.name, await grid.locator('button.row').count() === 1, 'only the removed item can be restored');
+      await restore.click();
+      await scope.selectOption('collection:Tournament finals');
+      await grid.locator('button.row').nth(1).waitFor();
+      check(this.name, await grid.locator('button.row').count() === 2, 'the restored item keeps its collection');
+      await page.getByRole('button', { name: 'Dismiss' }).first().click();
+      await picks.first().check();
+      await picks.nth(1).check();
+      await collection.fill('Tournament finals');
+      await page.setViewportSize({ width: 700, height: 600 });
+      check(this.name, await page.locator('.library').evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+        'selection tools wrap in a narrow library');
+      await page.setViewportSize({ width: 1280, height: 800 });
+    },
+  },
+  {
+    name: '21-sequence',
+    title: 'arrange and preview independent cuts of a clip',
+    group: 'sequence',
+    fixture: LIST_FIXTURE,
+    async verify(page) {
+      await waitForThumbnails(page, 6);
+      await page.locator('input.pick').first().check();
+      await page.getByRole('button', { name: 'Edit sequence' }).click();
+      const editor = page.locator('[data-region=sequence-editor]');
+      await editor.getByLabel('Out (seconds)').fill('3');
+      await editor.getByRole('button', { name: 'Duplicate' }).click();
+      await editor.getByLabel('In (seconds)').fill('7');
+      check(this.name, await editor.getByRole('button', { name: 'Save as new clip' }).isDisabled(),
+        'a reversed cut cannot be saved');
+      await editor.getByLabel('Out (seconds)').fill('10');
+      await editor.getByRole('button', { name: 'Move cut up' }).click();
+      check(this.name, await editor.getByLabel('In (seconds)').inputValue() === '7',
+        'the active cut follows a move');
+      if (mediaAvailable) await page.waitForFunction(() => document.querySelector('.sequence video')?.readyState >= 1);
+      await page.setViewportSize({ width: 700, height: 600 });
+      check(this.name, await editor.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+        'the editor fits at 700px');
+      await page.setViewportSize({ width: 1280, height: 800 });
     },
   },
 ];

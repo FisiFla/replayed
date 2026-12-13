@@ -22,9 +22,10 @@
 //! | `EventName` | kind |
 //! |---|---|
 //! | `ChampionKill` | `Kill` / `Death` / `Assist`, by comparing `KillerName` / `VictimName` / `Assisters` against the watched player's names |
-//! | `DragonKill`, `BaronKill`, `HeraldKill`, `TurretKilled` / `FirstBrick`, `InhibKilled` | `Dragon`, `Baron`, `Herald`, `Turret`, `Inhibitor` |
+//! | `DragonKill`, `BaronKill`, `HeraldKill`, `TurretKilled`, `FirstBrick`, `InhibKilled` | `Dragon`, `Baron`, `Herald`, `Turret`, `FirstTurret`, `Inhibitor` |
 //! | `EpicMonsterKill` (by `MonsterType`) | the matching sub-kind, else `Objective` |
-//! | `HordeKill`, `FirstBlood`, `Ace`, `Multikill` | `Objective`, only when the watched player is the one named (killer or assister, `Recipient`, `Acer`, killer) |
+//! | `HordeKill`, `FirstBlood`, `Ace` | `VoidGrub`, `FirstBlood`, `Ace` when the watched player is the killer or assister, `Recipient`, or `Acer`, respectively |
+//! | `Multikill` by the watched player | `DoubleKill` through `PentaKill` for `KillStreak` 2–5, otherwise `Multikill` |
 //! | `GameStart`, `GameEnd` | the state machine above, never the table |
 //! | anything else (`MinionsSpawning`, a future name) | nothing |
 //!
@@ -305,7 +306,8 @@ fn classify(name: &str, entry: &StreamEvent, names: &[&str]) -> Option<EventKind
         "DragonKill" => Some(EventKind::Dragon),
         "BaronKill" => Some(EventKind::Baron),
         "HeraldKill" => Some(EventKind::Herald),
-        "TurretKilled" | "FirstBrick" => Some(EventKind::Turret),
+        "TurretKilled" => Some(EventKind::Turret),
+        "FirstBrick" => Some(EventKind::FirstTurret),
         "InhibKilled" => Some(EventKind::Inhibitor),
         // The client folds the epic monsters into one name on some patches; the monster type says
         // which. An epic monster this build cannot name stays a plain objective.
@@ -313,18 +315,24 @@ fn classify(name: &str, entry: &StreamEvent, names: &[&str]) -> Option<EventKind
         // Personal milestones: an enemy's multikill, the other team's ace and somebody else's first
         // blood are not moments of the user's own screen. Each names its player in a different field.
         "Multikill" => {
-            is_watched(names, entry.killer_name.as_deref()).then_some(EventKind::Objective)
+            is_watched(names, entry.killer_name.as_deref()).then_some(match entry.kill_streak {
+                Some(2) => EventKind::DoubleKill,
+                Some(3) => EventKind::TripleKill,
+                Some(4) => EventKind::QuadraKill,
+                Some(5) => EventKind::PentaKill,
+                _ => EventKind::Multikill,
+            })
         }
         "FirstBlood" => {
-            is_watched(names, entry.recipient.as_deref()).then_some(EventKind::Objective)
+            is_watched(names, entry.recipient.as_deref()).then_some(EventKind::FirstBlood)
         }
-        "Ace" => is_watched(names, entry.acer.as_deref()).then_some(EventKind::Objective),
+        "Ace" => is_watched(names, entry.acer.as_deref()).then_some(EventKind::Ace),
         "HordeKill" => (is_watched(names, entry.killer_name.as_deref())
             || entry
                 .assisters
                 .iter()
                 .any(|a| is_watched(names, Some(a.as_str()))))
-        .then_some(EventKind::Objective),
+        .then_some(EventKind::VoidGrub),
         // The lifecycle is the state machine's business; pacing events are not clip-worthy, and an
         // unknown name is a patch this build has not seen.
         _ => None,
@@ -342,6 +350,8 @@ fn epic_monster_kind(monster_type: Option<&str>) -> EventKind {
         EventKind::Baron
     } else if monster.starts_with("herald") || monster.starts_with("sru_riftherald") {
         EventKind::Herald
+    } else if monster == "horde" {
+        EventKind::VoidGrub
     } else {
         EventKind::Objective
     }
@@ -691,34 +701,84 @@ mod tests {
     }
 
     #[test]
+    fn league_milestones_keep_their_tags_and_payloads_without_replaying_history() {
+        let document = snapshot(include_str!("../../tests/fixtures/lol_milestones.json"));
+        let mut tracker = Tracker::default();
+        tracker.observe(snapshot(SECOND_GAME).as_ref());
+        let events = tracker.observe(document.as_ref());
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.kind.as_tag())
+                .collect::<Vec<_>>(),
+            [
+                "first_blood",
+                "void_grub",
+                "first_turret",
+                "double_kill",
+                "triple_kill",
+                "quadra_kill",
+                "penta_kill",
+                "ace",
+            ]
+        );
+        for event in &events {
+            assert_eq!(event.source, Source::Lol);
+            assert!(
+                event.kind.is_objective(),
+                "the objective mute applies to {}",
+                event.kind
+            );
+            assert!(event.is_highlight());
+        }
+        let penta: Value = serde_json::from_str(payload_of(&events, EventKind::PentaKill)).unwrap();
+        assert_eq!(penta["event"], "Multikill");
+        assert_eq!(penta["event_id"], 9);
+        assert_eq!(penta["kill_streak"], 5);
+        assert_eq!(penta["game_time_s"], 932.5);
+        assert!(tracker.observe(document.as_ref()).is_empty());
+
+        let mut attached = Tracker::default();
+        assert_eq!(
+            kinds(&attached.observe(document.as_ref())),
+            [EventKind::GameStart]
+        );
+        assert!(attached.observe(document.as_ref()).is_empty());
+    }
+
+    #[test]
     fn personal_milestones_are_clipped_only_for_the_watched_player() {
         let me = ["TestPlayer#EUW", "TestPlayer"];
         let entry = |json: &str| -> StreamEvent { serde_json::from_str(json).unwrap() };
-        for (name, mine, theirs) in [
+        for (name, kind, mine, theirs) in [
             (
                 "Multikill",
+                EventKind::TripleKill,
                 r#"{"EventName":"Multikill","KillerName":"TestPlayer","KillStreak":3}"#,
                 r#"{"EventName":"Multikill","KillerName":"EnemyMid","KillStreak":3}"#,
             ),
             (
                 "FirstBlood",
+                EventKind::FirstBlood,
                 r#"{"EventName":"FirstBlood","Recipient":"TestPlayer#EUW"}"#,
                 r#"{"EventName":"FirstBlood","Recipient":"EnemyTop"}"#,
             ),
             (
                 "Ace",
+                EventKind::Ace,
                 r#"{"EventName":"Ace","Acer":"TestPlayer","AcingTeam":"ORDER"}"#,
                 r#"{"EventName":"Ace","Acer":"EnemyAdc","AcingTeam":"CHAOS"}"#,
             ),
             (
                 "HordeKill",
+                EventKind::VoidGrub,
                 r#"{"EventName":"HordeKill","KillerName":"TestPlayer"}"#,
                 r#"{"EventName":"HordeKill","KillerName":"AllyJungle"}"#,
             ),
         ] {
             assert_eq!(
                 classify(name, &entry(mine), &me),
-                Some(EventKind::Objective),
+                Some(kind),
                 "{name} by the watched player"
             );
             assert_eq!(
@@ -731,6 +791,7 @@ mod tests {
                 None,
                 "{name} with no identity cannot be called the user's"
             );
+            assert_eq!(classify(name, &StreamEvent::default(), &me), None);
         }
         // Assisting a horde kill is taking part in it.
         assert_eq!(
@@ -741,8 +802,22 @@ mod tests {
                 ),
                 &me
             ),
-            Some(EventKind::Objective)
+            Some(EventKind::VoidGrub)
         );
+    }
+
+    #[test]
+    fn a_multikill_without_a_known_streak_still_counts_without_guessing_a_tier() {
+        for kill_streak in [None, Some(-1), Some(0), Some(1), Some(6)] {
+            let entry = StreamEvent {
+                killer_name: Some("TestPlayer".into()),
+                kill_streak,
+                ..StreamEvent::default()
+            };
+            let kind = classify("Multikill", &entry, &["TestPlayer"]).unwrap();
+            assert_eq!(kind.as_tag(), "multikill");
+            assert!(kind.is_objective() && kind.is_highlight());
+        }
     }
 
     #[test]
@@ -806,7 +881,7 @@ mod tests {
             ("EpicMonsterKill", EventKind::Objective),
             ("TurretKilled", EventKind::Turret),
             ("InhibKilled", EventKind::Inhibitor),
-            ("FirstBrick", EventKind::Turret),
+            ("FirstBrick", EventKind::FirstTurret),
         ] {
             assert_eq!(
                 classify(name, &StreamEvent::default(), &["me"]),
@@ -820,7 +895,8 @@ mod tests {
             ("Dragon", EventKind::Dragon),
             ("BARON_NASHOR", EventKind::Baron),
             ("SRU_RiftHerald", EventKind::Herald),
-            ("Horde", EventKind::Objective),
+            ("Horde", EventKind::VoidGrub),
+            ("Unknown", EventKind::Objective),
         ] {
             let entry = StreamEvent {
                 monster_type: Some(monster.into()),

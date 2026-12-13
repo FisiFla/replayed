@@ -135,6 +135,29 @@ fn wait_for(
 }
 
 #[test]
+fn a_new_recording_replaces_the_previous_games_clock_and_counters() {
+    let status = SharedStatus::new();
+    status.media_ms.store(91_000, Ordering::Relaxed);
+    status.publish_ring(5, 1_000, 5_000);
+    status.publish_rates(910, 1, 2, 3, 10.0, 100);
+    status.clips.store(4, Ordering::Relaxed);
+    status.missed_highlights.store(2, Ordering::Relaxed);
+
+    status.publish_recording(60, 60, None, 0);
+    assert_eq!(status.media_ms.load(Ordering::Relaxed), 0);
+    assert_eq!(status.span_ms.load(Ordering::Relaxed), 0);
+    assert_eq!(status.frames.load(Ordering::Relaxed), 0);
+    assert_eq!(status.clips.load(Ordering::Relaxed), 0);
+    // Misses count since Start, across all watched games.
+    assert_eq!(status.missed_highlights.load(Ordering::Relaxed), 2);
+
+    // A session with existing footage keeps its media epoch, even across a resize.
+    status.publish_recording(60, 60, None, 2_000);
+    status.publish_encoder(60, 50, None);
+    assert_eq!(status.media_ms.load(Ordering::Relaxed), 2_000);
+}
+
+#[test]
 fn a_recorder_records_produces_a_clip_and_stops_cleanly() {
     let (_tmp, app_data_dir) = application_data_dir("record-clip");
     let cfg = stub_config(&app_data_dir);
@@ -1985,6 +2008,54 @@ fn a_watched_game_starting_and_stopping_drives_a_full_session_and_the_retention_
     assert_eq!(stream_counts(&file, &bin), (1, 1));
 }
 
+#[test]
+fn a_game_that_already_exited_during_shutdown_never_starts_a_recording() {
+    let (_tmp, root) = application_data_dir("queued-presence");
+    let mut cfg = stub_config(&root);
+    cfg.encode.adapt_fps = false;
+    let db = cfg.db_path();
+    let first = WatchedGame::by_process("First", "first.exe");
+    let gone = WatchedGame::by_process("Already gone", "gone.exe");
+    let current = WatchedGame::by_process("Current", "current.exe");
+    let mut opts = options(RecordingMode::ReplayBuffer, false);
+    opts.games.auto_record = true;
+    opts.games.watch = vec![first.clone(), gone.clone(), current.clone()];
+    let (presence, changes) = mpsc::channel();
+    let recorder =
+        Recorder::start_inner(cfg, opts, &|_| unreachable!(), Some((changes, None))).unwrap();
+    let budget = Duration::from_secs(30);
+    presence
+        .send(PresenceChange::Started(first.clone()))
+        .unwrap();
+    wait_for(&recorder, budget, "first game", |s| {
+        s.running && s.span_ms > 0
+    });
+
+    // Keep the first engine alive in the supervisor's join, just as a slow
+    // finalisation would. Every transition below is queued before it returns.
+    let hold = recorder.command_sender(None).unwrap();
+    presence.send(PresenceChange::Stopped(first)).unwrap();
+    wait_for(&recorder, budget, "first game closing", |_| {
+        recorder.commands.lock().unwrap().is_none()
+    });
+    presence
+        .send(PresenceChange::Started(gone.clone()))
+        .unwrap();
+    presence.send(PresenceChange::Stopped(gone)).unwrap();
+    presence.send(PresenceChange::Started(current)).unwrap();
+    drop(hold);
+
+    wait_for(&recorder, budget, "current game", |s| {
+        s.running && s.game.as_deref() == Some("Current") && s.span_ms > 0
+    });
+    recorder.stop().unwrap();
+    let rows = open_clip_index(&db).unwrap().list_sessions().unwrap();
+    assert_eq!(rows.len(), 2, "stale presence opened a recording: {rows:?}");
+    assert!(rows
+        .iter()
+        .all(|row| row.game.as_deref() != Some("Already gone")));
+}
+
 /// A start that fails must not take the recorder's index connection with it.
 ///
 /// The store is the recorder's only connection to the index, and a recording takes it for the
@@ -2412,6 +2483,7 @@ fn a_failed_splice_leaves_no_partial_clip() {
         ClipSource::Stream {
             bytes: vec![0; 64],
             audio_tracks: 0,
+            application: false,
             start_ms: 0,
             duration_ms: 1_000,
         },
@@ -2541,7 +2613,7 @@ fn a_burst_event_is_marked_at_the_moment_it_happened() {
 
 /// An event that arrives while the driver is busy with a clip is marked when it arrived.
 ///
-/// The driver is one thread, and cutting a clip holds it for the post-roll wait and the splice.
+/// The old driver waited for a clip to finish before handling another event.
 /// Events were stamped with the media position only when the thread got back to the channel, so a
 /// kill two seconds into a post-roll was stamped at the end of it: the marker and the chapter named a
 /// moment seconds after the play, and the clip it started could miss the kill altogether.
@@ -2554,7 +2626,7 @@ fn an_event_that_arrives_during_a_clip_is_marked_when_it_arrived() {
     let (_tmp, app_data_dir) = application_data_dir("queued-event");
     let mut cfg = stub_config(&app_data_dir);
     cfg.buffer.pre_seconds = 5;
-    // A post-roll long enough that the driver is held for well over the slack.
+    // The first post-roll lasts well beyond the slack.
     cfg.buffer.post_seconds = 4;
     let db_path = cfg.db_path();
     let recorder = Recorder::start(cfg).expect("the recorder starts");
@@ -2590,11 +2662,11 @@ fn an_event_that_arrives_during_a_clip_is_marked_when_it_arrived() {
             drive(&recorder, sources, &stop, &policy, &on_clip)
         });
         tx.send(kill()).expect("the first kill");
-        // The driver is now in the first clip's post-roll; the second kill waits in the channel.
+        // The second trigger arrives while the first clip is awaiting footage.
         std::thread::sleep(Duration::from_millis(1_000));
         let arrived = recorder.media_now_ms();
         tx.send(kill()).expect("the second kill");
-        // Both clips are cut: the second after the first has been answered.
+        // Both clips are cut independently.
         wait_for(
             &recorder,
             Duration::from_secs(60),
@@ -2678,6 +2750,86 @@ fn a_game_pre_roll_shorter_than_the_burst_wait_still_covers_the_event() {
         (0..=2_500).contains(&(kill_at as i64)),
         "the kill must sit about one second into the clip: {chapters:?}"
     );
+}
+
+#[test]
+fn zero_tail_highlight_includes_the_fragment_containing_the_event() {
+    let (_tmp, root) = application_data_dir("zero-tail");
+    let mut cfg = stub_config(&root);
+    cfg.encode.adapt_fps = false;
+    cfg.buffer.segment_time = 2;
+    let bin = cfg.bin.clone();
+    let recorder =
+        Recorder::start_with_options(cfg, options(RecordingMode::ReplayBuffer, false)).unwrap();
+    let s = wait_for(
+        &recorder,
+        Duration::from_secs(30),
+        "the first frames",
+        |s| s.frames >= 5,
+    );
+    assert_eq!(
+        s.span_ms, 0,
+        "the encoder still has the first fragment open"
+    );
+    let event = GameEvent::bare(replayed_events::Source::Lol, EventKind::Kill);
+    let clip = recorder.clip_now_in(ClipReason::GameEvent(event), ClipWindow::new(1, 0));
+    recorder.stop().unwrap();
+    let clip = clip.expect("zero tail still includes the event");
+    let info = replayed_media::probe::MediaInfo::probe(&bin, &clip.metadata.path).unwrap();
+    assert!(info.duration_ms >= 500 && info.video.is_some());
+}
+
+#[test]
+fn stopping_saves_the_last_highlight_from_an_unfinished_ram_fragment() {
+    check_final_highlight("last-ram-highlight", RecordingMode::ReplayBuffer);
+}
+
+#[test]
+fn stopping_saves_the_last_highlight_from_an_unfinished_session_segment() {
+    check_final_highlight("last-session-highlight", RecordingMode::FullSession);
+}
+
+fn check_final_highlight(name: &str, mode: RecordingMode) {
+    let (_tmp, root) = application_data_dir(name);
+    let mut cfg = stub_config(&root);
+    cfg.encode.adapt_fps = false;
+    cfg.buffer.segment_time = 10;
+    cfg.buffer.post_seconds = 10;
+    let bin = cfg.bin.clone();
+    let recorder = Recorder::start_with_options(cfg, options(mode, false)).unwrap();
+    // Stop during the very first fragment: only flushing the encoder can make
+    // this event's footage available to the splice.
+    wait_for(
+        &recorder,
+        Duration::from_secs(30),
+        "a partial segment",
+        |s| s.frames >= 5,
+    );
+    let kill = GameEvent::bare(replayed_events::Source::Lol, EventKind::Kill);
+    let answer = recorder
+        .request_clip_for(
+            None,
+            ClipReason::GameEvent(kill),
+            ClipWindow::default(),
+            Some(0),
+        )
+        .unwrap();
+    let pending = wait_for(
+        &recorder,
+        Duration::from_secs(5),
+        "the clip's post-roll",
+        |s| s.pending_clips == 1,
+    );
+    assert_eq!(pending.span_ms, 0);
+    recorder.stop().expect("stop flushes and indexes the clip");
+    let clip = answer
+        .try_recv()
+        .unwrap()
+        .expect("the last highlight is saved");
+    assert!(clip.id.is_some(), "stop must index the highlight");
+    let info = replayed_media::probe::MediaInfo::probe(&bin, &clip.metadata.path).unwrap();
+    assert!(info.duration_ms > 0 && info.video.is_some() && info.audio.is_some());
+    assert_eq!(recorder.status().clips, 1);
 }
 
 /// A `stop` must not wait out a clip's post-roll.
@@ -3903,7 +4055,355 @@ fn the_published_microphone_input_is_an_option_not_a_number_with_a_magic_value()
         "nothing is published before a recording"
     );
     for id in [Some(1), Some(0), Some(49_152), None] {
-        status.publish_recording(30, 30, id);
+        status.publish_encoder(30, 30, id);
         assert_eq!(status.mic_port(), id, "published as given");
     }
+}
+
+#[test]
+fn independent_application_audio_survives_the_ring_and_session_writer_with_or_without_a_mic() {
+    use replayed_media::{stream_layout, AudioLayout};
+    for mic in [false, true] {
+        let (_tmp, root) = application_data_dir(if mic { "three-sources" } else { "game-app" });
+        let mut cfg = stub_config(&root);
+        cfg.capture.application_audio = "Chat.exe".into();
+        let bin = cfg.bin.clone();
+        let db = cfg.db_path();
+        let mut opts = options(RecordingMode::ReplayBuffer, mic);
+        opts.save_session = true;
+        let recorder = Recorder::start_with_options(cfg, opts).unwrap();
+        let status = wait_for(
+            &recorder,
+            Duration::from_secs(30),
+            "the separate application audio",
+            |s| s.span_ms >= 2500,
+        );
+        assert!(status.app_audio);
+        assert_eq!(status.mic, mic);
+        assert_eq!(status.dropped_app_audio, 0);
+        let clip = recorder.clip_now().unwrap();
+        recorder.stop().unwrap();
+        let session = open_clip_index(&db)
+            .unwrap()
+            .list_sessions()
+            .unwrap()
+            .remove(0);
+        let session_path = Path::new(session.final_path.as_deref().unwrap());
+        let sources = if mic {
+            AudioLayout::GameMicApp
+        } else {
+            AudioLayout::GameApp
+        };
+        assert_eq!(
+            stream_layout(&bin, session_path)
+                .unwrap()
+                .audio_layout()
+                .unwrap(),
+            sources
+        );
+        assert_eq!(
+            stream_layout(&bin, &clip.metadata.path)
+                .unwrap()
+                .audio_layout()
+                .unwrap(),
+            sources.for_clip()
+        );
+    }
+}
+
+#[test]
+fn full_match_waits_for_the_right_gsi_game_and_keeps_only_the_match() {
+    use crate::event_driver::{act_on_burst, EventsSection, Policy};
+    use replayed_events::process::CaptureProfile;
+    use replayed_events::Source;
+    let (_tmp, root) = application_data_dir("full-match-profile");
+    let cfg = stub_config(&root);
+    let db = cfg.db_path();
+    let mut opts = options(RecordingMode::ReplayBuffer, false);
+    opts.games.auto_record = true;
+    let mut game = WatchedGame::by_process("Renamed", "cs2.exe");
+    game.capture = Some(CaptureProfile {
+        mode: CaptureMode::FullMatch,
+        events: vec![],
+    });
+    opts.games.watch = vec![game.clone()];
+    let (presence, changes) = mpsc::channel();
+    let recorder =
+        Recorder::start_inner(cfg, opts, &|_| unreachable!(), Some((changes, None))).unwrap();
+    let policy = Policy::new(&EventsSection::default(), PRE_SECONDS).unwrap();
+    let (_sender, events) = mpsc::channel();
+    let emit = |name, kind| {
+        let event = GameEvent::new(Source::Gsi, kind, serde_json::json!({"game": name}));
+        assert!(act_on_burst(&recorder, event, &events, &policy)
+            .unwrap()
+            .is_none());
+    };
+    presence
+        .send(PresenceChange::Started(game.clone()))
+        .unwrap();
+    emit("dota2", EventKind::GameStart);
+    emit("cs2", EventKind::GameStart);
+    wait_for(
+        &recorder,
+        Duration::from_secs(30),
+        "a saved CS2 match",
+        |s| s.running && s.saving_session && s.span_ms >= 1500,
+    );
+    emit("dota2", EventKind::Death);
+    emit("cs2", EventKind::Kill);
+    emit("cs2", EventKind::GameEnd);
+    wait_for(
+        &recorder,
+        Duration::from_secs(30),
+        "match end without exiting CS2",
+        |s| !s.running,
+    );
+    assert!(recorder.is_armed());
+    recorder.stop().unwrap();
+    let store = open_clip_index(&db).unwrap();
+    let sessions = store.list_sessions().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].game.as_deref(), Some("Renamed"));
+    assert!(Path::new(sessions[0].final_path.as_deref().unwrap()).is_file());
+    let mut kinds: Vec<_> = store
+        .list_events()
+        .unwrap()
+        .into_iter()
+        .map(|e| e.kind)
+        .collect();
+    kinds.sort();
+    assert_eq!(kinds, ["game_end", "game_start", "kill"]);
+}
+
+#[test]
+fn a_profile_change_cannot_carry_events_into_a_recording_with_the_same_name() {
+    use crate::event_driver::{act_on_burst, EventsSection, Policy};
+    use replayed_events::process::CaptureProfile;
+    use replayed_events::Source;
+    let (_tmp, root) = application_data_dir("manual-full-session");
+    let cfg = stub_config(&root);
+    let db = cfg.db_path();
+    let mut opts = options(RecordingMode::ReplayBuffer, false);
+    opts.games.auto_record = true;
+    let mut manual = WatchedGame::by_process("Renamed", "cs2.exe");
+    let mut full = WatchedGame::by_process("Renamed", "dota2.exe");
+    manual.capture = Some(CaptureProfile {
+        mode: CaptureMode::Manual,
+        events: vec![],
+    });
+    full.capture = Some(CaptureProfile {
+        mode: CaptureMode::FullSession,
+        events: vec![],
+    });
+    opts.games.watch = vec![manual.clone(), full.clone()];
+    let (presence, changes) = mpsc::channel();
+    let recorder =
+        Recorder::start_inner(cfg, opts, &|_| unreachable!(), Some((changes, None))).unwrap();
+    let policy = Policy::new(&EventsSection::default(), PRE_SECONDS).unwrap();
+    let (_sender, events) = mpsc::channel();
+    let emit = |name| {
+        GameEvent::new(
+            Source::Gsi,
+            EventKind::Kill,
+            serde_json::json!({"game": name}),
+        )
+    };
+    presence
+        .send(PresenceChange::Started(manual.clone()))
+        .unwrap();
+    wait_for(
+        &recorder,
+        Duration::from_secs(30),
+        "the manual buffer",
+        |s| s.running && s.span_ms >= 1500,
+    );
+    let prior = recorder
+        .commands
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .watched
+        .clone()
+        .unwrap();
+    assert!(act_on_burst(&recorder, emit("cs2"), &events, &policy)
+        .unwrap()
+        .is_none());
+    presence
+        .send(PresenceChange::Stopped(manual.clone()))
+        .unwrap();
+    presence.send(PresenceChange::Started(full)).unwrap();
+    presence.send(PresenceChange::Stopped(manual)).unwrap();
+    wait_for(
+        &recorder,
+        Duration::from_secs(30),
+        "the other game's recording",
+        |s| s.running && s.saving_session && s.span_ms >= 1500,
+    );
+    assert!(recorder
+        .note_for(Some(&prior), emit("cs2"), Some(0))
+        .is_err());
+    assert!(act_on_burst(&recorder, emit("dota2"), &events, &policy)
+        .unwrap()
+        .is_none());
+    recorder.stop().unwrap();
+    let store = open_clip_index(&db).unwrap();
+    let sessions = store.list_sessions().unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(
+        sessions.iter().filter(|s| s.final_path.is_some()).count(),
+        1
+    );
+    let events = store.list_events().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, "kill");
+    assert!(events[0].clip_id.is_none());
+}
+
+#[test]
+fn highlighted_game_overrides_session_default_and_uses_its_own_clip_window() {
+    use crate::event_driver::{act_on_burst, EventsSection, Policy};
+    use replayed_events::process::{CaptureProfile, HighlightRule};
+    use replayed_events::Source;
+    let (_tmp, root) = application_data_dir("highlights-profile");
+    let cfg = stub_config(&root);
+    let db = cfg.db_path();
+    let mut opts = options(RecordingMode::ReplayBuffer, false);
+    opts.save_session = true;
+    opts.games.auto_record = true;
+    let mut game = WatchedGame::by_live_client_api("League", "League of Legends.exe");
+    game.capture = Some(CaptureProfile {
+        mode: CaptureMode::Highlights,
+        events: vec![HighlightRule {
+            kind: "penta_kill".into(),
+            pre_seconds: 4,
+            post_seconds: 0,
+        }],
+    });
+    opts.games.watch = vec![game.clone()];
+    let (presence, changes) = mpsc::channel();
+    let recorder =
+        Recorder::start_inner(cfg, opts, &|_| unreachable!(), Some((changes, None))).unwrap();
+    presence.send(PresenceChange::Started(game)).unwrap();
+    let recording = wait_for(
+        &recorder,
+        Duration::from_secs(30),
+        "a long enough ring",
+        |s| s.span_ms >= 4500,
+    );
+    assert!(!recording.saving_session);
+    let policy = Policy::new(&EventsSection::default(), PRE_SECONDS).unwrap();
+    let (_sender, events) = mpsc::channel();
+    let emit = |kind| {
+        act_on_burst(
+            &recorder,
+            GameEvent::bare(Source::Lol, kind),
+            &events,
+            &policy,
+        )
+        .unwrap()
+    };
+    assert!(emit(EventKind::Assist).is_none());
+    let clip = emit(EventKind::PentaKill).expect("one selected highlight");
+    assert!(clip.metadata.duration_ms >= 3_900, "{:?}", clip.metadata);
+    recorder.stop().unwrap();
+    let store = open_clip_index(&db).unwrap();
+    assert!(store.list_sessions().unwrap()[0].final_path.is_none());
+    let events = store.list_events().unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(events
+        .iter()
+        .any(|e| e.kind == "assist" && e.clip_id.is_none()));
+    assert!(events
+        .iter()
+        .any(|e| e.kind == "penta_kill" && e.clip_id == clip.id));
+}
+
+/// Hold every reply like a long post-roll. A later one-second pre-roll needs to
+/// reach the engine before the first splice returns, including across sources.
+#[test]
+fn the_next_highlight_does_not_wait_for_the_first_post_roll() {
+    use crate::event_driver::{drive, ClipHook, Coalesce, EventSources, Policy};
+    use replayed_events::Source;
+    let (sender, commands) = mpsc::channel();
+    let recorder = Recorder {
+        commands: Arc::new(Mutex::new(Some(RecordingCommands {
+            sender,
+            watched: None,
+        }))),
+        thread: Mutex::new(None),
+        supervisor: Mutex::new(None),
+        status: Arc::new(SharedStatus::new()),
+        mode: RecordingMode::ReplayBuffer,
+        mic: false,
+        app_audio: false,
+        clip_budget: Duration::from_secs(60),
+    };
+    recorder.status.running.store(true, Ordering::SeqCst);
+    let (tx, events) = mpsc::channel();
+    let sources = EventSources {
+        events,
+        _lol: None,
+        _gsi: None,
+        reports: Vec::new(),
+    };
+    let policy = Policy {
+        coalesce: Coalesce {
+            quiet: Duration::ZERO,
+            max: Duration::ZERO,
+        },
+        muted: vec![],
+        lol: ClipWindow::new(10, 60),
+        gsi: ClipWindow::new(1, 0),
+    };
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let join = scope.spawn(|| {
+            let on_clip: ClipHook = Box::new(|_| panic!("the test does not complete a splice"));
+            drive(&recorder, sources, &stop, &policy, &on_clip)
+        });
+        let (feed, engine) = (tx, commands);
+        let mut outstanding = Vec::new();
+        for index in 0..crate::event_driver::MAX_AUTO_CLIPS {
+            let source = if index % 2 == 0 {
+                Source::Lol
+            } else {
+                Source::Gsi
+            };
+            recorder
+                .status
+                .media_ms
+                .store(10_000 + index as u64, Ordering::Relaxed);
+            feed.send(GameEvent::bare(source, EventKind::Kill)).unwrap();
+            let command = engine
+                .recv_timeout(Duration::from_secs(2))
+                .expect("a new clip must reach the engine before any pending reply");
+            let Command::Clip {
+                window,
+                event_at_ms,
+                reply,
+                ..
+            } = command
+            else {
+                panic!("expected a clip");
+            };
+            assert_eq!(window, policy.window_for(source));
+            assert_eq!(event_at_ms, Some(10_000 + index as u64));
+            outstanding.push(reply);
+        }
+        assert_eq!(recorder.status().missed_highlights, 0);
+        feed.send(GameEvent::bare(Source::Lol, EventKind::Kill))
+            .unwrap();
+        let Command::Note { event, reply, .. } =
+            engine.recv_timeout(Duration::from_secs(2)).unwrap()
+        else {
+            panic!("at capacity, keep the event without starting another splice");
+        };
+        assert_eq!(event.kind, EventKind::Kill);
+        reply.send(Ok(9)).unwrap();
+        assert_eq!(recorder.status().missed_highlights, 1);
+        stop.store(true, Ordering::Release);
+        join.join().unwrap();
+        drop(outstanding);
+    });
 }

@@ -52,7 +52,7 @@ const stats: StorageStats = {
 };
 const settings: SettingsDto = {
   clips_dir: '/c', clips_dir_resolved: '/c', fps: 60, output_size: '1080p', mic_enabled: false,
-  mic_device: '', output_device: '', save_session: false,
+  mic_device: '', output_device: '', application_audio: '', save_session: false,
   auto_record: true, clip_hotkey: 'Ctrl+F8', start_with_system: false, watch_games: [{ name: 'Valorant', exe: 'VALORANT-Win64-Shipping.exe', signal: 'process' }], defaulted: [], config_exists: true,
   config_path: '/cfg/config.toml', bitrate_kbps: 8000, quality: 'balanced', capture_monitor: 0,
   capture_window: '',
@@ -60,7 +60,7 @@ const settings: SettingsDto = {
 /** Running, so that the recorder bar offers to take a clip. */
 const recording: RecordingStatus = {
   saving_session: false, pending_clips: 0,
-  running: true, frames: 0, segments: 0, bytes: 0, span_ms: 0, dropped: 0, dropped_audio: 0,
+  running: true, frames: 0, segments: 0, bytes: 0, span_ms: 0, dropped: 0, dropped_audio: 0, dropped_app_audio: 0, app_audio: false, missed_highlights: 0,
   skipped: 0, fps: 0, configured_fps: 60, effective_fps: 0, drift_ms: 0, clips: 0, error: null,
   watching_games: false, matched_game: null, recorder_mode: 'buffer', mic_enabled: false, ended: null, stalled_for_ms: null,
 };
@@ -202,6 +202,66 @@ describe('the window and the recorder', () => {
     vi.useRealTimers();
   });
 
+  it('keeps screenshots out of the editor and saves a mixed selection to a collection', async () => {
+    const updateCollection = vi.fn(async () => {});
+    const target = mountApp(fakeSource({
+      listClips: async () => [clipA, { ...clipB, kind: 'screenshot' }], updateCollection,
+    }));
+    await settle();
+    const buttons = () => target.querySelector('[data-region="combine-bar"]')?.textContent;
+    const checks = target.querySelectorAll<HTMLInputElement>('input.pick');
+    checks[0]!.click();
+    await tick();
+    expect(buttons()).toContain('Edit sequence');
+    checks[1]!.click();
+    await tick();
+    expect(buttons()).not.toContain('Edit sequence');
+    expect(buttons()).not.toContain('Combine 2 clips');
+    const name = target.querySelector<HTMLInputElement>('[aria-label="Collection name"]')!;
+    name.value = '  Weekend  ';
+    name.dispatchEvent(new Event('input', { bubbles: true }));
+    await tick();
+    target.querySelector<HTMLButtonElement>('[data-region="combine-bar"] button[type=submit]')!.click();
+    await settle();
+    expect(updateCollection).toHaveBeenCalledWith([1, 2], 'Weekend', true);
+    expect(buttons()).toBeUndefined();
+  });
+
+  it('hides removed clips from normal views and restores without permanent deletion', async () => {
+    let rows = [clipA, { ...clipB, collections: ['Weekend'] }];
+    const setClipTrashed = vi.fn(async (id: number, trashed: boolean) => {
+      rows = rows.map((row) => row.id === id ? { ...row, trashed_at_ms: trashed ? 100 : null } : row);
+    });
+    const deleteClip = vi.fn();
+    const target = mountApp(fakeSource({ listClips: async () => rows, setClipTrashed, deleteClip }));
+    await settle();
+    const setView = async (value: string) => {
+      const field = target.querySelector<HTMLSelectElement>('[aria-label="Library view"]')!;
+      field.value = value;
+      field.dispatchEvent(new Event('change', { bubbles: true }));
+      await settle();
+    };
+    const grid = () => target.querySelector('[data-region="clip-grid"]')!.textContent;
+    await setView('collection:Weekend');
+    expect(grid()).toContain('b.mp4');
+    expect(grid()).not.toContain('a.mp4');
+    target.querySelector<HTMLButtonElement>('[aria-label="More actions"]')!.click();
+    await tick();
+    target.querySelector<HTMLButtonElement>('[title="Move to Recently deleted"]')!.click();
+    await settle();
+    expect(setClipTrashed).toHaveBeenCalledWith(2, true);
+    expect(grid()).not.toContain('b.mp4');
+    expect(grid()).toContain('a.mp4');
+    await setView('deleted');
+    expect(grid()).toContain('b.mp4');
+    target.querySelector<HTMLButtonElement>('.restore')!.click();
+    await settle();
+    expect(setClipTrashed).toHaveBeenCalledWith(2, false);
+    expect(deleteClip).not.toHaveBeenCalled();
+    await setView('collection:Weekend');
+    expect(grid()).toContain('b.mp4');
+  });
+
   it('shows whether Stop keeps the full session and tracks clips through post-roll', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     let status = recording;
@@ -221,10 +281,11 @@ describe('the window and the recorder', () => {
     await vi.advanceTimersByTimeAsync(500);
     expect(bar()).toContain('Saving 2 clips');
 
-    status = { ...status, pending_clips: 0, clips: 2 };
+    status = { ...status, pending_clips: 0, clips: 2, missed_highlights: 1 };
     await vi.advanceTimersByTimeAsync(500);
     expect(bar()).not.toContain('Saving 2 clips');
     expect(bar()).toContain('2 clips saved');
+    expect(bar()).toContain('1 highlight could not be saved');
   });
 
   it('can stop an armed watcher before a game starts', async () => {

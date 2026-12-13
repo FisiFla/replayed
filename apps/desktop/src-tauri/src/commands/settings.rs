@@ -37,6 +37,7 @@ pub struct SettingsDto {
     pub mic_device: String,
     /// `[capture] output_device` — an output endpoint id; empty is the Windows default output.
     pub output_device: String,
+    pub application_audio: String,
     /// `[recorder] save_session` — also keep the whole recording as a session file.
     pub save_session: bool,
     /// `[games] auto_record`.
@@ -74,6 +75,7 @@ pub struct SettingsDto {
 /// `exe` is the identity: the watcher compares executable names case-insensitively, so the same
 /// executable twice is one game and the store of the list refuses it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WatchGameDto {
     /// Human name shown in the tray and the panel: "Rainbow Six Siege".
     pub name: String,
@@ -82,6 +84,8 @@ pub struct WatchGameDto {
     /// `"process"` or `"live_client_api"`: how the title is detected. Riot titles that publish
     /// the Live Client Data API are the only ones that can use the second.
     pub signal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<replayed_events::process::CaptureProfile>,
 }
 
 impl From<&replayed_events::process::WatchedGame> for WatchGameDto {
@@ -90,6 +94,7 @@ impl From<&replayed_events::process::WatchedGame> for WatchGameDto {
             name: game.name.clone(),
             exe: game.exe.clone(),
             signal: signal_name(game.signal).to_string(),
+            capture: game.capture.clone(),
         }
     }
 }
@@ -121,6 +126,7 @@ impl TryFrom<&WatchGameDto> for replayed_events::process::WatchedGame {
             name: game.name.trim().to_string(),
             exe: game.exe.trim().to_string(),
             signal,
+            capture: game.capture.clone(),
         })
     }
 }
@@ -134,6 +140,7 @@ pub struct SettingsUpdate {
     pub mic_enabled: Option<bool>,
     pub mic_device: Option<String>,
     pub output_device: Option<String>,
+    pub application_audio: Option<String>,
     pub save_session: Option<bool>,
     pub auto_record: Option<bool>,
     /// `[app] start_with_system`; the writer reports what Windows did with it.
@@ -218,6 +225,7 @@ pub fn read_settings(app_data_dir: &Path, config_path: &Path) -> Result<Settings
         mic_enabled: effective.mic_enabled,
         mic_device: effective.mic_device,
         output_device: effective.output_device,
+        application_audio: effective.application_audio,
         save_session: effective.save_session,
         auto_record: effective.auto_record,
         clip_hotkey: effective.clip_hotkey,
@@ -270,6 +278,9 @@ pub fn update_settings_file(
     }
     if let Some(id) = &update.output_device {
         edits.push(SettingEdit::OutputDevice(id.clone()));
+    }
+    if let Some(exe) = &update.application_audio {
+        edits.push(SettingEdit::ApplicationAudio(exe.clone()));
     }
     if let Some(save) = update.save_session {
         edits.push(SettingEdit::SaveSession(save));
@@ -330,6 +341,9 @@ pub fn update_settings_file(
     }
     if update.output_device.is_some() && after.output_device != before.output_device {
         engine_changed.push("capture.output_device");
+    }
+    if update.application_audio.is_some() && after.application_audio != before.application_audio {
+        engine_changed.push("capture.application_audio");
     }
     if update.save_session.is_some() && after.save_session != before.save_session {
         engine_changed.push("recorder.save_session");
@@ -566,6 +580,7 @@ mod tests {
         assert_eq!(
             keys,
             [
+                "application_audio",
                 "auto_record",
                 "bitrate_kbps",
                 "capture_monitor",
@@ -652,6 +667,53 @@ mod tests {
     }
 
     #[test]
+    fn opting_into_a_process_track_is_validated_against_the_entire_saved_configuration() {
+        let (dir, path) = settings_case();
+        let save = |exe: &str| {
+            update_settings_file(
+                dir.path(),
+                &path,
+                &SettingsUpdate {
+                    application_audio: Some(exe.into()),
+                    ..Default::default()
+                },
+                true,
+            )
+        };
+        for config in [
+            "[audio]\nenabled=false\n",
+            "[capture]\ngame_audio='system'\n",
+        ] {
+            std::fs::write(&path, config).unwrap();
+            assert!(save("Discord.exe").is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), config);
+        }
+        std::fs::write(&path, "# no extra input\n").unwrap();
+        for exe in [
+            "CS2.EXE",
+            "Discord.*",
+            "C:\\Apps\\Discord.exe",
+            ".exe",
+            "Discord",
+        ] {
+            assert!(save(exe).is_err(), "{exe}");
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "# no extra input\n"
+            );
+        }
+        let updated = save("Discord.exe").unwrap();
+        assert!(updated.restart_required);
+        assert_eq!(updated.settings.application_audio, "Discord.exe");
+        assert_eq!(updated.applied, ["capture.application_audio"]);
+        assert_eq!(
+            read_settings(dir.path(), &path).unwrap().application_audio,
+            "Discord.exe"
+        );
+        assert_eq!(save("").unwrap().settings.application_audio, "");
+    }
+
+    #[test]
     fn quality_and_capture_updates_apply_and_need_a_restart_while_recording() {
         let (dir, path) = settings_case();
         std::fs::write(&path, "[encode]\nbitrate_kbps = 20000\n").unwrap();
@@ -708,11 +770,13 @@ mod tests {
                 name: "Rainbow Six Siege".into(),
                 exe: "RainbowSix.exe".into(),
                 signal: "process".into(),
+                capture: None,
             },
             WatchGameDto {
                 name: "League of Legends".into(),
                 exe: "League of Legends.exe".into(),
                 signal: "live_client_api".into(),
+                capture: None,
             },
         ];
         let outcome = update_settings_file(
@@ -735,6 +799,56 @@ mod tests {
     }
 
     #[test]
+    fn capture_profiles_round_trip_under_their_own_watch_in_an_existing_file() {
+        let (dir, path) = settings_case();
+        std::fs::write(&path, "[recorder]\nsave_session = true\n[games]\nauto_record = true\n[events]\n# keep this\ngsi_port = 45671\n").unwrap();
+        let watch: Vec<WatchGameDto> = serde_json::from_value(serde_json::json!([
+            {"name":"My CS","exe":"cs2.exe","signal":"process","capture":{"mode":"manual"}},
+            {"name":"League","exe":"League of Legends.exe","signal":"live_client_api","capture":{
+              "mode":"highlights","events":[
+                {"kind":"penta_kill","pre_seconds":34,"post_seconds":7},
+                {"kind":"dragon","pre_seconds":12,"post_seconds":0}
+              ]
+            }},
+            {"name":"Dota","exe":"dota2.exe","signal":"process"}
+        ]))
+        .unwrap();
+        let update = SettingsUpdate {
+            watch_games: Some(watch.clone()),
+            ..Default::default()
+        };
+        let outcome = update_settings_file(dir.path(), &path, &update, true).unwrap();
+        assert!(outcome.restart_required);
+        assert_eq!(outcome.settings.watch_games, watch);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# keep this"));
+        assert!(text.contains("schema_version = 2"));
+        let loaded = EngineOptionsConfig::load(&path).unwrap();
+        assert_eq!(
+            loaded
+                .games
+                .watch
+                .iter()
+                .map(WatchGameDto::from)
+                .collect::<Vec<_>>(),
+            watch
+        );
+        let mut bad = watch;
+        bad[1].capture.as_mut().unwrap().events[0].post_seconds = 61;
+        assert!(update_settings_file(
+            dir.path(),
+            &path,
+            &SettingsUpdate {
+                watch_games: Some(bad),
+                ..Default::default()
+            },
+            false
+        )
+        .is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    #[test]
     fn a_watch_list_with_an_unknown_signal_is_refused_and_nothing_is_written() {
         let (dir, path) = settings_case();
         std::fs::write(&path, "[games]\nauto_record = true\n").unwrap();
@@ -748,6 +862,7 @@ mod tests {
                     name: "Valorant".into(),
                     exe: "VALORANT-Win64-Shipping.exe".into(),
                     signal: "telepathy".into(),
+                    capture: None,
                 }]),
                 ..Default::default()
             },
@@ -775,6 +890,7 @@ mod tests {
                     name: "Rainbow Six Siege".into(),
                     exe: "RainbowSix.exe".into(),
                     signal: "process".into(),
+                    capture: None,
                 }]),
                 ..Default::default()
             },

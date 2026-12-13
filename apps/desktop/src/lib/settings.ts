@@ -9,6 +9,7 @@
 import { basename } from './clips';
 import type {
   AudioDevice,
+  CaptureProfile,
   SettingsDto,
   SettingsUpdate,
   UpdateSettingsOutcome,
@@ -58,6 +59,7 @@ export function captureUpdate(
     window: string;
     micDevice: string;
     outputDevice: string;
+    applicationAudio: string;
   },
 ): SettingsUpdate {
   const update: SettingsUpdate = {};
@@ -73,6 +75,9 @@ export function captureUpdate(
   if (draft.window.trim() !== saved.capture_window) update.capture_window = draft.window.trim();
   if (draft.micDevice !== saved.mic_device) update.mic_device = draft.micDevice;
   if (draft.outputDevice !== saved.output_device) update.output_device = draft.outputDevice;
+  if (draft.applicationAudio.trim() !== saved.application_audio) {
+    update.application_audio = draft.applicationAudio.trim();
+  }
   return update;
 }
 
@@ -133,8 +138,48 @@ export function watchListProblem(games: WatchGame[]): string | null {
     const key = exe.toLowerCase();
     if (seen.includes(key)) return `${exe} is watched twice.`;
     seen.push(key);
+    const profile = game.capture;
+    if (game.signal === 'live_client_api' && key !== 'league of legends.exe') {
+      return 'Only League of Legends can use the Live Client API.';
+    }
+    if (profile?.mode === 'highlights') {
+      if (profile.events.length === 0) return game.name + ' needs at least one highlight event.';
+      for (const rule of profile.events) {
+        if (!Number.isInteger(rule.pre_seconds) || rule.pre_seconds < 1 || rule.pre_seconds > 120 ||
+            !Number.isInteger(rule.post_seconds) || rule.post_seconds < 0 || rule.post_seconds > 60) {
+          return game.name + ' needs 1–120 whole seconds before each event and 0–60 seconds after.';
+        }
+      }
+    }
   }
   return null;
+}
+
+const shared = ['kill', 'death', 'assist', 'game_end'];
+
+/** Use the executable identity, independent of the label the player gave the watch. */
+export function highlightKinds(game: WatchGame): string[] {
+  switch (basename(game.exe.trim()).toLowerCase()) {
+    case 'league of legends.exe':
+      return [...shared, 'double_kill', 'triple_kill', 'quadra_kill', 'penta_kill', 'multikill',
+        'first_blood', 'ace', 'dragon', 'baron', 'herald', 'void_grub', 'first_turret', 'turret',
+        'inhibitor', 'objective'];
+    case 'rocketleague.exe':
+      return ['goal', 'crossbar_hit', 'game_end'];
+    case 'cs2.exe':
+      return [...shared, 'bomb_planted', 'bomb_defused'];
+    case 'dota2.exe':
+      return [...shared];
+    default:
+      return [];
+  }
+}
+
+function sameProfile(a?: CaptureProfile, b?: CaptureProfile): boolean {
+  if (!a || !b) return a === b;
+  return a.mode === b.mode && a.events.length === b.events.length &&
+    a.events.every((rule) => b.events.some((other) => rule.kind === other.kind &&
+      rule.pre_seconds === other.pre_seconds && rule.post_seconds === other.post_seconds));
 }
 
 /** Whether two lists are the same entries in the same order, as the panel would write them. */
@@ -143,7 +188,8 @@ export function sameWatchList(a: WatchGame[], b: WatchGame[]): boolean {
     a.length === b.length &&
     a.every(
       (game, i) =>
-        game.name === b[i]!.name && game.exe === b[i]!.exe && game.signal === b[i]!.signal,
+        game.name === b[i]!.name && game.exe === b[i]!.exe && game.signal === b[i]!.signal &&
+        sameProfile(game.capture, b[i]!.capture),
     )
   );
 }
@@ -176,8 +222,7 @@ export function automaticUpdate(
  */
 export function automaticWarning(draft: { autoRecord: boolean; saveSession: boolean }): string | null {
   return draft.autoRecord && !draft.saveSession
-    ? 'Automatic recording is on but “Also save the full session” is off: games without ' +
-        'highlights are recorded into clips only, and the match itself is not kept.'
+    ? 'Games using the default mode save clips only. The match itself is not kept.'
     : null;
 }
 

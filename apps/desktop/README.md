@@ -1,16 +1,15 @@
 # replayed — desktop shell (Phase 2)
 
 The review window: a navigation rail over five views — the **library** (clip cards, search
-and filters), **sessions** (markers and per-match segments on a timeline), **storage**, a
+collections and Recently deleted), **sessions** (match review and highlight reels), **storage**, a
 **health** page and **settings** — plus a clip page with a player, a timeline scrubber and
-lossless trim. Tauri v2 shell + Svelte 5 frontend, per the architecture section of the [top-level README](../../README.md).
+lossless trim, sequence editing and export audio controls. Tauri v2 shell + Svelte 5 frontend, per the architecture section of the [top-level README](../../README.md).
 
 The window is **dark-mode only**: it reads the same SQLite index the recorder writes, plays
 clips through Tauri's asset protocol, and shells out to ffmpeg for trims and thumbnails.
-Its only network traffic is **loopback**, and it is the game's own: the app now runs the
-game-event sources in-process, opening a TLS connection to `127.0.0.1:2999` for Riot's
-Live Client API and binding a `127.0.0.1` listener for Valve's Game State Integration.
-Nothing reaches beyond the machine.
+Game traffic stays on loopback. The shell reads Riot's Live Client API, accepts Valve
+Game State Integration posts and can opt into Rocket League's Stats API. A user-initiated
+update check or installation contacts GitHub. See the [security policy](../../SECURITY.md).
 
 ## Layout
 
@@ -84,7 +83,11 @@ with **no Tauri runtime and no window**.
 | `copy_clip_to_clipboard(id)`, `reveal_clip(id)`, `drag_clip_out(id)` | the clip's path | Copy, reveal in Explorer, and drag the file out of the window. |
 | `trim_clip(id, start_ms, end_ms)` | `replayed_media::edit::trim_lossless` | A **stream copy** (`-c copy`), never a re-encode. Writes `<name>.trim-<start>-<end>.<ext>` beside the original, probes the result and indexes it. |
 | `thumbnail(id, at_ms)` | `replayed_media::edit::thumbnail` | One JPEG in the thumbnails cache, reused on the next request. |
-| `delete_clip(id)` | `Store::delete_clip_returning_path` | Row first, then the file (spec §8.2). Reports an orphan rather than hiding a failed unlink. |
+| `set_clip_trashed(id, trashed)`, `update_collection(ids, name, add)` | `Store` | Update library metadata for clips and screenshots without moving files. |
+| `delete_clip(id)` | `Store::delete_trashed_clip_returning_path` | Permanent deletion requires the item to be in Recently deleted. Reports a failed unlink. |
+| `assemble_sequence(cuts)` | `commands::sequence` | An ordered list of cuts, including repeated sources. Each is validated against the file and aligned to a preceding keyframe. |
+| `clip_audio_layout(id)`, `export_clip(id, preset, audio)` | `replayed_media::export` | Validate track identities again before mixing. Exports write a separate file beside the original. |
+| `extract_highlights(...)` | `commands::sessions::highlights` | Merge overlapping event windows in a session or match and write a new indexed clip. |
 | `list_sessions()`, `session_detail(id)`, `session_events(id)`, `session_matches(id)` | `Store` | The sessions view: the list, the detail, the markers and the per-match segments. |
 | `extract_clip(...)`, `extract_match(...)` | the media crate | Cut a clip out of a finished session, or out of one match in it. |
 | `set_session_favourite(id, favourite)`, `delete_session(id)` | `Store` | |
@@ -205,7 +208,8 @@ files reach the webview through the asset protocol instead.
 
 - **No capture, no window enumeration, no input synthesis.** The capture crates exist and
   the recorder drives them; this shell never touches WGC or WASAPI.
-- **No re-encode path.** The only export is `trim_lossless`.
+- **No effects editor.** Trim, sequence, reel and original-resolution export copy video.
+  Size changes and GIF export re-encode video. Audio mixing can encode a new audio track.
 - **No cleanup action in the UI.** The cleanup pass belongs to the recorder, which runs it
   at startup and on a timer. The storage panel reports the verdict and says who acts on it.
 - **A strict CSP is set.** `app.security.csp` in `tauri.conf.json` is `default-src 'self'`
@@ -219,13 +223,6 @@ files reach the webview through the asset protocol instead.
   unsigned by Authenticode. The updater still needs a signed end-to-end Windows run. Read
   [`../../docs/packaging.md`](../../docs/packaging.md) before treating any of
   this as shippable.
-
-Two things that used to be on this list and are not any more, recorded rather than deleted:
-the **game-event markers on the timeline** (the Phase 4 integrations shipped, the app runs
-the event sources in-process, and the sessions view plots the markers and the per-match
-segments), and the **network access** (there was none while the shell only read the index;
-it now opens a loopback TLS connection to Riot's Live Client API and binds a loopback GSI
-listener, and nothing else).
 
 ## Verification status
 

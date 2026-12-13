@@ -4,10 +4,11 @@
    * card per match with its length, markers and (League) end-of-game scoreboard.
    * Extracting a match is the same lossless cut as extracting a range.
    */
-  import { markerColor } from '../markers';
+  import MarkerCounts from './MarkerCounts.svelte';
   import {
     canExtractMatch,
     kda,
+    localScore,
     matchCaveat,
     matchLength,
     matchSpan,
@@ -45,9 +46,11 @@
 
     {#each matches as m (m.index)}
       {@const caveat = matchCaveat(m)}
-      <article class="match">
+      {@const player = localScore(m.scoreboard)}
+      {@const teams = scoreboardByTeam(m.scoreboard)}
+      <article class="match" data-region="match-summary">
         <header>
-          <strong>{matchTitle(m)}</strong>
+          <strong>{matchTitle(m)}{m.map ? ` · ${m.map}` : ''}</strong>
           <span class="muted mono">
             {formatPrecise(m.start_ms)}–{formatPrecise(m.end_ms)} ({matchLength(m)})
           </span>
@@ -60,29 +63,36 @@
           </button>
         </header>
         {#if caveat !== null}<p class="muted caveat">{caveat}</p>{/if}
-        <div class="dots">
-          {#each m.events as e (e.id)}
-            <span class="dot" style:background={markerColor(e.kind)} title="{e.kind} · {formatPrecise(e.offset_ms)}"></span>
-          {/each}
-        </div>
-        {#if m.scoreboard.length > 0}
-          <table class="score">
-            <caption class="muted">End-of-game scoreboard</caption>
-            <thead><tr><th>Player</th><th>Champion</th><th>K/D/A</th><th>CS</th></tr></thead>
-            {#each scoreboardByTeam(m.scoreboard) as group (group.team)}
-              <tbody>
-                <tr class="team"><th colspan="4">{group.team === '' ? 'Unassigned' : group.team}</th></tr>
-                {#each group.rows as r, i (i)}
-                  <tr class:local={r.is_local}>
-                    <td>{r.name ?? '—'}</td>
-                    <td>{r.champion ?? '—'}</td>
-                    <td class="mono">{kda(r)}</td>
-                    <td class="mono">{r.cs}</td>
-                  </tr>
-                {/each}
-              </tbody>
-            {/each}
-          </table>
+        {#if player}
+          <p class="player num" data-region="local-score">
+            <strong>You{player.champion ? ` · ${player.champion}` : ''}</strong>
+            <span><strong>{kda(player)}</strong> K/D/A</span>
+            {#if Number.isSafeInteger(player.cs) && player.cs >= 0}
+              <span><strong>{player.cs}</strong> CS</span>
+            {/if}
+          </p>
+        {/if}
+        <MarkerCounts events={m.events} />
+        {#if teams.length > 0}
+          <details>
+            <summary>Full scoreboard</summary>
+            <table class="score" aria-label="End-of-game scoreboard">
+              <thead><tr><th>Player</th><th>Champion</th><th>K/D/A</th><th>CS</th></tr></thead>
+              {#each teams as group (group.team)}
+                <tbody>
+                  <tr class="team"><th colspan="4">{group.team === '' ? 'Unassigned' : group.team}</th></tr>
+                  {#each group.rows as r, i (i)}
+                    <tr class:local={r.is_local === true}>
+                      <td>{r.name ?? '—'}</td>
+                      <td>{r.champion ?? '—'}</td>
+                      <td class="mono">{kda(r)}</td>
+                      <td class="mono">{r.cs ?? '—'}</td>
+                    </tr>
+                  {/each}
+                </tbody>
+              {/each}
+            </table>
+          </details>
         {/if}
       </article>
     {/each}
@@ -120,6 +130,7 @@
     box-shadow: 0 0 0 1px var(--bg);
   }
   .match {
+    overflow-wrap: anywhere;
     background: var(--surface-2);
     border: 1px solid var(--border);
     border-radius: var(--r-lg);
@@ -141,15 +152,20 @@
     margin: 0;
     font: var(--t-small);
   }
-  .dots {
+  .player {
     display: flex;
     flex-wrap: wrap;
-    gap: 4px;
+    gap: var(--s-1) var(--s-4);
+    font: var(--t-small);
+    color: var(--text-muted);
   }
-  .dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
+  .player strong {
+    color: var(--text);
+  }
+  summary {
+    font: var(--t-small);
+    cursor: pointer;
+    padding-block: var(--s-1);
   }
   .score {
     font: var(--t-small);
@@ -161,10 +177,6 @@
     text-align: left;
     padding: 3px var(--s-3) 3px 0;
   }
-  .score caption {
-    text-align: left;
-    padding-bottom: var(--s-1);
-  }
   .score .team th {
     color: var(--text-muted);
     font: var(--t-micro);
@@ -172,6 +184,6 @@
   }
   .score .local td {
     font-weight: 600;
-    color: var(--accent);
+    background: var(--accent-soft);
   }
 </style>

@@ -7,12 +7,13 @@
    * scrubbing works. There is no streaming code in this application and there must not be.
    */
   import Icon from './Icon.svelte';
+  import ClipExport from './ClipExport.svelte';
   import Timeline from './Timeline.svelte';
-  import { EXPORT_PRESETS, parseTagInput } from '../clips';
+  import { parseTagInput } from '../clips';
   import type { ClipView } from '../clips';
   import { formatDateTime } from '../time';
   import { fullRange, rangeLabel, rangeLengthLabel, validateRange } from '../trim';
-  import type { TrimRange } from '../types';
+  import type { ClipAudioLayout, ExportAudioMix, TrimRange } from '../types';
 
   interface Props {
     clip: ClipView;
@@ -24,8 +25,8 @@
     onTags: (tags: string[]) => void;
     onCopy: () => void;
     onReveal: () => void;
-    /** Re-encode this clip with an export preset (`discord`, `vertical`, `gif`). */
-    onExport: (preset: string) => void;
+    onAudioLayout: (id: number) => Promise<ClipAudioLayout>;
+    onExport: (preset: string, audio?: ExportAudioMix) => void;
   }
 
   let {
@@ -37,6 +38,7 @@
     onTags,
     onCopy,
     onReveal,
+    onAudioLayout,
     onExport,
   }: Props = $props();
 
@@ -201,38 +203,15 @@
         {/if}
 
         <p class="lossless">
-          <strong>Lossless.</strong> The selection is cut with an ffmpeg stream copy
-          (<code>-c copy</code>), so nothing is re-encoded — but the cut can only land where the
-          stream allows, and the file can differ by a fraction of a second from the selection.
-          It is written next to the original as
-          <code>{clip.name.replace(/\.[^.]+$/, '')}.trim-START-END.&lt;ext&gt;</code>; the
-          original is never modified.
+          <strong>Lossless trim.</strong> Replayed keeps the original and saves a new clip.
+          The file can include frames from the preceding keyframe. Check the result before sharing.
         </p>
       </section>
 
-      <section class="panel trim">
-        <div class="trim-head">
-          <h2>Export</h2>
-          <div class="selection">
-            <span class="muted">a re-encode, written beside the clip</span>
-          </div>
-        </div>
-
-        <div class="actions">
-          {#each EXPORT_PRESETS as preset (preset.value)}
-            <button type="button" disabled={busy} onclick={() => onExport(preset.value)}>
-              {preset.label}
-            </button>
-          {/each}
-        </div>
-
-        <p class="lossless">
-          <strong>Re-encoded, on purpose.</strong> Unlike a trim, an export has to decode and
-          encode: that is how the frame gets smaller, vertical or animated. The file is written
-          next to the clip and is <em>not</em> added to the library — it is made to be uploaded,
-          not to be another copy under the storage cap. The original is never modified.
-        </p>
-      </section>
+      <!-- Keep an in-flight audio probe and the user's mix local to this clip. -->
+      {#key clip.id}
+        <ClipExport clipId={clip.id} {busy} {onAudioLayout} {onExport} />
+      {/key}
       {/if}
     </div>
 
@@ -511,7 +490,6 @@
     color: var(--text);
     background: var(--surface-2);
     border: 1px solid var(--border);
-    border-left: 3px solid var(--accent-strong);
     border-radius: var(--r-sm);
     padding: var(--s-2) var(--s-3);
   }

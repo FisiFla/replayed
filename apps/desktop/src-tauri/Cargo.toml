@@ -58,6 +58,8 @@ tauri-plugin-notification = "2"
 tauri-plugin-updater = "2"
 drag = "2.1.1"
 fs4 = { version = "1.1", features = ["sync"] }
+# Isolate intermediate cuts when assembling a session highlight reel.
+tempfile = "3"
 
 # The Windows version for the diagnostics report. `RtlGetVersion` is the only call that does not
 # lie about it: `GetVersionEx` reports 6.2 to an application with no manifest.
@@ -74,8 +76,6 @@ windows = { version = "0.62", features = [
 tauri-build = { version = "2", features = [] }
 
 [dev-dependencies]
-# The command tests use real temporary stores and real temporary files.
-tempfile = "3"
 # The minisign verification the updater plugin performs, as a direct dependency so the
 # test can drive it: the plugin's own copy of the check is not public API. The test
 # proves the *shape* of the check — a good artifact verifies, a tampered one does not —

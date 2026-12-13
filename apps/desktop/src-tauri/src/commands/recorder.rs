@@ -76,6 +76,7 @@ pub struct RecordingStatusDto {
     pub clips: u64,
     /// Includes both post-roll and the write to disk.
     pub pending_clips: u64,
+    pub missed_highlights: u64,
     /// Whether a full session file is being saved alongside any clips.
     pub saving_session: bool,
     /// Why the engine stopped, when it stopped for a failure rather than a `stop`.
@@ -90,6 +91,8 @@ pub struct RecordingStatusDto {
     pub recorder_mode: String,
     /// Whether this recording carries a microphone track (`[mic] enabled`).
     pub mic_enabled: bool,
+    pub app_audio: bool,
+    pub dropped_app_audio: u64,
     /// Why the recording ended on its own without failing (the captured window was closed, or a
     /// resize this mode cannot follow). Kept apart from `error` so the window does not report a
     /// fault that did not happen.
@@ -115,12 +118,15 @@ impl From<RecorderStatus> for RecordingStatusDto {
             drift_ms: status.drift_ms,
             clips: status.clips,
             pending_clips: status.pending_clips,
+            missed_highlights: status.missed_highlights,
             saving_session: status.saving_session,
             error: status.error,
             watching_games: status.watching_games,
             matched_game: status.game,
             recorder_mode: status.mode.as_str().to_string(),
             mic_enabled: status.mic,
+            app_audio: status.app_audio,
+            dropped_app_audio: status.dropped_app_audio,
             ended: status.ended,
             stalled_for_ms: status.stalled_for_ms,
         }
@@ -295,7 +301,7 @@ impl RecorderHost {
         self.events
             .lock()
             .ok()
-            .and_then(|slot| slot.as_ref().map(|d| d.reports().to_vec()))
+            .and_then(|slot| slot.as_ref().map(|d| d.reports()))
             .unwrap_or_default()
     }
 
@@ -548,27 +554,31 @@ impl RecorderHost {
             })?;
         let status = RecordingStatusDto::from(recorder.status());
         let recorder = Arc::new(recorder);
-        // A swap, not a hold: the data is a pointer, so a poisoned guard is still a usable one.
-        *self.current.lock().unwrap_or_else(|err| err.into_inner()) = Some(Arc::clone(&recorder));
-
-        // Best effort, like everywhere the events are started: a taken port or a missing League install
-        // is a warning, never a reason to refuse to record.
+        // A profile may require a running source. Publish the handle only after
+        // the driver starts so a failed start cannot leave an invisible watcher.
         if let Some(policy) = policy {
-            match EventDriver::spawn(recorder, &self.app_data_dir, &engine.events, policy, {
-                let hook = Arc::clone(&self.clip_hook);
-                Box::new(move |clip| Self::announce(&hook, &RecordedClipDto::from_clip(clip)))
-            }) {
-                Ok(driver) => {
-                    // The live bindings, taken before the driver moves: the port the
-                    // listener bound is the port the game's cfg has to name, and an
-                    // installed cfg that names an older one is rewritten here.
-                    let bindings = driver.gsi_bindings();
-                    *self.events.lock().unwrap_or_else(|err| err.into_inner()) = Some(driver);
-                    self.refresh_installed_gsi(&bindings);
-                }
-                Err(err) => tracing::warn!("the game-event sources could not start: {err:#}"),
-            }
+            let driver = EventDriver::spawn(
+                Arc::clone(&recorder),
+                &self.app_data_dir,
+                &engine.events,
+                &engine.games,
+                policy,
+                {
+                    let hook = Arc::clone(&self.clip_hook);
+                    Box::new(move |clip| Self::announce(&hook, &RecordedClipDto::from_clip(clip)))
+                },
+            )
+            .map_err(|err| {
+                CommandError::new(
+                    ErrorCode::Recording,
+                    format!("could not start the game-event sources: {err:#}"),
+                )
+            })?;
+            let bindings = driver.gsi_bindings();
+            *self.events.lock().unwrap_or_else(|err| err.into_inner()) = Some(driver);
+            self.refresh_installed_gsi(&bindings);
         }
+        *self.current.lock().unwrap_or_else(|err| err.into_inner()) = Some(recorder);
         Ok(status)
     }
 
@@ -1611,11 +1621,13 @@ mod tests {
         assert_eq!(
             keys,
             [
+                "app_audio",
                 "bytes",
                 "clips",
                 "configured_fps",
                 "drift_ms",
                 "dropped",
+                "dropped_app_audio",
                 "dropped_audio",
                 "effective_fps",
                 "ended",
@@ -1624,6 +1636,7 @@ mod tests {
                 "frames",
                 "matched_game",
                 "mic_enabled",
+                "missed_highlights",
                 "pending_clips",
                 "recorder_mode",
                 "running",
@@ -1675,6 +1688,7 @@ mod tests {
             mode: replayed_recorder::RecordingMode::FullSession,
             saving_session: true,
             pending_clips: 2,
+            missed_highlights: 1,
             mic: true,
             ..RecorderStatus::stopped()
         };
@@ -1686,6 +1700,7 @@ mod tests {
         assert_eq!(dto.recorder_mode, "session");
         assert!(dto.saving_session);
         assert_eq!(dto.pending_clips, 2);
+        assert_eq!(dto.missed_highlights, 1);
         assert!(dto.mic_enabled);
 
         let idle = RecordingStatusDto::from(RecorderStatus::stopped());

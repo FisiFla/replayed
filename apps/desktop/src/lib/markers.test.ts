@@ -27,6 +27,17 @@ function event(offset_ms: number, kind: string): SessionEvent {
 }
 
 describe('the marker vocabulary', () => {
+  it('labels League milestones and treats inherited property names as unknown', () => {
+    for (const tag of ['double_kill', 'triple_kill', 'quadra_kill', 'penta_kill', 'multikill',
+      'first_blood', 'ace', 'void_grub', 'first_turret']) {
+      expect(isKnownKind(tag), tag).toBe(true);
+      expect(markerLabel(tag)).not.toContain('_');
+    }
+    expect(markerLabel('penta_kill')).toBe('pentakill');
+    expect(markerLabel('constructor')).toBe('constructor');
+    expect(markerColor('__proto__')).toBe(NEUTRAL_MARKER_COLOR);
+  });
+
   it('gives a known tag its own colour', () => {
     expect(markerColor('kill')).not.toBe(NEUTRAL_MARKER_COLOR);
     expect(markerColor('bookmark')).toBe('var(--accent)');

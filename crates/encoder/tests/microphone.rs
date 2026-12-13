@@ -1,4 +1,4 @@
-//! Two audio tracks in one MP4: the game/system audio and the microphone.
+//! Independent audio tracks in one MP4: game/system, microphone and application audio.
 //!
 //! The risk is a second input that is declared but mixed up: a wrong `-map` or a folded-in input
 //! still yields two audio streams and is still wrong. So the sources feed far-apart tones (200 Hz
@@ -14,7 +14,7 @@
 use replayed_capture::stub::{StubCapture, StubConfig};
 use replayed_capture::{AudioBuffer, AudioFormat, CaptureBackend};
 use replayed_encoder::{
-    EncodeConfig, Encoder, FfmpegEncoder, MicAudioSpec, SampleFormat, VideoCodec,
+    EncodeConfig, EncodeOutput, Encoder, FfmpegEncoder, MicAudioSpec, SampleFormat, VideoCodec,
 };
 use replayed_media::{FfmpegBinaries, MediaInfo};
 use std::path::{Path, PathBuf};
@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 /// The game and microphone tones, five octaves apart so [`band_energy_db`] separates them by tens of dB.
 const GAME_TONE_HZ: f64 = 200.0;
 const MIC_TONE_HZ: f64 = 6_000.0;
+const APP_TONE_HZ: f64 = 3_000.0;
 
 /// Width of the band measured around a tone. The other tone must sit 20 dB below the track's own,
 /// far above the AAC noise floor and far below what a five-octave gap gives.
@@ -98,15 +99,20 @@ fn feed_for(
     video: &mut StubCapture,
     game: &mut Tone,
     mut mic: Option<&mut Tone>,
+    mut app: Option<&mut Tone>,
     feed: Duration,
+    keyframe: Option<&[u8]>,
 ) {
     let started = Instant::now();
     let mut next_block_at = started;
     while started.elapsed() < feed {
-        if let Some(frame) = video
+        if let Some(mut frame) = video
             .next_frame(Duration::from_millis(5))
             .expect("next frame")
         {
+            if let Some(bytes) = keyframe {
+                frame.data = bytes.to_vec();
+            }
             encoder.submit_video(frame).expect("submit video");
         }
         let now = Instant::now();
@@ -118,6 +124,11 @@ fn feed_for(
                 encoder
                     .submit_mic_audio(tone.block())
                     .expect("submit microphone audio");
+            }
+            if let Some(tone) = app.as_deref_mut() {
+                encoder
+                    .submit_app_audio(tone.block())
+                    .expect("submit application audio");
             }
             next_block_at += Duration::from_millis(10);
         }
@@ -157,7 +168,15 @@ fn the_microphone_lands_as_a_second_tagged_track_carrying_its_own_tone() {
     video.start().expect("start the capture stub");
     let mut game = Tone::new(GAME_TONE_HZ);
     let mut mic = Tone::new(MIC_TONE_HZ);
-    feed_for(&mut encoder, &mut video, &mut game, Some(&mut mic), FEED);
+    feed_for(
+        &mut encoder,
+        &mut video,
+        &mut game,
+        Some(&mut mic),
+        None,
+        FEED,
+        None,
+    );
     encoder.finish().expect("flush encoder");
 
     assert_eq!(
@@ -328,7 +347,15 @@ fn without_a_microphone_the_segment_still_carries_exactly_one_audio_track() {
     });
     video.start().expect("start the capture stub");
     let mut game = Tone::new(GAME_TONE_HZ);
-    feed_for(&mut encoder, &mut video, &mut game, None, FEED_WITHOUT_MIC);
+    feed_for(
+        &mut encoder,
+        &mut video,
+        &mut game,
+        None,
+        None,
+        FEED_WITHOUT_MIC,
+        None,
+    );
     encoder.finish().expect("flush encoder");
 
     let segments = segments_in(dir.path());
@@ -364,6 +391,166 @@ fn without_a_microphone_the_segment_still_carries_exactly_one_audio_track() {
         ["video", "audio"],
         "the video is the first track and the game audio the only other one: {streams:#?}"
     );
+}
+
+/// A pre-encoded IDR frame for exercising the same mux path as the hardware encoder.
+/// No texture or GPU is involved. Windows uses the raw path to avoid opening a real MFT.
+#[cfg(not(windows))]
+fn keyframe(bin: &FfmpegBinaries) -> Vec<u8> {
+    let result = Command::new(&bin.ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=64x48:r=30",
+            "-frames:v",
+            "1",
+            "-c:v",
+            "libx264",
+            "-g",
+            "1",
+            "-f",
+            "h264",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success() && !result.stdout.is_empty());
+    result.stdout
+}
+
+#[test]
+fn application_audio_is_last_and_isolated_with_or_without_a_microphone() {
+    use std::io::Read;
+    let _slot = wall_clock_slot();
+    let bin = FfmpegBinaries::discover(None).unwrap();
+    for mic_enabled in [false, true] {
+        for output in [EncodeOutput::Segmented, EncodeOutput::FragmentedStream] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = EncodeConfig::for_tests_software(
+                VideoCodec::H264,
+                WIDTH,
+                HEIGHT,
+                FPS,
+                dir.path().to_owned(),
+                SEGMENT_MS,
+            );
+            cfg.app_audio = true;
+            cfg.mic_audio = mic_enabled.then(MicAudioSpec::default);
+            cfg.output = output;
+            #[cfg(not(windows))]
+            let encoded = (cfg.output == EncodeOutput::FragmentedStream).then(|| {
+                cfg.video = replayed_encoder::VideoInput::EncodedBitstream;
+                keyframe(&bin)
+            });
+            #[cfg(windows)]
+            let encoded: Option<Vec<u8>> = None;
+            let mut encoder = FfmpegEncoder::spawn(&bin, &cfg).unwrap();
+            assert_eq!(encoder.mic_port().is_some(), mic_enabled);
+            let reader = encoder.take_output_stream().map(|mut stdout| {
+                std::thread::spawn(move || {
+                    let mut data = Vec::new();
+                    stdout.read_to_end(&mut data).unwrap();
+                    data
+                })
+            });
+            let mut video = StubCapture::new(StubConfig {
+                width: WIDTH,
+                height: HEIGHT,
+                fps: FPS,
+            });
+            video.start().unwrap();
+            let mut mic = mic_enabled.then(|| Tone::new(MIC_TONE_HZ));
+            feed_for(
+                &mut encoder,
+                &mut video,
+                &mut Tone::new(GAME_TONE_HZ),
+                mic.as_mut(),
+                Some(&mut Tone::new(APP_TONE_HZ)),
+                FEED_WITHOUT_MIC,
+                encoded.as_deref(),
+            );
+            encoder.finish().unwrap();
+            assert_eq!(encoder.dropped_app_audio_blocks(), 0);
+            assert_eq!(encoder.dropped_audio_blocks(), 0);
+            assert_eq!(encoder.dropped_mic_audio_blocks(), 0);
+            if let Some(reader) = reader {
+                std::fs::write(dir.path().join("stream.mp4"), reader.join().unwrap()).unwrap();
+            }
+            let files = segments_in(dir.path());
+            let path = &files[0];
+            let streams = streams_of(&probe_json(&bin, path));
+            let mut expected = vec![("Game Audio", GAME_TONE_HZ)];
+            if mic_enabled {
+                expected.push(("Microphone", MIC_TONE_HZ));
+            }
+            expected.push(("Application", APP_TONE_HZ));
+            assert_eq!(streams.len(), 1 + expected.len(), "{streams:?}");
+            assert_eq!(streams[0].codec_type, "video");
+            for (index, &(label, hz)) in expected.iter().enumerate() {
+                let stream = &streams[index + 1];
+                assert_eq!(stream.codec_type, "audio");
+                assert_eq!(stream.title.as_deref(), Some(label));
+                assert_eq!(stream.handler.as_deref(), Some(label));
+                let own = band_energy_db(&bin, path, index, hz);
+                assert!(own > AUDIBLE_DB, "{label}: {own} dB");
+                for &(_, other) in &expected {
+                    if hz != other {
+                        let leak = band_energy_db(&bin, path, index, other);
+                        assert!(
+                            own - leak > SEPARATION_DB,
+                            "{label} at {hz}Hz: {own} dB, {leak} dB at {other}Hz"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn application_audio_is_explicit_and_requires_its_declared_pcm_format() {
+    let bin = FfmpegBinaries::discover(None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = EncodeConfig::for_tests_software(
+        VideoCodec::H264,
+        WIDTH,
+        HEIGHT,
+        FPS,
+        dir.path().to_owned(),
+        SEGMENT_MS,
+    );
+    assert!(!cfg.app_audio);
+    let block = Tone::new(APP_TONE_HZ).block();
+    let mut without = FfmpegEncoder::spawn(&bin, &cfg).unwrap();
+    assert!(without
+        .submit_app_audio(block.clone())
+        .unwrap_err()
+        .to_string()
+        .contains("app_audio"));
+    drop(without);
+    cfg.app_audio = true;
+    cfg.game_audio = false;
+    assert!(FfmpegEncoder::spawn(&bin, &cfg)
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("game_audio"));
+    cfg.game_audio = true;
+    let mut encoder = FfmpegEncoder::spawn(&bin, &cfg).unwrap();
+    let mut invalid = block.clone();
+    invalid.format.sample_rate = 44_100;
+    assert!(encoder.submit_app_audio(invalid).is_err());
+    let mut invalid = block.clone();
+    invalid.format.channels = 1;
+    assert!(encoder.submit_app_audio(invalid).is_err());
+    let mut invalid = block.clone();
+    invalid.data.pop();
+    assert!(encoder.submit_app_audio(invalid).is_err());
+    encoder.submit_app_audio(block).unwrap();
+    assert_eq!(encoder.dropped_app_audio_blocks(), 0);
 }
 
 /// Every way a microphone block can be refused, refused out loud.
@@ -454,6 +641,7 @@ struct ProbedStream {
     codec_type: String,
     /// The stream's title, which tells the two audio tracks apart (see [`track_title`]).
     title: Option<String>,
+    handler: Option<String>,
     /// `stream.duration` in whole milliseconds, when ffprobe reports one.
     duration_ms: Option<u64>,
 }
@@ -498,6 +686,7 @@ fn streams_of(json: &str) -> Vec<ProbedStream> {
         .map(|object| ProbedStream {
             codec_type: string_field(object, "codec_type").unwrap_or_default(),
             title: track_title(object),
+            handler: string_field(object, "handler_name"),
             duration_ms: string_field(object, "duration")
                 .and_then(|s| s.parse::<f64>().ok())
                 .map(|s| (s * 1000.0).round() as u64),

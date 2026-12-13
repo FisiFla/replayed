@@ -32,11 +32,19 @@ loopback — **with one exception, the update check, described below**.
   or a running clock) for League to count as open. A `200` with `null`, `{}` or a body that
   is not JSON is not "a game"
   (`crates/events/src/process.rs::LiveClientPresence`, `serves_a_game`);
+- the **Rocket League Stats API** is opt-in. The reader connects to the numeric IPv4
+  address `127.0.0.1:49123` only after finding `RocketLeague.exe` in the process snapshot.
+  Before reading, it matches the reversed connection tuple in the Windows TCP table against
+  that PID, then checks the image name again. An unavailable or ambiguous owner closes the
+  connection. This checks ownership, not the authenticity of a local executable. A local
+  process using the same name can impersonate the game. The reader sends no payload,
+  accepts bounded JSON objects, and retains no player identity in emitted events. Enabling
+  the game's own socket can allow other clients to send commands. Replayed never enables it.
 - the **audio transport to ffmpeg** — a link the encoder listens on and the ffmpeg child
   dials, and the encoder uses a connection only if the operating system says its peer **is
   the child it spawned**. Loopback is not enough: another program on the machine that dials
   freshly opened loopback ports would otherwise win the race, become the audio input and be
-  fed the game's and the microphone's PCM. On Windows the link is loopback TCP and the owner
+  fed PCM from the game, microphone or selected application. On Windows the link is loopback TCP and the owner
   of the client end of the accepted connection is read from the system TCP table
   (`GetExtendedTcpTable`, the table `netstat -o` prints) and compared with the child's process
   id; that is a read of a system-wide table, not an open of any process. Elsewhere it is a Unix
@@ -44,10 +52,9 @@ loopback — **with one exception, the update check, described below**.
   connecting process (`SO_PEERCRED` on Linux, `LOCAL_PEERPID` on macOS). A peer that is not the
   child is dropped and the wait carries on to its deadline; a peer whose owner cannot be
   determined is refused the same way. **There is no fallback to an unauthenticated link**
-  (`crates/encoder/src/audio_link.rs`).
+  (`crates/encoder/src/audio_link.rs` and `crates/loopback/src/lib.rs`).
 
-The tree's outbound sockets (the files that call `TcpStream::connect`) are exactly five, and
-that list is pinned by a test:
+The tree has six files containing `TcpStream::connect`, including tests. The exact list is enforced by
 `crates/events/tests/no_egress.rs::only_the_loopback_modules_talk_to_a_socket_at_all`. The
 audio link only *accepts* a connection, so it is not on that list; it is on the capability
 check's exemption list below, with its reason. The

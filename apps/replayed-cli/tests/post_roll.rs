@@ -102,6 +102,7 @@ impl Fixture {
                 pre_ms: PRE_MS,
                 post_ms: POST_MS,
                 encoder: "libx264".to_string(),
+                application: false,
                 session_part: None,
             },
         )

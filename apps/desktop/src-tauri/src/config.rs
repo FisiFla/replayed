@@ -34,9 +34,9 @@
 //! rather than mirrored by hand; that is a bigger change than this module has needed.
 
 use crate::commands::{CommandError, EncoderSettings, ErrorCode};
-use replayed_events::process::{
-    default_watch, validate_watch_list, GamesSection, Signal, WatchedGame,
-};
+#[cfg(test)]
+use replayed_events::process::Signal;
+use replayed_events::process::{default_watch, validate_watch_list, GamesSection, WatchedGame};
 use replayed_recorder::config::{
     BufferSection, CaptureSection, EncodeSection, MicSection, RecorderSection, StorageSection,
 };
@@ -436,27 +436,40 @@ impl EngineOptionsConfig {
             games: GamesSection,
             #[serde(default)]
             events: EventsSection,
+            #[serde(default)]
+            capture: CaptureSection,
+            #[serde(default)]
+            audio: AudioSection,
         }
-        let config = config_schema::parse::<File>(text)
-            .map(|f| Self {
-                recorder: f.recorder,
-                mic: f.mic,
-                games: f.games,
-                events: f.events,
-            })
+        let file = config_schema::parse::<File>(text)
             .map_err(|err| {
                 CommandError::new(
                     ErrorCode::InvalidInput,
                     format!(
-                        "the config file's [recorder], [mic], [games] or [events] section could not be read: \
+                        "the config file's [recorder], [mic], [capture], [audio], [games] or [events] section could not be read: \
                          {err}"
                     ),
                 )
             })?;
+        file.capture
+            .validate_application_audio(file.audio.enabled.unwrap_or(true), &file.games.watch)
+            .map_err(|e| CommandError::new(ErrorCode::InvalidInput, format!("{e:#}")))?;
+        let config = Self {
+            recorder: file.recorder,
+            mic: file.mic,
+            games: file.games,
+            events: file.events,
+        };
         // The GSI port is the one key in these sections the CLI bounds, so the desktop bounds it
         // too: a cfg that points the game at port 80 would have the game talk to whatever else
         // is listening there.
         validate_gsi_port(config.events.gsi_port)?;
+        config
+            .events
+            .validate_profiles(&config.games)
+            .map_err(|e| {
+                CommandError::new(ErrorCode::InvalidInput, format!("games.watch: {e:#}"))
+            })?;
         Ok(config)
     }
 
@@ -524,6 +537,8 @@ pub enum SettingEdit {
     MicDevice(String),
     /// `[capture] output_device`: an output endpoint id. Empty is the Windows default output.
     OutputDevice(String),
+    /// A process image name, or empty for no additional track.
+    ApplicationAudio(String),
     /// `[recorder] save_session`: also keep the whole recording as a session file.
     SaveSession(bool),
     /// `[games] auto_record`.
@@ -601,6 +616,7 @@ impl SettingEdit {
             SettingEdit::MicEnabled(_) => "mic.enabled",
             SettingEdit::MicDevice(_) => "mic.device",
             SettingEdit::OutputDevice(_) => "capture.output_device",
+            SettingEdit::ApplicationAudio(_) => "capture.application_audio",
             SettingEdit::SaveSession(_) => "recorder.save_session",
             SettingEdit::AutoRecord(_) => "games.auto_record",
             SettingEdit::WatchGames(_) => "games.watch",
@@ -640,6 +656,7 @@ pub struct EffectiveSettings {
     pub mic_device: String,
     /// `[capture] output_device`; empty is the Windows default output.
     pub output_device: String,
+    pub application_audio: String,
     /// `[recorder] save_session`.
     pub save_session: bool,
     pub auto_record: bool,
@@ -686,7 +703,8 @@ fn mistyped(key: &'static str) -> CommandError {
                 | "encode.preset"
                 | "capture.window"
                 | "mic.device"
-                | "capture.output_device" => "string",
+                | "capture.output_device"
+                | "capture.application_audio" => "string",
                 "encode.fps" | "encode.bitrate_kbps" | "audio.bitrate_kbps" | "capture.monitor" =>
                     "integer",
                 "mic.enabled"
@@ -892,7 +910,7 @@ fn validate_edit(edit: &SettingEdit) -> Result<(), CommandError> {
                 ),
             )
         }),
-        SettingEdit::CaptureMonitor(_) => Ok(()),
+        SettingEdit::CaptureMonitor(_) | SettingEdit::ApplicationAudio(_) => Ok(()),
         SettingEdit::MicDevice(id) | SettingEdit::OutputDevice(id) => {
             if id.contains(['\n', '\r']) {
                 Err(CommandError::new(
@@ -1148,6 +1166,13 @@ pub fn read_effective_settings(path: &Path) -> Result<EffectiveSettings, Command
             String::new()
         }
     };
+    let application_audio = get_str(
+        &doc,
+        "capture",
+        "application_audio",
+        "capture.application_audio",
+    )?
+    .unwrap_or_default();
     let output_device = match get_str(&doc, "capture", "output_device", "capture.output_device")? {
         Some(id) => id,
         None => {
@@ -1194,6 +1219,7 @@ pub fn read_effective_settings(path: &Path) -> Result<EffectiveSettings, Command
         mic_enabled,
         mic_device,
         output_device,
+        application_audio,
         save_session,
         auto_record,
         bitrate_kbps,
@@ -1222,32 +1248,23 @@ fn read_watch(doc: &toml_edit::DocumentMut) -> Result<Vec<WatchedGame>, CommandE
     };
     // `[[games.watch]]` is an array of tables, which `as_array` does not see; a `watch = "..."`
     // string is a mistype either way.
-    let tables = watch
-        .as_array_of_tables()
-        .ok_or_else(|| mistyped("games.watch"))?;
-    tables
-        .iter()
-        .map(|entry| {
-            let name = entry
-                .get("name")
-                .and_then(toml_edit::Item::as_str)
-                .map(str::to_string)
-                .ok_or_else(|| mistyped("games.watch"))?;
-            let exe = entry
-                .get("exe")
-                .and_then(toml_edit::Item::as_str)
-                .map(str::to_string)
-                .ok_or_else(|| mistyped("games.watch"))?;
-            let signal = match entry.get("signal") {
-                None => Signal::Process,
-                Some(item) => {
-                    let text = item.as_str().ok_or_else(|| mistyped("games.watch"))?;
-                    Signal::parse(text).ok_or_else(|| mistyped("games.watch"))?
-                }
-            };
-            Ok(WatchedGame { name, exe, signal })
-        })
-        .collect()
+    if !watch.is_array_of_tables() {
+        return Err(mistyped("games.watch"));
+    }
+    #[derive(Deserialize)]
+    struct File {
+        games: GamesSection,
+    }
+    let file: File = toml::from_str(&doc.to_string()).map_err(|e| {
+        CommandError::new(ErrorCode::InvalidInput, format!("invalid games.watch: {e}"))
+    })?;
+    validate_watch_list(&file.games.watch).map_err(|e| {
+        CommandError::new(
+            ErrorCode::InvalidInput,
+            format!("invalid games.watch: {e:#}"),
+        )
+    })?;
+    Ok(file.games.watch)
 }
 
 /// The lock that serialises the settings file's read-modify-write.
@@ -1323,17 +1340,35 @@ fn write_watch_games(
         games.remove("watch");
         return Ok(());
     }
+    // Parsed tables carry absolute positions in the document they came from.
+    // Reusing those positions here can attach a profile to a different watch.
+    use toml_edit::visit_mut::{self, VisitMut};
+    struct Rebase;
+    impl VisitMut for Rebase {
+        fn visit_table_mut(&mut self, table: &mut toml_edit::Table) {
+            table.set_position(None);
+            visit_mut::visit_table_mut(self, table);
+        }
+    }
     let mut tables = toml_edit::ArrayOfTables::new();
     for game in watch {
-        let mut table = toml_edit::Table::new();
-        table["name"] = toml_edit::value(game.name.clone());
-        table["exe"] = toml_edit::value(game.exe.clone());
-        // Written even when it is the default, so a file states what it means: a reader that does
-        // not know the default (a person) sees the signal rather than having to infer it.
-        table["signal"] = toml_edit::value(match game.signal {
-            Signal::Process => "process",
-            Signal::LiveClientApi => "live_client_api",
-        });
+        // Round-trip this entry only, including any nested per-event window tables.
+        let text = toml::to_string(game).map_err(|e| {
+            CommandError::new(
+                ErrorCode::InvalidInput,
+                format!("could not write games.watch: {e}"),
+            )
+        })?;
+        let mut table = text
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|e| {
+                CommandError::new(
+                    ErrorCode::InvalidInput,
+                    format!("could not write games.watch: {e}"),
+                )
+            })?
+            .into_table();
+        Rebase.visit_table_mut(&mut table);
         tables.push(table);
     }
     games["watch"] = toml_edit::Item::ArrayOfTables(tables);
@@ -1402,6 +1437,7 @@ pub(crate) fn write_settings_locked(
             SettingEdit::MicEnabled(_) => ("mic", "enabled", "mic"),
             SettingEdit::MicDevice(_) => ("mic", "device", "mic"),
             SettingEdit::OutputDevice(_) => ("capture", "output_device", "capture"),
+            SettingEdit::ApplicationAudio(_) => ("capture", "application_audio", "capture"),
             SettingEdit::SaveSession(_) => ("recorder", "save_session", "recorder"),
             SettingEdit::AutoRecord(_) => ("games", "auto_record", "games"),
             SettingEdit::StartWithSystem(_) => ("app", "start_with_system", "app"),
@@ -1437,9 +1473,9 @@ pub(crate) fn write_settings_locked(
             SettingEdit::Fps(fps) => toml_edit::value(*fps as i64),
             SettingEdit::OutputSize(size) => toml_edit::value(size.clone()),
             SettingEdit::MicEnabled(enabled) => toml_edit::value(*enabled),
-            SettingEdit::MicDevice(id) | SettingEdit::OutputDevice(id) => {
-                toml_edit::value(id.clone())
-            }
+            SettingEdit::MicDevice(id)
+            | SettingEdit::OutputDevice(id)
+            | SettingEdit::ApplicationAudio(id) => toml_edit::value(id.clone()),
             SettingEdit::SaveSession(save) => toml_edit::value(*save),
             SettingEdit::AutoRecord(auto) => toml_edit::value(*auto),
             SettingEdit::StartWithSystem(enabled) => toml_edit::value(*enabled),
@@ -1470,6 +1506,28 @@ pub(crate) fn write_settings_locked(
             SettingEdit::AudioBitrate(kbps) => toml_edit::value(*kbps as i64),
         };
         doc[table_key][value_key] = value;
+    }
+
+    if edits.iter().any(|e| {
+        matches!(
+            e,
+            SettingEdit::WatchGames(_)
+                | SettingEdit::AutoRecord(_)
+                | SettingEdit::ApplicationAudio(_)
+        )
+    }) {
+        // Check the final combination, including any source disabled outside the panel.
+        let saved = EngineOptionsConfig::from_toml(&doc.to_string())?;
+        for edit in edits {
+            if let SettingEdit::WatchGames(watch) = edit {
+                if !watch.is_empty() && *watch != saved.games.watch {
+                    return Err(CommandError::new(
+                        ErrorCode::InvalidInput,
+                        "Capture settings did not round-trip. No changes were saved.",
+                    ));
+                }
+            }
+        }
     }
 
     // A uniquely-named temp beside the target, written, flushed to disk, then renamed over it:
@@ -3171,6 +3229,7 @@ mod tests {
                 name: "Dota 2".into(),
                 exe: "dota2.exe".into(),
                 signal: Signal::Process,
+                capture: None,
             }],
             "the file's one entry is read with its executable and signal"
         );
@@ -3521,11 +3580,13 @@ mod tests {
                 name: "Rainbow Six Siege".into(),
                 exe: "RainbowSix.exe".into(),
                 signal: Signal::Process,
+                capture: None,
             },
             WatchedGame {
                 name: "League of Legends".into(),
                 exe: "League of Legends.exe".into(),
                 signal: Signal::LiveClientApi,
+                capture: None,
             },
         ];
 
@@ -3619,7 +3680,7 @@ mod tests {
         write_settings(&path, &[SettingEdit::MicEnabled(true)]).unwrap();
 
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("schema_version = 1"), "stamped: {text}");
+        assert!(text.contains("schema_version = 2"), "stamped: {text}");
         assert!(
             text.contains("# mine"),
             "a hand-written comment survives: {text}"
@@ -3635,7 +3696,7 @@ mod tests {
     /// carried.
     #[test]
     fn a_file_is_migrated_before_it_is_stamped() {
-        // A stand-in for the v1 -> v2 step, so the rule is pinned while `MIGRATIONS` is empty.
+        // A migration that renames a key to exercise the edit path.
         fn v1_to_v2(table: &mut toml::Table) {
             let old = table.remove("old_name").unwrap();
             table.insert("new_name".into(), old);
@@ -3689,7 +3750,7 @@ mod tests {
         write_settings(&path, &[SettingEdit::Fps(30)]).unwrap();
 
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("schema_version = 1"), "{text}");
+        assert!(text.contains("schema_version = 2"), "{text}");
         assert!(text.contains("fps = 30"), "{text}");
         assert!(text.contains("max_total_bytes = 1"), "and the rest: {text}");
     }

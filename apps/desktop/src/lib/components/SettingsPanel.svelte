@@ -28,9 +28,11 @@
     deviceOptions,
     monitorIndex,
     normaliseChord,
+    sameWatchList,
     watchListProblem,
   } from '../settings';
   import { tauriIpc, type ClipSource } from '../ipc';
+  import GameProfile from './GameProfile.svelte';
   import EncoderPanel from './EncoderPanel.svelte';
   import UpdaterPanel from './UpdaterPanel.svelte';
 
@@ -86,7 +88,7 @@
     { label: '960 × 540', value: '960x540' },
   ];
 
-  /** The drafts behind the three Apply buttons, reseeded whenever a fresh read lands. */
+  /** Each Apply button saves only its own drafts. */
   let clipsDir = $state('');
   let fpsText = $state('60');
   let outputSize = $state('');
@@ -100,6 +102,7 @@
   let windowTitle = $state('');
   let micDevice = $state('');
   let outputDevice = $state('');
+  let applicationAudio = $state('');
   /** The watch list draft: the entries the panel would write. */
   let watchGames = $state<WatchGame[]>([]);
   /** The add-an-entry fields; cleared after each add. */
@@ -107,22 +110,31 @@
   let newName = $state('');
   let newSignal = $state('process');
 
+  // Every save reloads all settings, including saves from the encoder panel.
+  // Only resync a draft when its saved value changed. Compare watch contents
+  // because each IPC read supplies fresh objects, even for an unchanged list.
+  let previousSettings: SettingsDto | null = null;
   $effect(() => {
+    const previous = previousSettings;
+    previousSettings = settings;
     if (settings === null) return;
-    clipsDir = settings.clips_dir;
-    fpsText = String(settings.fps);
-    outputSize = settings.output_size;
-    micEnabled = settings.mic_enabled;
-    saveSession = settings.save_session;
-    autoRecord = settings.auto_record;
-    startWithSystem = settings.start_with_system;
-    clipHotkey = settings.clip_hotkey;
-    quality = settings.quality;
-    monitorText = String(settings.capture_monitor);
-    windowTitle = settings.capture_window;
-    micDevice = settings.mic_device;
-    outputDevice = settings.output_device;
-    watchGames = settings.watch_games.map((game) => ({ ...game }));
+    if (previous?.clips_dir !== settings.clips_dir) clipsDir = settings.clips_dir;
+    if (previous?.fps !== settings.fps) fpsText = String(settings.fps);
+    if (previous?.output_size !== settings.output_size) outputSize = settings.output_size;
+    if (previous?.mic_enabled !== settings.mic_enabled) micEnabled = settings.mic_enabled;
+    if (previous?.save_session !== settings.save_session) saveSession = settings.save_session;
+    if (previous?.auto_record !== settings.auto_record) autoRecord = settings.auto_record;
+    if (previous?.start_with_system !== settings.start_with_system) startWithSystem = settings.start_with_system;
+    if (previous?.clip_hotkey !== settings.clip_hotkey) clipHotkey = settings.clip_hotkey;
+    if (previous?.quality !== settings.quality) quality = settings.quality;
+    if (previous?.capture_monitor !== settings.capture_monitor) monitorText = String(settings.capture_monitor);
+    if (previous?.capture_window !== settings.capture_window) windowTitle = settings.capture_window;
+    if (previous?.mic_device !== settings.mic_device) micDevice = settings.mic_device;
+    if (previous?.output_device !== settings.output_device) outputDevice = settings.output_device;
+    if (previous?.application_audio !== settings.application_audio) applicationAudio = settings.application_audio;
+    if (!previous || !sameWatchList(previous.watch_games, settings.watch_games)) {
+      watchGames = settings.watch_games.map((game) => ({ ...game }));
+    }
   });
 
   const micOptions = $derived(deviceOptions(audioDevices.inputs, micDevice));
@@ -131,11 +143,15 @@
   const fps = $derived(/^\d+$/.test(fpsText.trim()) ? Number(fpsText.trim()) : null);
   const fpsValid = $derived(fps !== null && fps >= 1 && fps <= 240);
   const monitor = $derived(monitorIndex(monitorText));
+  const appExe = $derived(applicationAudio.trim());
+  const invalidApp = $derived(appExe !== '' &&
+    (appExe.length > 255 || !/^[^\\/:*?"<>|]+\.exe$/i.test(appExe)));
   const recorderActive = $derived(recording !== null && (recording.running || recording.watching_games));
   /** The watch list's own validity, stated as the sentence to fix (or `null`). */
   const watchProblem = $derived(watchListProblem(watchGames));
   /** Automatic recording on, nothing kept: the parity-tier half the user would otherwise miss. */
-  const automaticNote = $derived(automaticWarning({ autoRecord, saveSession }));
+  const automaticNote = $derived(watchGames.some((g) => !g.capture)
+    ? automaticWarning({ autoRecord, saveSession }) : null);
   /** What is wrong with the typed chord, or `null`. The backend parses it again on the way in. */
   const hotkeyProblem = $derived(chordProblem(clipHotkey));
   /** The chord this process holds, for "what is in force now" beside the draft. */
@@ -170,7 +186,7 @@
 
   function applyCapture() {
     if (!fpsValid || fps === null) return;
-    if (monitor === null || settings === null) return;
+    if (monitor === null || settings === null || invalidApp) return;
     onApply(
       captureUpdate(settings, {
         fps,
@@ -181,6 +197,7 @@
         window: windowTitle,
         micDevice,
         outputDevice,
+        applicationAudio,
       }),
     );
   }
@@ -492,7 +509,7 @@
             value={outputDevice}
             onchange={(event) => (outputDevice = event.currentTarget.value)}
             onfocus={onRefreshAudioDevices}
-            disabled={busy}
+            disabled={busy || appExe !== ''}
           >
             {#each outputOptions as option (option.value)}
               <option value={option.value}>{option.label}</option>
@@ -500,15 +517,30 @@
           </select>
         </label>
       </div>
-      <p class="muted footnote">
-        Desktop audio is the output whose sound is recorded when the whole desktop is captured. A
-        game's own audio is captured from the game itself, whichever device it plays on. A chosen
-        device that is unplugged at start refuses the recording.
+      <div class="row">
+        <label class="field">
+          <span>Separate application audio</span>
+          <input type="text" placeholder="Discord.exe (optional)" bind:value={applicationAudio}
+            aria-describedby="application-help" aria-invalid={invalidApp} disabled={busy} />
+        </label>
+      </div>
+      <p class="muted footnote" id="application-help">
+        {#if appExe === ''}
+          Enter an executable name to record that app and its child processes on a separate track.
+          Leave blank to keep this off. The desktop device applies only to whole-desktop audio.
+        {:else}
+          Every recording will include this app. Clips include it in the playback mix.
+          Windows process loopback isolates the game and app. Missing sources are silent.
+          Clear the field to turn this off.
+        {/if}
       </p>
+      {#if invalidApp}
+        <p class="invalid">Enter a single .exe file name without a path.</p>
+      {/if}
       {#if recorderActive}
         <p class="muted footnote">Stop recording or watching and start again to apply changes.</p>
       {/if}
-      <button type="button" onclick={applyCapture} disabled={busy || !fpsValid || monitor === null}>
+      <button type="button" onclick={applyCapture} disabled={busy || !fpsValid || monitor === null || invalidApp}>
         Apply capture
       </button>
     </div>
@@ -521,13 +553,9 @@
 
     <div class="group" id="settings-automatic">
       <h3>Automatic recording</h3>
-      <!-- One feature, two tiers. The paragraph is the whole mental model: which games clip
-           themselves, which ones get the session, and that both use the same single encode. -->
       <p class="muted">
-        <strong>Games with highlights</strong> (League of Legends, CS2, Dota 2) get a clip
-        automatically for each kill, round and win. <strong>Every other watched game</strong> gets
-        its whole session recorded automatically, and clips on the clip hotkey — a Fortnite or R6
-        match is one file when you quit the game. Nothing is injected or read from a game.
+        Choose a capture mode for each game. Turn on automatic recording, apply your changes,
+        then press Start recording to watch for games.
       </p>
       <label class="check">
         <input
@@ -548,9 +576,8 @@
         <span>Also save the full session {#if isDefault('recorder.save_session')}<span class="muted">(default)</span>{/if}</span>
       </label>
       <p class="muted footnote">
-        Writes the whole recording to a session file while the replay buffer keeps serving clips,
-        from the same encode. Needs disk space; if the disk cannot keep up, the session file ends
-        early and clips are unaffected.
+        This default also applies to recordings started with automatic recording off.
+        Saving a session uses disk space. Explicit game modes override this switch while watching.
       </p>
       {#if automaticNote !== null}
         <p class="warn-note">{automaticNote}</p>
@@ -558,31 +585,19 @@
 
       <h4>Watched games</h4>
       <p class="muted footnote">
-        Matched by executable file name only — the same snapshot Task Manager takes, with nothing
-        opened, read or injected. The executable identifies the game, so each may appear once.
+        Default mode saves highlights for League, CS2 and Dota 2 when events are available.
+        All titles support hotkey clips. For Rocket League events, add RocketLeague.exe by process name and choose a mode.
       </p>
       <ul class="watch">
-        <!-- Not keyed by executable: a draft can hold the same one twice for a moment (adding
-             the exact name already listed), and a keyed each throws on a duplicate key before
-             the "watched twice" message below can say what is wrong. The rows hold no state of
-             their own, so position is all the identity they need. -->
         {#each watchGames as game, index}
           <li>
-            <span class="watch-name">{game.name}</span>
-            <span class="mono muted">{game.exe}</span>
-            {#if game.signal === 'live_client_api'}
-              <span class="badge" title="Detected through Riot's Live Client Data API">Live Client API</span>
-            {/if}
-            <button
-              type="button"
-              class="icon"
-              aria-label={`Stop watching ${game.name}`}
-              title="Remove this game from the watch list"
-              onclick={() => removeWatchGame(index)}
-              disabled={busy}
-            >
-              ×
-            </button>
+            {#key game.exe}
+              <GameProfile
+                {game} {busy}
+                onChange={(updated) => (watchGames[index] = updated)}
+                onRemove={() => removeWatchGame(index)}
+              />
+            {/key}
           </li>
         {/each}
       </ul>
@@ -842,51 +857,9 @@
   }
 
   .watch li {
-    display: flex;
-    align-items: center;
-    gap: var(--s-2);
-    padding: 4px 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--r-sm);
-    background: var(--surface-1);
     min-width: 0;
-  }
-
-  .watch-name {
-    font: var(--t-small);
-    color: var(--text);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .watch .mono {
-    font: 400 12px/1.4 var(--font-mono);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .watch .badge {
-    flex: none;
-    padding: 1px 6px;
-    border: 1px solid var(--border-strong);
-    border-radius: var(--r-full);
-    color: var(--text-muted);
-    font: var(--t-small);
-    letter-spacing: 0.02em;
-  }
-
-  .watch button {
-    margin-left: auto;
-    flex: none;
-    font-size: 16px;
-    line-height: 1;
-  }
-
-  .watch button:hover:not(:disabled) {
-    color: var(--danger-soft);
-    border-color: var(--danger);
+    padding: var(--s-2) 0;
+    border-bottom: 1px solid var(--border);
   }
 
   .footnote {

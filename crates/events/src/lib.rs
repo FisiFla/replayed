@@ -4,6 +4,7 @@
 //! * [`hotkey`]: the global `RegisterHotKey` listener, which needs no game.
 //! * [`lol`]: the League of Legends Live Client Data poller.
 //! * [`gsi`]: the CS2 / Dota 2 Game State Integration listener.
+//! * [`rocket_league`]: the read-only, opt-in Rocket League Stats API client.
 //! * [`process`]: is a watched game running? A process-list snapshot for titles that publish
 //!   nothing, Riot's Live Client Data API for the one that does. Off by default
 //!   (`games.auto_record = false`).
@@ -11,10 +12,11 @@
 //!
 //! # Loopback-only, by construction
 //!
-//! The application makes no outbound network requests, as a property of the types: the League
+//! The game event sources connect only to this machine. The League
 //! client ([`lol::client::LoopbackClient`]) is pinned to an [`lol::Endpoint`], which can only be
 //! built for a loopback address, and the GSI listener binds `127.0.0.1` ([`gsi::bind`]) and
-//! refuses any other. `tests/no_egress.rs` checks both statically, including that the one file
+//! refuses any other. Rocket League uses one fixed loopback address and verifies the peer PID.
+//! `tests/no_egress.rs` checks the socket paths statically, including that the one file
 //! relaxing TLS verification cannot address anything but this machine.
 //!
 //! # What an integration produces
@@ -36,6 +38,7 @@ pub mod gsi;
 pub mod hotkey;
 pub mod lol;
 pub mod process;
+pub mod rocket_league;
 pub mod wire;
 
 // The GSI listener's configuration, at the crate root as well as under `gsi`: a caller
@@ -61,18 +64,28 @@ pub enum EventKind {
     Kill,
     Death,
     Assist,
-    /// A game-level milestone with no sub-kind of its own (League first blood, ace, multi-kill or
-    /// void grub; Counter-Strike multi-kill or ace). Also the group tag `mute_clips =
-    /// ["objective"]` uses for every objective kind (see [`EventKind::is_objective`]).
+    /// An unrecognised epic monster. Also the group tag for League objectives and personal
+    /// milestones, including those older versions recorded as `objective`.
     Objective,
+    FirstBlood,
+    Ace,
+    /// A League multikill with a missing or unrecognised streak count.
+    Multikill,
+    DoubleKill,
+    TripleKill,
+    QuadraKill,
+    PentaKill,
     /// A League dragon taken (any type; the type is in the payload).
     Dragon,
     /// A League baron taken.
     Baron,
     /// A League rift herald taken.
     Herald,
-    /// A League turret destroyed (or the first brick).
+    VoidGrub,
+    /// A League turret destroyed.
     Turret,
+    /// League's first turret bonus (`FirstBrick`).
+    FirstTurret,
     /// A League inhibitor destroyed.
     Inhibitor,
     GameStart,
@@ -83,21 +96,33 @@ pub enum EventKind {
     RoundEnd,
     BombPlanted,
     BombDefused,
+    /// A Rocket League goal by either team.
+    Goal,
+    CrossbarHit,
     /// The player pressed the bookmark hotkey: a marker on the session timeline, no clip.
     Bookmark,
 }
 
 impl EventKind {
     /// Every kind, for exhaustive tests and for a UI that wants to name them all.
-    pub const ALL: [EventKind; 16] = [
+    pub const ALL: [EventKind; 27] = [
         EventKind::Kill,
         EventKind::Death,
         EventKind::Assist,
         EventKind::Objective,
+        EventKind::FirstBlood,
+        EventKind::Ace,
+        EventKind::Multikill,
+        EventKind::DoubleKill,
+        EventKind::TripleKill,
+        EventKind::QuadraKill,
+        EventKind::PentaKill,
         EventKind::Dragon,
         EventKind::Baron,
         EventKind::Herald,
+        EventKind::VoidGrub,
         EventKind::Turret,
+        EventKind::FirstTurret,
         EventKind::Inhibitor,
         EventKind::GameStart,
         EventKind::GameEnd,
@@ -105,6 +130,8 @@ impl EventKind {
         EventKind::RoundEnd,
         EventKind::BombPlanted,
         EventKind::BombDefused,
+        EventKind::Goal,
+        EventKind::CrossbarHit,
         EventKind::Bookmark,
     ];
 
@@ -116,10 +143,19 @@ impl EventKind {
             EventKind::Death => "death",
             EventKind::Assist => "assist",
             EventKind::Objective => "objective",
+            EventKind::FirstBlood => "first_blood",
+            EventKind::Ace => "ace",
+            EventKind::Multikill => "multikill",
+            EventKind::DoubleKill => "double_kill",
+            EventKind::TripleKill => "triple_kill",
+            EventKind::QuadraKill => "quadra_kill",
+            EventKind::PentaKill => "penta_kill",
             EventKind::Dragon => "dragon",
             EventKind::Baron => "baron",
             EventKind::Herald => "herald",
+            EventKind::VoidGrub => "void_grub",
             EventKind::Turret => "turret",
+            EventKind::FirstTurret => "first_turret",
             EventKind::Inhibitor => "inhibitor",
             EventKind::GameStart => "game_start",
             EventKind::GameEnd => "game_end",
@@ -127,6 +163,8 @@ impl EventKind {
             EventKind::RoundEnd => "round_end",
             EventKind::BombPlanted => "bomb_planted",
             EventKind::BombDefused => "bomb_defused",
+            EventKind::Goal => "goal",
+            EventKind::CrossbarHit => "crossbar_hit",
             EventKind::Bookmark => "bookmark",
         }
     }
@@ -144,10 +182,19 @@ impl EventKind {
         matches!(
             self,
             EventKind::Objective
+                | EventKind::FirstBlood
+                | EventKind::Ace
+                | EventKind::Multikill
+                | EventKind::DoubleKill
+                | EventKind::TripleKill
+                | EventKind::QuadraKill
+                | EventKind::PentaKill
                 | EventKind::Dragon
                 | EventKind::Baron
                 | EventKind::Herald
+                | EventKind::VoidGrub
                 | EventKind::Turret
+                | EventKind::FirstTurret
                 | EventKind::Inhibitor
         )
     }
@@ -167,13 +214,24 @@ impl EventKind {
             | EventKind::Death
             | EventKind::Assist
             | EventKind::Objective
+            | EventKind::FirstBlood
+            | EventKind::Ace
+            | EventKind::Multikill
+            | EventKind::DoubleKill
+            | EventKind::TripleKill
+            | EventKind::QuadraKill
+            | EventKind::PentaKill
             | EventKind::Dragon
             | EventKind::Baron
             | EventKind::Herald
+            | EventKind::VoidGrub
             | EventKind::Turret
+            | EventKind::FirstTurret
             | EventKind::Inhibitor
             | EventKind::BombPlanted
             | EventKind::BombDefused
+            | EventKind::Goal
+            | EventKind::CrossbarHit
             | EventKind::GameEnd => true,
             EventKind::GameStart
             | EventKind::RoundStart
@@ -196,6 +254,8 @@ pub enum Source {
     Lol,
     /// Counter-Strike 2 / Dota 2, Game State Integration
     Gsi,
+    /// Rocket League, match-wide Stats API events.
+    RocketLeague,
     /// The player, with a hotkey (a bookmark) — not an integration at all.
     Manual,
 }
@@ -205,6 +265,7 @@ impl Source {
         match self {
             Source::Lol => "lol",
             Source::Gsi => "gsi",
+            Source::RocketLeague => "rocket_league",
             Source::Manual => "manual",
         }
     }
@@ -250,6 +311,13 @@ impl GameEvent {
 
     /// Whether this event should become a clip (see [`EventKind::is_highlight`]).
     pub fn is_highlight(&self) -> bool {
+        // A lost feed closes a recording, but is no evidence of a finished match.
+        if self.source == Source::RocketLeague && self.kind == EventKind::GameEnd {
+            if let Some(payload) = self.payload.as_deref() {
+                return serde_json::from_str::<serde_json::Value>(payload)
+                    .is_ok_and(|value| value["interrupted"] != true);
+            }
+        }
         self.kind.is_highlight()
     }
 }

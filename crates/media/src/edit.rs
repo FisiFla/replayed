@@ -1,4 +1,7 @@
-//! Lossless (stream-copy) media edits. These never re-encode.
+//! Lossless media edits. Only the optional playback mix is encoded.
+
+pub use crate::audio::{APPLICATION_TITLE, GAME_AUDIO_TITLE, MICROPHONE_TITLE, MIX_TITLE};
+use crate::AudioLayout;
 
 use crate::binaries::{run_with_stdin, run_with_timeout, FfmpegBinaries};
 use crate::probe::{stream_layout, StreamLayout};
@@ -37,19 +40,15 @@ pub fn copy_budget(bytes: u64) -> Duration {
 /// fixed one is far too small for a multi-gigabyte file and the copy fails only after doing the
 /// work.
 pub fn remux_lossless(bin: &FfmpegBinaries, src: &Path, dst: &Path) -> Result<()> {
-    let mut cmd = crate::sidecar_command(&bin.ffmpeg);
-    cmd.args(["-v", "error", "-y", "-i"])
-        .arg(src)
-        .args(["-c", "copy", "-movflags", "+faststart"])
-        .arg(dst);
-    expect_success(cmd, "remux", dst, copy_budget(file_len(src)))
+    let audio = stream_layout(bin, src)?.audio_layout()?;
+    remux_file_lossless_titled(bin, src, dst, audio)
 }
 
 /// Trim `[start_ms, end_ms)` with `-c copy`. Cuts snap to the nearest preceding keyframe,
 /// inherent to stream copy.
 ///
 /// Every video and audio stream of `src` is kept (`-map 0:v -map 0:a?`) and the audio tracks are
-/// re-named from [`audio_titles`]. Without a `-map`, ffmpeg's default stream selection keeps
+/// re-named from [`AudioLayout::titles`]. Without a `-map`, ffmpeg's default stream selection keeps
 /// exactly one audio stream, so trimming a clip or session recorded with a microphone silently
 /// dropped the microphone track with exit status 0, and a `-c copy` carries no per-stream names,
 /// so the surviving track came out anonymous. Both are what the concatenation and the remuxes
@@ -75,21 +74,44 @@ pub fn trim_lossless(
     start_ms: u64,
     end_ms: u64,
 ) -> Result<()> {
+    trim(bin, src, dst, start_ms, end_ms, false)
+}
+
+/// Extract a playable clip from a session, copying all recorded tracks and
+/// adding a playback mix only if the originals are separate.
+pub fn trim_clip_lossless(
+    bin: &FfmpegBinaries,
+    src: &Path,
+    dst: &Path,
+    start_ms: u64,
+    end_ms: u64,
+) -> Result<()> {
+    trim(bin, src, dst, start_ms, end_ms, true)
+}
+
+fn trim(
+    bin: &FfmpegBinaries,
+    src: &Path,
+    dst: &Path,
+    start_ms: u64,
+    end_ms: u64,
+    clip: bool,
+) -> Result<()> {
     if end_ms <= start_ms {
         bail!("trim range is empty: start={start_ms}ms end={end_ms}ms");
     }
-    let audio_streams = stream_layout(bin, src)?.audio_count();
+    let audio = stream_layout(bin, src)?.audio_layout()?;
     let mut cmd = crate::sidecar_command(&bin.ffmpeg);
     cmd.args(["-v", "error", "-y", "-ss"])
         .arg(format!("{:.3}", start_ms as f64 / 1000.0))
         .arg("-i")
         .arg(src)
         .arg("-t")
-        .arg(format!("{:.3}", (end_ms - start_ms) as f64 / 1000.0))
-        .args(["-map", "0:v", "-map", "0:a?", "-c", "copy"]);
-    for (index, title) in audio_titles(audio_streams).iter().enumerate() {
-        cmd.arg(format!("-metadata:s:a:{index}"))
-            .arg(format!("title={title}"));
+        .arg(format!("{:.3}", (end_ms - start_ms) as f64 / 1000.0));
+    if clip {
+        map_clip_streams(&mut cmd, audio);
+    } else {
+        map_originals(&mut cmd, audio);
     }
     cmd.args(["-movflags", "+faststart"]).arg(dst);
     expect_success(cmd, "trim", dst, copy_budget(file_len(src)))
@@ -174,10 +196,29 @@ pub fn screenshot_png(
 /// produced a 2-stream file, silently dropping the microphone track with exit status 0
 /// (measured on ffmpeg 9.0.2).
 pub fn concat_lossless(bin: &FfmpegBinaries, list_file: &Path, dst: &Path) -> Result<()> {
-    // One audio stream: the ordinary recording with no microphone. A caller concatenating a
-    // two-track recording must use [`concat_lossless_sized`] with the real count, or the
-    // microphone's track would come out named "Game Audio".
-    concat_lossless_sized(bin, list_file, dst, 0, 1)
+    let mut cmd = crate::sidecar_command(&bin.ffprobe);
+    cmd.args([
+        "-v",
+        "error",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-show_streams",
+        "-of",
+        "json",
+        "-i",
+    ])
+    .arg(list_file);
+    let probe = run_with_timeout(cmd, EDIT_TIMEOUT)?;
+    if !probe.status.success() {
+        bail!(
+            "reading the concatenation failed: {}",
+            String::from_utf8_lossy(&probe.stderr).trim()
+        );
+    }
+    let layout = StreamLayout::from_ffprobe_json(&String::from_utf8_lossy(&probe.stdout))?;
+    concat_lossless_sized(bin, list_file, dst, 0, layout.audio_layout()?)
 }
 
 /// Remux a fragmented-MP4 byte stream into an ordinary clip file with `-c copy`.
@@ -192,7 +233,7 @@ pub fn concat_lossless(bin: &FfmpegBinaries, list_file: &Path, dst: &Path) -> Re
 /// 64KiB here and as little as 4KiB for a Windows anonymous pipe, so a blocking write on this
 /// thread could stall before the deadline bounding it ever ran.
 ///
-/// The audio tracks are re-named from [`audio_titles`], since a `-c copy` to a file carries no
+/// The audio tracks are re-named from [`AudioLayout::titles`], since a `-c copy` to a file carries no
 /// per-stream metadata and the clip's tracks would otherwise be anonymous. A clip with a
 /// microphone also gets the mix of [`map_clip_streams`]; the video and the recorded tracks stay
 /// copies.
@@ -200,7 +241,7 @@ pub fn remux_stream_lossless(
     bin: &FfmpegBinaries,
     bytes: Vec<u8>,
     dst: &Path,
-    audio_streams: usize,
+    audio: AudioLayout,
 ) -> Result<()> {
     if bytes.is_empty() {
         bail!("refusing to remux an empty stream: there is no footage to write");
@@ -210,7 +251,7 @@ pub fn remux_stream_lossless(
     let budget = copy_budget(bytes.len() as u64);
     let mut cmd = crate::sidecar_command(&bin.ffmpeg);
     cmd.args(["-v", "error", "-y", "-i", "pipe:0"]);
-    map_clip_streams(&mut cmd, audio_streams);
+    map_clip_streams(&mut cmd, audio);
     cmd.args(["-movflags", "+faststart"]).arg(dst);
 
     // A failed or timed-out save removes its partial file: `index_new_clip` is never reached, so
@@ -238,13 +279,13 @@ pub fn remux_stream_lossless(
 ///
 /// The file twin of [`remux_stream_lossless`]: a session recorded off the replay buffer's encoder is
 /// written as the fragments arrive, so it is a file by the time it is finished. The audio tracks are
-/// re-named from [`audio_titles`] for the same reason (`-c copy` carries no per-stream names), and
+/// re-named from [`AudioLayout::titles`] for the same reason (`-c copy` carries no per-stream names), and
 /// the budget is derived from the file's size like a concatenation's.
 pub fn remux_file_lossless_titled(
     bin: &FfmpegBinaries,
     src: &Path,
     dst: &Path,
-    audio_streams: usize,
+    audio: AudioLayout,
 ) -> Result<()> {
     let bytes = src
         .metadata()
@@ -257,13 +298,8 @@ pub fn remux_file_lossless_titled(
         );
     }
     let mut cmd = crate::sidecar_command(&bin.ffmpeg);
-    cmd.args(["-v", "error", "-y", "-i"])
-        .arg(src)
-        .args(["-map", "0", "-c", "copy"]);
-    for (index, title) in audio_titles(audio_streams).iter().enumerate() {
-        cmd.arg(format!("-metadata:s:a:{index}"))
-            .arg(format!("title={title}"));
-    }
+    cmd.args(["-v", "error", "-y", "-i"]).arg(src);
+    map_originals(&mut cmd, audio);
     cmd.args(["-movflags", "+faststart"]).arg(dst);
     expect_success(cmd, "remux", dst, copy_budget(bytes))
 }
@@ -333,7 +369,7 @@ fn escape_ffmetadata(value: &str) -> String {
 /// offer for seeking. A no-op when no chapter falls inside the clip.
 ///
 /// The original is replaced only after the remux succeeded, so an error leaves it intact. The
-/// audio-track names are re-applied because `-c copy` drops them (see [`audio_titles`]). The MP4
+/// audio-track names are re-applied because `-c copy` drops them (see [`AudioLayout::titles`]). The MP4
 /// muxer writes the chapters both as a `chpl` atom and as a text track, so the file gains one
 /// `data` stream.
 pub fn add_chapters(
@@ -345,7 +381,7 @@ pub fn add_chapters(
     if !chapters.iter().any(|c| c.start_ms < duration_ms) {
         return Ok(());
     }
-    let audio_streams = stream_layout(bin, path)?.audio_count();
+    let audio = stream_layout(bin, path)?.audio_layout()?;
     let meta = path.with_extension("chapters.txt");
     let tmp = path.with_extension("chapters.mp4");
     std::fs::write(&meta, ffmetadata(chapters, duration_ms))
@@ -356,11 +392,8 @@ pub fn add_chapters(
         .arg(path)
         .arg("-i")
         .arg(&meta)
-        .args(["-map", "0", "-map_chapters", "1", "-c", "copy"]);
-    for (index, title) in audio_titles(audio_streams).iter().enumerate() {
-        cmd.arg(format!("-metadata:s:a:{index}"))
-            .arg(format!("title={title}"));
-    }
+        .args(["-map_chapters", "1"]);
+    map_originals(&mut cmd, audio);
     cmd.args(["-movflags", "+faststart"]).arg(&tmp);
     let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let remuxed = expect_success(cmd, "adding chapters", &tmp, copy_budget(bytes)).and_then(|()| {
@@ -374,16 +407,6 @@ pub fn add_chapters(
     remuxed
 }
 
-/// The `title` the game-audio track is tagged with, the encoder's own string.
-pub const GAME_AUDIO_TITLE: &str = "Game Audio";
-
-/// The `title` the microphone track is tagged with, the encoder's own string.
-pub const MICROPHONE_TITLE: &str = "Microphone";
-
-/// The `title` of the track a saved clip with a microphone leads with: the game audio and the
-/// voice mixed into one, for the players that play only a file's first audio track.
-pub const MIX_TITLE: &str = "Game + Mic";
-
 /// The mix's bitrate: what the game-audio track records by default (`[audio] bitrate_kbps`).
 const MIX_BITRATE: &str = "192k";
 
@@ -391,51 +414,56 @@ const MIX_BITRATE: &str = "192k";
 /// halve both, so a clip's mix would be quieter than its own game-audio track.
 pub(crate) const MIX_FILTER: &str = "[0:a:0][0:a:1]amix=inputs=2:duration=longest:normalize=0[mix]";
 
-/// Map a saved clip's streams, and name its audio tracks.
-///
-/// With no microphone every stream is copied (`-map 0 -c copy`). With one, a clip also leads
-/// with a mix of the two ([`MIX_TITLE`]). The microphone is a separate track, so a player that
-/// plays only the first audio track never plays it: the app's own player (a WebView2 `<video>`)
-/// is one, and so are most of the places a clip is dropped into to be shared. The mix is the
-/// only re-encoded stream: the video and the two recorded tracks follow it as copies, under
-/// their own names, so nothing recorded is lost and the voice can still be edited on its own.
-///
-/// Only clips are given a mix. A full session is the recording itself and keeps its two tracks
-/// ([`concat_lossless_sized`]); an export mixes them itself ([`crate::export::export`]).
-fn map_clip_streams(cmd: &mut Command, audio_streams: usize) {
-    let audio_streams = if audio_streams == 2 {
-        cmd.args(["-filter_complex", MIX_FILTER])
-            .args(["-map", "0:v", "-map", "[mix]", "-map", "0:a", "-c", "copy"])
-            .args(["-c:a:0", "aac", "-b:a:0", MIX_BITRATE]);
-        3
-    } else {
-        cmd.args(["-map", "0", "-c", "copy"]);
-        audio_streams
-    };
-    for (index, title) in audio_titles(audio_streams).iter().enumerate() {
-        cmd.arg(format!("-metadata:s:a:{index}"))
-            .arg(format!("title={title}"));
+const THREE_TRACK_MIX: &str =
+    "[0:a:0][0:a:1][0:a:2]amix=inputs=3:duration=longest:normalize=0[mix]";
+
+/// Set both MP4 track name and handler. A copied input handler can otherwise
+/// disagree with the output title, especially when the mix displaces track 0.
+fn name_tracks(cmd: &mut Command, audio: AudioLayout) {
+    for (index, title) in audio.titles().iter().enumerate() {
+        for key in ["title", "handler_name"] {
+            cmd.arg(format!("-metadata:s:a:{index}"))
+                .arg(format!("{key}={title}"));
+        }
+        if audio.has_mix() {
+            cmd.arg(format!("-disposition:a:{index}"))
+                .arg(if index == 0 { "default" } else { "0" });
+        }
     }
 }
 
-/// The titles for a lossless concatenation's audio tracks, in stream order.
-///
-/// A `-c copy` through the concat demuxer does not carry per-stream metadata. The encoder's
-/// segments carry it (`tags: { "name": "Game Audio" }`, since the MP4 muxer stores `title=` in
-/// the track's `name` atom) but after `-map 0 -c copy` neither name survives, with or without
-/// `-map_metadata 0`, so clips and session files had anonymous audio tracks. The concat
-/// re-applies the names.
-///
-/// The convention is the encoder's: game audio first, microphone second. One audio stream is
-/// the game audio; two are the game audio plus the microphone. Three are a saved clip's: its
-/// mix, then those two ([`map_clip_streams`]). Nothing writes more, and any beyond are left as
-/// the muxer named them rather than mislabelled.
+fn map_originals(cmd: &mut Command, audio: AudioLayout) {
+    // Chapter text tracks are regenerated by the MP4 muxer.
+    cmd.args(["-map", "0:v", "-map", "0:a?", "-c", "copy"]);
+    name_tracks(cmd, audio);
+}
+
+/// Create one playback mix for single-track players without losing any
+/// isolated originals. A saved clip with a mix is already ready to play.
+fn map_clip_streams(cmd: &mut Command, audio: AudioLayout) {
+    let clip = audio.for_clip();
+    if clip == audio {
+        return map_originals(cmd, audio);
+    }
+    let filter = if audio == AudioLayout::GameMicApp {
+        THREE_TRACK_MIX
+    } else {
+        MIX_FILTER
+    };
+    cmd.args(["-filter_complex", filter])
+        .args(["-map", "0:v", "-map", "[mix]", "-map", "0:a", "-c", "copy"])
+        .args(["-c:a:0", "aac", "-b:a:0", MIX_BITRATE]);
+    name_tracks(cmd, clip);
+}
+
+/// Legacy game/microphone encoder convention, without application audio.
+/// For media on disk use the probed layout instead.
 pub fn audio_titles(audio_streams: usize) -> Vec<&'static str> {
     match audio_streams {
-        0 => Vec::new(),
-        1 => vec![GAME_AUDIO_TITLE],
-        2 => vec![GAME_AUDIO_TITLE, MICROPHONE_TITLE],
-        _ => vec![MIX_TITLE, GAME_AUDIO_TITLE, MICROPHONE_TITLE],
+        1 => AudioLayout::Game.titles().to_vec(),
+        2 => AudioLayout::GameMic.titles().to_vec(),
+        3 => AudioLayout::MixedGameMic.titles().to_vec(),
+        _ => Vec::new(),
     }
 }
 
@@ -446,42 +474,34 @@ pub fn audio_titles(audio_streams: usize) -> Vec<&'static str> {
 /// not, and a copy that runs out of time fails only after doing the work. `total_bytes` is the
 /// summed size of the listed segments; pass 0 for the floor.
 ///
-/// `audio_streams` is how many audio streams the segments carry (the count
-/// [`check_concat_layout`] returns). It changes only the names, never the mapping: `-map 0`
-/// keeps every stream. See [`audio_titles`].
+/// Pass the audio layout verified by [`check_concat_layout`] to preserve stream identities.
 pub fn concat_lossless_sized(
     bin: &FfmpegBinaries,
     list_file: &Path,
     dst: &Path,
     total_bytes: u64,
-    audio_streams: usize,
+    audio: AudioLayout,
 ) -> Result<()> {
     let mut cmd = crate::sidecar_command(&bin.ffmpeg);
     cmd.args(["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i"])
-        .arg(list_file)
-        .args(["-map", "0", "-c", "copy"]);
-    for (index, title) in audio_titles(audio_streams).iter().enumerate() {
-        cmd.arg(format!("-metadata:s:a:{index}"))
-            .arg(format!("title={title}"));
-    }
+        .arg(list_file);
+    map_originals(&mut cmd, audio);
     cmd.args(["-movflags", "+faststart"]).arg(dst);
     expect_success(cmd, "concat", dst, copy_budget(total_bytes))
 }
 
-/// As [`concat_lossless_sized`], for a clip cut from segments: a clip with a microphone also
-/// leads with the mix of [`map_clip_streams`]. A full session keeps
-/// [`concat_lossless_sized`]'s two tracks.
+/// Like [`concat_lossless_sized`], adding a playback mix for multi-track clips.
 pub fn concat_clip_sized(
     bin: &FfmpegBinaries,
     list_file: &Path,
     dst: &Path,
     total_bytes: u64,
-    audio_streams: usize,
+    audio: AudioLayout,
 ) -> Result<()> {
     let mut cmd = crate::sidecar_command(&bin.ffmpeg);
     cmd.args(["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i"])
         .arg(list_file);
-    map_clip_streams(&mut cmd, audio_streams);
+    map_clip_streams(&mut cmd, audio);
     cmd.args(["-movflags", "+faststart"]).arg(dst);
     expect_success(cmd, "concat", dst, copy_budget(total_bytes))
 }
@@ -508,10 +528,10 @@ pub fn combine_lossless(bin: &FfmpegBinaries, sources: &[PathBuf], dst: &Path) -
             sources.len()
         );
     }
-    let layout = check_concat_layout(bin, sources)?;
+    let audio = check_concat_layout(bin, sources)?.audio_layout()?;
     let list = dst.with_extension("concat.txt");
     let total_bytes = write_concat_list(sources, &list)?;
-    let concat = concat_lossless_sized(bin, &list, dst, total_bytes, layout.audio_count());
+    let concat = concat_lossless_sized(bin, &list, dst, total_bytes, audio);
     let _ = std::fs::remove_file(&list);
     if let Err(err) = concat {
         // A partial file is not a clip: it occupies the space the retry needs and no row names it.
@@ -549,7 +569,8 @@ pub fn write_concat_list(segments: &[PathBuf], list: &Path) -> Result<u64> {
 /// writes the file, and a 1-stream segment in the middle truncates that track (1.02s inside a
 /// 2s file). ffmpeg reports neither.
 ///
-/// So layouts are compared first and a mismatch is refused, naming the position and both
+/// Different time bases can also speed up or slow down later segments even if every packet
+/// survives. Compare layouts first and refuse a mismatch, naming the position and both
 /// shapes. The caller keeps its segments and loses only the automatic step: a visible failure
 /// beats an invisible fragment.
 pub fn check_concat_layout(bin: &FfmpegBinaries, segments: &[PathBuf]) -> Result<StreamLayout> {
@@ -558,13 +579,16 @@ pub fn check_concat_layout(bin: &FfmpegBinaries, segments: &[PathBuf]) -> Result
     };
     let expected = stream_layout(bin, first)
         .with_context(|| format!("reading the stream layout of {}", first.display()))?;
+    expected
+        .validate_for_concat()
+        .with_context(|| format!("checking stream layout of {}", first.display()))?;
     for (i, seg) in rest.iter().enumerate() {
         let got = stream_layout(bin, seg)
             .with_context(|| format!("reading the stream layout of {}", seg.display()))?;
         if got != expected {
             bail!(
                 "segment {} of {} differs in stream layout from the first segment, so \
-                 concatenating them would silently drop or truncate a track: first is [{}] \
+                 concatenating them could change timing or lose a track: first is [{}] \
                  ({}) but this one is [{}] ({}). Refused; the segments are left in place",
                 i + 2,
                 segments.len(),
@@ -583,7 +607,7 @@ pub fn check_concat_layout(bin: &FfmpegBinaries, segments: &[PathBuf]) -> Result
 pub struct RecoverableSegments {
     /// The segments to concatenate, in the order given: all of them except a dropped tail.
     pub kept: Vec<PathBuf>,
-    /// The layout every kept segment shares; its [`StreamLayout::audio_count`] is what
+    /// The layout every kept segment shares; its [`StreamLayout::audio_layout`] is what
     /// [`concat_lossless_sized`] needs to name the tracks.
     pub layout: StreamLayout,
     /// The trailing segment that was left out because ffprobe could not read it, with ffprobe's
@@ -656,12 +680,16 @@ pub fn check_concat_layout_tolerating_tail(
 
 /// `video/h264 64x48, audio/aac 48000Hz 2ch`: the shapes, for a refusal message.
 fn describe(layout: &StreamLayout) -> String {
-    layout
+    let streams = layout
         .streams
         .iter()
         .map(|s| s.summary())
         .collect::<Vec<_>>()
-        .join(", ")
+        .join(", ");
+    format!(
+        "{streams}, audio roles {:?}",
+        layout.labelled_audio_layout()
+    )
 }
 
 /// Run `cmd` and check it wrote `dst`.

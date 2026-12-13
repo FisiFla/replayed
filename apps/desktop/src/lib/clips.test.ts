@@ -207,6 +207,17 @@ describe("describeCombine", () => {
 });
 
 describe("describeExport", () => {
+  it("recognises the original resolution MP4 preset", () => {
+    const message = describeExport({
+      preset: "original",
+      path: "/c/clip-1-original.mp4",
+      size_bytes: 4096,
+      duration_ms: 1000,
+    });
+    expect(message).toContain("Original resolution");
+    expect(message).toContain("clip-1-original.mp4");
+  });
+
   it("names the preset, the file, its size and where it is not", () => {
     const message = describeExport({
       preset: "gif",

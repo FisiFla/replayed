@@ -4,6 +4,8 @@
 // Scoped to the test build of this crate, so it cannot hide either in shipped code.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::chunks_exact_to_as_chunks))]
 
+mod audio;
+pub use audio::AudioLayout;
 pub use binaries::sidecar_command;
 pub mod binaries;
 pub mod edit;

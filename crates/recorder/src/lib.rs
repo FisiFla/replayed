@@ -98,6 +98,7 @@ pub mod event_driver;
 pub mod fps;
 pub mod index;
 pub mod lock;
+mod matches;
 pub mod memory_ring;
 pub mod pump;
 mod resize;
@@ -132,7 +133,9 @@ use replayed_encoder::probe::select_vendor;
 use replayed_encoder::{
     EncodeConfig, Encoder, FfmpegEncoder, MicAudioSpec, ThroughputMeasurement, Vendor, VideoCodec,
 };
-use replayed_events::process::{GamesSection, PresenceChange, WatchHandle, WatchedGame};
+use replayed_events::process::{
+    CaptureMode, GamesSection, PresenceChange, WatchHandle, WatchedGame,
+};
 use replayed_events::{CaptureClock, GameEvent};
 use replayed_media::{edit, FfmpegBinaries};
 use replayed_replay::buffer::{BufferConfig, BufferStats};
@@ -486,6 +489,8 @@ pub struct RecorderStatus {
     pub dropped_audio: u64,
     /// The same for microphone blocks; zero when there is no microphone track.
     pub dropped_mic_audio: u64,
+    pub dropped_app_audio: u64,
+    pub app_audio: bool,
     /// Whether this recording carries a microphone track at all (`[mic] enabled`).
     pub mic: bool,
     /// The loopback port of the encoder's microphone input; `None` means no second input exists.
@@ -496,6 +501,8 @@ pub struct RecorderStatus {
     pub saving_session: bool,
     /// Accepted clips still waiting for post-roll or being written and indexed.
     pub pending_clips: u64,
+    /// Automatic clip requests that failed or exceeded capacity since Start.
+    pub missed_highlights: u64,
     /// The game being recorded when a watched game triggered it; `None` otherwise.
     pub game: Option<String>,
     /// Whether a game watcher is armed (`[games] auto_record` was on at start). While `true` with
@@ -549,11 +556,14 @@ impl RecorderStatus {
             dropped: 0,
             dropped_audio: 0,
             dropped_mic_audio: 0,
+            dropped_app_audio: 0,
+            app_audio: false,
             mic: false,
             mic_port: None,
             mode: RecordingMode::default(),
             saving_session: false,
             pending_clips: 0,
+            missed_highlights: 0,
             game: None,
             watching_games: false,
             skipped: 0,
@@ -670,7 +680,7 @@ pub struct Recorder {
     /// A game-driven recorder replaces this on every start and clears it on every stop, so
     /// [`Recorder::clip_now`] errors clearly when none exists. Dropping the last sender disconnects
     /// the loop, which is how a dropped `Recorder` stops capture without `stop()`.
-    commands: Arc<Mutex<Option<Sender<Command>>>>,
+    commands: Arc<Mutex<Option<RecordingCommands>>>,
     /// The engine thread of a recording this `Recorder` started itself. Games mode leaves this
     /// `None`: the supervisor owns the thread ([`Recorder::stop`] signals the supervisor instead).
     ///
@@ -685,6 +695,7 @@ pub struct Recorder {
     mode: RecordingMode,
     /// Whether this recorder was started with a microphone track ([`MicSection::enabled`]).
     mic: bool,
+    app_audio: bool,
     /// How long a clip request may take before the caller gives up.
     ///
     /// The post-roll wait and the splice are both bounded, and the bound is what lets
@@ -751,6 +762,7 @@ struct SharedStatus {
     clips: AtomicU64,
     saving_session: AtomicBool,
     pending_clips: AtomicU64,
+    missed_highlights: AtomicU64,
     drift_ms: AtomicI64,
     /// The achieved rate, as `f64::to_bits` (there is no `AtomicF64`).
     fps: AtomicU64,
@@ -760,6 +772,7 @@ struct SharedStatus {
     effective_fps: AtomicU64,
     /// Microphone blocks the encoder's queue dropped (`Encoder::dropped_mic_audio_blocks`).
     dropped_mic: AtomicU64,
+    dropped_app: AtomicU64,
     /// The encoder's microphone input id, `None` when the recording has no microphone input.
     ///
     /// An `Option` and not a number with a "no microphone" value: the id is the encoder's to
@@ -770,6 +783,7 @@ struct SharedStatus {
     watching: AtomicBool,
     /// The game being recorded, if a watcher started this recording.
     game: Mutex<Option<String>>,
+    matches: Mutex<matches::Matches>,
     /// The failure the loop stopped for, if any. A mutex since it is a string written at most once per run.
     error: Mutex<Option<String>>,
     /// Why the recording ended without failing, if it did (see [`RecorderStatus::ended`]).
@@ -796,14 +810,17 @@ impl SharedStatus {
             clips: AtomicU64::new(0),
             saving_session: AtomicBool::new(false),
             pending_clips: AtomicU64::new(0),
+            missed_highlights: AtomicU64::new(0),
             drift_ms: AtomicI64::new(0),
             fps: AtomicU64::new(0.0f64.to_bits()),
             configured_fps: AtomicU64::new(0),
             effective_fps: AtomicU64::new(0),
             dropped_mic: AtomicU64::new(0),
+            dropped_app: AtomicU64::new(0),
             mic_port: Mutex::new(None),
             watching: AtomicBool::new(false),
             game: Mutex::new(None),
+            matches: Mutex::default(),
             error: Mutex::new(None),
             ended: Mutex::new(None),
             stalled_ms: AtomicU64::new(0),
@@ -840,8 +857,24 @@ impl SharedStatus {
         self.span_ms.store(span_ms, Ordering::Relaxed);
     }
 
-    /// Publish the per-recording numbers: the two rates and the microphone's port.
-    fn publish_recording(&self, configured_fps: u32, effective_fps: u32, mic_port: Option<u16>) {
+    /// A watcher reuses this status across games. Publish the new session's clock
+    /// before setting `running` so even events before its first pump use its own timeline.
+    fn publish_recording(
+        &self,
+        configured_fps: u32,
+        effective_fps: u32,
+        mic_port: Option<u16>,
+        media_epoch_ms: u64,
+    ) {
+        self.media_ms.store(media_epoch_ms, Ordering::Relaxed);
+        self.publish_ring(0, 0, 0);
+        self.publish_rates(0, 0, 0, 0, 0.0, 0);
+        self.clips.store(0, Ordering::Relaxed);
+        self.publish_encoder(configured_fps, effective_fps, mic_port);
+    }
+
+    /// A resize replaces the encoder within the same recording.
+    fn publish_encoder(&self, configured_fps: u32, effective_fps: u32, mic_port: Option<u16>) {
         self.configured_fps
             .store(u64::from(configured_fps), Ordering::Relaxed);
         self.effective_fps
@@ -851,6 +884,7 @@ impl SharedStatus {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = mic_port;
         self.dropped_mic.store(0, Ordering::Relaxed);
+        self.dropped_app.store(0, Ordering::Relaxed);
     }
 
     /// The published microphone input id (see [`SharedStatus::mic_port`]).
@@ -971,6 +1005,14 @@ impl Recorder {
     ) -> Result<Recorder> {
         // 0. A configuration the engine must not run with, before anything touches disk (see `config::validate`).
         cfg.validate()?;
+        cfg.capture
+            .validate_application_audio(cfg.game_audio(), &opts.games.watch)?;
+        if presence.is_some() {
+            replayed_events::process::validate_watch_list(&opts.games.watch)?;
+            if opts.mode.is_full_session() && opts.games.watch.iter().any(|g| g.capture.is_some()) {
+                bail!("per-game capture profiles require buffer mode; remove --mode session or set recorder.mode to buffer");
+            }
+        }
 
         // 0b. The one-recorder-per-data-directory lock, before the index is opened or anything is
         // recovered: recovery treats every running row as a crash, which is only true while nobody
@@ -1014,8 +1056,16 @@ impl Recorder {
         let status = Arc::new(SharedStatus::new());
         let mode = opts.mode;
         let mic = opts.mic.enabled;
-        let game = opts.game.clone();
-        let clip_budget = clip_budget(&cfg);
+        let app_audio = !cfg.capture.application_audio.is_empty();
+        let mut budget_cfg = cfg.clone();
+        if presence.is_some() {
+            *status.matches.lock().unwrap_or_else(|p| p.into_inner()) =
+                matches::Matches::new(&opts.games);
+            for game in &opts.games.watch {
+                include_highlight_windows(&mut budget_cfg.buffer, game);
+            }
+        }
+        let clip_budget = clip_budget(&budget_cfg);
         #[cfg(test)]
         let fail_starts = opts.fail_starts.clone();
         #[cfg(test)]
@@ -1043,7 +1093,7 @@ impl Recorder {
         match presence {
             None => {
                 let mut prepared = prepared;
-                let active = prepared.begin(game, measure, &status)?;
+                let active = prepared.begin(None, measure, &status)?;
                 Ok(Recorder {
                     commands: Arc::new(Mutex::new(Some(active.commands))),
                     thread: Mutex::new(Some(active.thread)),
@@ -1051,11 +1101,12 @@ impl Recorder {
                     status,
                     mode,
                     mic,
+                    app_audio,
                     clip_budget,
                 })
             }
             Some((changes, watch)) => {
-                let commands: Arc<Mutex<Option<Sender<Command>>>> = Arc::new(Mutex::new(None));
+                let commands: Arc<Mutex<Option<RecordingCommands>>> = Arc::new(Mutex::new(None));
                 let supervisor = spawn_supervisor(
                     prepared,
                     changes,
@@ -1070,6 +1121,7 @@ impl Recorder {
                     status,
                     mode,
                     mic,
+                    app_audio,
                     clip_budget,
                 })
             }
@@ -1089,6 +1141,7 @@ impl Recorder {
             running,
             saving_session: running && status.saving_session.load(Ordering::Relaxed),
             pending_clips: status.pending_clips.load(Ordering::Relaxed),
+            missed_highlights: status.missed_highlights.load(Ordering::Relaxed),
             frames: status.frames.load(Ordering::Relaxed),
             segments: status.segments.load(Ordering::Relaxed),
             bytes: status.bytes.load(Ordering::Relaxed),
@@ -1097,6 +1150,8 @@ impl Recorder {
             dropped_audio: status.dropped_audio.load(Ordering::Relaxed),
             dropped_mic_audio: status.dropped_mic.load(Ordering::Relaxed),
             mic: self.mic,
+            dropped_app_audio: status.dropped_app.load(Ordering::Relaxed),
+            app_audio: self.app_audio,
             mic_port: status.mic_port(),
             mode: self.mode,
             game: status.game(),
@@ -1171,8 +1226,30 @@ impl Recorder {
         window: ClipWindow,
         event_at_ms: Option<u64>,
     ) -> Result<RecordedClip> {
+        self.clip_for(None, reason, window, event_at_ms)
+    }
+
+    fn clip_for(
+        &self,
+        watched: Option<&Arc<WatchedGame>>,
+        reason: ClipReason,
+        window: ClipWindow,
+        event_at_ms: Option<u64>,
+    ) -> Result<RecordedClip> {
+        self.await_clip(self.request_clip_for(watched, reason, window, event_at_ms)?)
+    }
+
+    /// Enqueue without waiting for post-roll. The event driver can then send a
+    /// second trigger before its footage ages out of the ring.
+    fn request_clip_for(
+        &self,
+        watched: Option<&Arc<WatchedGame>>,
+        reason: ClipReason,
+        window: ClipWindow,
+        event_at_ms: Option<u64>,
+    ) -> Result<Receiver<Result<RecordedClip>>> {
         let (reply, answer) = mpsc::channel();
-        self.command_sender()?
+        self.command_sender(watched)?
             .send(Command::Clip {
                 reason,
                 window,
@@ -1180,6 +1257,10 @@ impl Recorder {
                 reply,
             })
             .map_err(|_| anyhow::anyhow!("the recorder stopped before it could take the clip"))?;
+        Ok(answer)
+    }
+
+    fn await_clip(&self, answer: Receiver<Result<RecordedClip>>) -> Result<RecordedClip> {
         // A deadline, not an open wait. The post-roll and the splice are bounded, but the
         // index writes that follow them are not: a SQLite write on a locked file, a filesystem
         // call on a network drive, a `canonicalize` on a dead mount. A caller that waits for
@@ -1212,8 +1293,17 @@ impl Recorder {
     /// it belongs to and not the second the request was made. `None` means "now", which is
     /// right for a caller that has no earlier knowledge and wrong for a coalesced burst.
     pub fn note_event_at(&self, event: GameEvent, at_ms: Option<u64>) -> Result<i64> {
+        self.note_for(None, event, at_ms)
+    }
+
+    fn note_for(
+        &self,
+        watched: Option<&Arc<WatchedGame>>,
+        event: GameEvent,
+        at_ms: Option<u64>,
+    ) -> Result<i64> {
         let (reply, answer) = mpsc::channel();
-        self.command_sender()?
+        self.command_sender(watched)?
             .send(Command::Note {
                 event,
                 at_ms,
@@ -1250,13 +1340,24 @@ impl Recorder {
     ///
     /// Stopped and armed-and-waiting ([`Recorder::is_armed`]) are different states with different
     /// messages; both mean there is no footage to clip.
-    fn command_sender(&self) -> Result<Sender<Command>> {
+    fn command_sender(&self, watched: Option<&Arc<WatchedGame>>) -> Result<Sender<Command>> {
         let guard = self
             .commands
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match guard.as_ref() {
-            Some(sender) => Ok(sender.clone()),
+            Some(recording) => {
+                if let Some(expected) = watched {
+                    anyhow::ensure!(
+                        recording
+                            .watched
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, expected)),
+                        "the recording ended before the event could be saved"
+                    );
+                }
+                Ok(recording.sender.clone())
+            }
             None if self.is_armed() => Err(anyhow::anyhow!(
                 "no recording is running: this recorder is watching for a game to start \
                  ([games] auto_record = true), so there is nothing to clip yet"
@@ -1300,7 +1401,7 @@ impl Recorder {
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
             if let Some(sender) = command {
-                let _ = sender.send(Command::Stop);
+                let _ = sender.sender.send(Command::Stop);
             }
             // Not an early return: the channel is cleared below whichever way the thread ended, or a
             // dead recording keeps a sender whose receiver is gone.
@@ -1381,9 +1482,17 @@ struct Prepared {
     retention_probe: RetentionProbe,
 }
 
+/// Publish each watch identity and command channel together. Only the identity
+/// travels with queued events, so waiting for a burst never holds the engine open.
+#[derive(Clone)]
+struct RecordingCommands {
+    sender: Sender<Command>,
+    watched: Option<Arc<WatchedGame>>,
+}
+
 /// A recording that is running: where its commands go, and the thread that runs it.
 struct Active {
-    commands: Sender<Command>,
+    commands: RecordingCommands,
     /// The engine thread, which hands the store back when it ends.
     thread: JoinHandle<Option<Store>>,
 }
@@ -1448,7 +1557,7 @@ impl Prepared {
     /// throughput probe (the caller's, or the shipping one when a watcher starts it later).
     fn begin(
         &mut self,
-        game: Option<String>,
+        watched: Option<&WatchedGame>,
         measure: &dyn Fn(&EncodeConfig) -> Result<ThroughputMeasurement>,
         status: &Arc<SharedStatus>,
     ) -> Result<Active> {
@@ -1465,7 +1574,7 @@ impl Prepared {
                 store: Some(store),
                 slot: &mut returned,
             };
-            self.begin_recording(&mut guard, game, measure, status)
+            self.begin_recording(&mut guard, watched, measure, status)
         };
         if let Some(store) = returned {
             self.store = Some(store);
@@ -1480,7 +1589,7 @@ impl Prepared {
     fn begin_recording(
         &mut self,
         guard: &mut StoreGuard<'_>,
-        game: Option<String>,
+        watched: Option<&WatchedGame>,
         measure: &dyn Fn(&EncodeConfig) -> Result<ThroughputMeasurement>,
         status: &Arc<SharedStatus>,
     ) -> Result<Active> {
@@ -1491,7 +1600,13 @@ impl Prepared {
             bail!("{why}");
         }
         // Cloned once per recording to keep the borrow checker out of the rest of this function.
-        let cfg = self.cfg.clone();
+        let mut cfg = self.cfg.clone();
+        let game = watched
+            .map(|g| g.name.clone())
+            .or_else(|| self.opts.game.clone());
+        if let Some(watch) = watched {
+            include_highlight_windows(&mut cfg.buffer, watch);
+        }
         let mode = self.opts.mode;
         // What `encode.output_size` pinned, if anything; `build_encode_config` below parses the same
         // string, so a malformed one is refused there, before anything opens.
@@ -1509,7 +1624,11 @@ impl Prepared {
         // `started_at`, the directory name and the final file's name.
         let session_started_ms = now_ms();
         // A replay buffer that also saves the session keeps a directory of its own for the session file.
-        let save_session = self.opts.save_session && !mode.is_full_session();
+        let save_session = match watched.and_then(WatchedGame::capture_mode) {
+            Some(CaptureMode::FullSession | CaptureMode::FullMatch) => true,
+            Some(CaptureMode::Manual | CaptureMode::Highlights) => false,
+            None => self.opts.save_session && !mode.is_full_session(),
+        };
         let own_dir = mode.is_full_session() || save_session;
         let segment_dir = if own_dir {
             session::create_session_dir(&self.sessions_dir, session_started_ms)?
@@ -1569,10 +1688,13 @@ impl Prepared {
                  video-only recording, or leave `[audio] enabled = true`."
             );
         }
+        let mut application = application_backend(cfg.sources, &cfg.capture.application_audio)?;
         let (mut capture, mut audio) = build_sources(
             cfg.sources,
             &cfg.capture,
-            &self.opts.games.watch,
+            watched
+                .map(std::slice::from_ref)
+                .unwrap_or(&self.opts.games.watch),
             cfg.encode.fps,
             game_audio,
         )?;
@@ -1657,6 +1779,7 @@ impl Prepared {
                     pre_ms: buffer_cfg.pre_ms,
                     post_ms: buffer_cfg.post_ms,
                     encoder: encode_cfg.encoder_name().to_string(),
+                    application: encode_cfg.app_audio,
                     session_part: save_session.then(|| segment_dir.join(memory_ring::SESSION_PART)),
                 };
                 ring_setup = Some(setup.clone());
@@ -1736,7 +1859,7 @@ impl Prepared {
         // `started_at` is the wall clock (ages the session, named the directory); `media_epoch_ms` is where
         // the ledger stands now, the origin of an event's `at`. Using the wall clock as the epoch put
         // events of a session that adopted older segments in the wrong place on the scrubber.
-        let media_epoch_ms = (ledger.origin_ms().saturating_add(ledger.span_ms()?)) as i64;
+        let media_epoch_ms = ledger.origin_ms().saturating_add(ledger.span_ms()?);
         // The directory the row names, which retention may delete through it. A replay buffer has none
         // of its own (its ring is in RAM and `scratch_dir` is shared and configurable), so its row names
         // nothing: naming the shared scratch directory made the first retention pass over an ended row
@@ -1755,7 +1878,7 @@ impl Prepared {
             },
             session_started_ms,
             &row_dir,
-            media_epoch_ms,
+            media_epoch_ms as i64,
         ) {
             Ok(id) => id,
             // Nothing was captured; the guard removes the directory created for it.
@@ -1779,7 +1902,7 @@ impl Prepared {
         // Start the sources: microphone first (its failure is invisible in the picture), then the
         // display, then game audio if present. On failure everything started is stopped and the session row closed.
         //
-        // The two audio backends are opened under a deadline and are waited for until they
+        // The audio backends are opened under a deadline and are waited for until they
         // deliver their first block (see `open_audio_source`): an audio backend that does not
         // come up is a recording that produces nothing, and the whole point of the wait is
         // that this failure is reported at the start, with its reason, instead of surfacing
@@ -1789,6 +1912,14 @@ impl Prepared {
                 mic = Some(open_audio_source(
                     backend,
                     "microphone",
+                    AUDIO_OPEN_BUDGET,
+                    AUDIO_FIRST_BLOCK_BUDGET,
+                )?);
+            }
+            if let Some(backend) = application.take() {
+                application = Some(open_audio_source(
+                    backend,
+                    "application audio",
                     AUDIO_OPEN_BUDGET,
                     AUDIO_FIRST_BLOCK_BUDGET,
                 )?);
@@ -1807,6 +1938,9 @@ impl Prepared {
         if let Err(err) = started {
             if let Some(mic) = mic.as_mut() {
                 let _ = mic.stop();
+            }
+            if let Some(app) = application.as_mut() {
+                let _ = app.stop();
             }
             let _ = capture.stop();
             if let Some(audio) = audio.as_mut() {
@@ -1845,6 +1979,7 @@ impl Prepared {
             audio,
             mic,
             microphone,
+            application,
             encoder,
             encode_cfg,
             configured_output,
@@ -1887,7 +2022,12 @@ impl Prepared {
             #[cfg(test)]
             retention_probe: self.retention_probe.clone(),
         };
-        status.publish_recording(rate.decision.configured(), encoder_fps, mic_port);
+        status.publish_recording(
+            rate.decision.configured(),
+            encoder_fps,
+            mic_port,
+            media_epoch_ms,
+        );
         status.saving_session.store(own_dir, Ordering::Relaxed);
         status.set_game(game);
         status.running.store(true, Ordering::SeqCst);
@@ -1921,7 +2061,13 @@ impl Prepared {
             }
         };
 
-        Ok(Active { commands, thread })
+        Ok(Active {
+            commands: RecordingCommands {
+                sender: commands,
+                watched: watched.cloned().map(Arc::new),
+            },
+            thread,
+        })
     }
 }
 
@@ -1953,7 +2099,7 @@ fn spawn_supervisor(
     prepared: Prepared,
     presence: Receiver<PresenceChange>,
     watch: Option<WatchHandle>,
-    commands: Arc<Mutex<Option<Sender<Command>>>>,
+    commands: Arc<Mutex<Option<RecordingCommands>>>,
     status: Arc<SharedStatus>,
 ) -> Result<Supervisor> {
     let stop = Arc::new(AtomicBool::new(false));
@@ -1972,12 +2118,13 @@ fn spawn_supervisor(
                 prepared.opts.mode
             );
 
-            let mut running: Option<(String, JoinHandle<Option<Store>>)> = None;
+            let mut running: Option<(WatchedGame, JoinHandle<Option<Store>>)> = None;
             // The game the last recording was started for, for as long as the watcher still reports it
             // running: a recording that ends *without* the game ending is owed a restart (see below).
             let mut present: Option<WatchedGame> = None;
             let mut restarts: u32 = 0;
             let mut restart_due: Option<Instant> = None;
+            let mut starts = std::collections::VecDeque::new();
             while !flag.load(Ordering::SeqCst) {
                 // A recording that ended on its own (the capture or encode path failed, or the engine
                 // thread panicked) while its game is still running. Nothing else would ever notice: the
@@ -1986,16 +2133,16 @@ fn spawn_supervisor(
                 // the life of the process. Reaped here, the store and the lock are taken back, the dead
                 // recording's row is recovered, and the game is recorded again after a backoff.
                 if running.as_ref().is_some_and(|(_, t)| t.is_finished()) {
-                    if let Some((name, thread)) = running.take() {
+                    if let Some((recorded, thread)) = running.take() {
                         status.set_game(None);
                         *commands.lock().unwrap_or_else(|p| p.into_inner()) = None;
-                        settle_engine(&mut prepared, &name, thread.join(), &status);
-                        if present.as_ref().is_some_and(|g| g.name == name) {
+                        settle_engine(&mut prepared, &recorded.name, thread.join(), &status);
+                        if present.as_ref().is_some_and(|g| *g == recorded) {
                             if restarts < SUPERVISOR_MAX_RESTARTS {
                                 restart_due = Some(Instant::now() + SUPERVISOR_RESTART_BACKOFF);
                             } else {
                                 tracing::error!(
-                                    "the recording of {name} ended {restarts} times while the game \
+                                    "the recording of {recorded} ended {restarts} times while the game \
                                      was still running; not restarting it again for this run of the \
                                      game (the next time it starts, recording is tried afresh)"
                                 );
@@ -2003,53 +2150,58 @@ fn spawn_supervisor(
                         }
                     }
                 }
-                if running.is_none() && restart_due.is_some_and(|due| Instant::now() >= due) {
-                    restart_due = None;
-                    if let Some(game) = present.clone() {
-                        restarts += 1;
-                        tracing::warn!("{game} is still running: recording it again");
-                        if let Some(active) = begin_game(&mut prepared, &game, &status, &commands) {
-                            running = Some((game.name, active));
-                        }
+                // Startup, recovery and finalising the previous recording can take
+                // longer than a game's whole lifetime. Process every queued edge
+                // (including match resets) before opening capture or retrying it.
+                let wait = if starts.is_empty() { SUPERVISOR_TICK } else { Duration::ZERO };
+                let change = match presence.recv_timeout(wait) {
+                    Ok(change) => {
+                        let mut matches = status.matches.lock().unwrap_or_else(|p| p.into_inner());
+                        let Some(transition) = matches.presence(change) else {
+                            // Presence alone may still be waiting for a match start.
+                            continue;
+                        };
+                        Some(transition)
                     }
-                }
-                match presence.recv_timeout(SUPERVISOR_TICK) {
-                    Ok(PresenceChange::Started(game)) => {
-                        if let Some((name, _)) = &running {
+                    Err(RecvTimeoutError::Timeout) => {
+                        status.matches.lock().unwrap_or_else(|p| p.into_inner()).poll()
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                };
+                match change {
+                    Some((PresenceChange::Started(game), boundary)) => {
+                        if let Some((recorded, _)) = &running {
                             tracing::debug!(
-                                "{game} started while {name} is being recorded; the recording \
+                                "{game} started while {recorded} is being recorded; the recording \
                                  that is already running keeps the machine"
                             );
                             continue;
                         }
-                        present = Some(game.clone());
-                        restarts = 0;
-                        restart_due = None;
-                        if let Some(active) = begin_game(&mut prepared, &game, &status, &commands) {
-                            running = Some((game.name, active));
-                        }
+                        starts.push_back((game, boundary));
                     }
-                    Ok(PresenceChange::Stopped(game)) => {
-                        if present.as_ref().is_some_and(|g| g.name == game.name) {
+                    Some((PresenceChange::Stopped(game), boundary)) => {
+                        starts.retain(|(candidate, _)| *candidate != game);
+                        if present.as_ref().is_some_and(|g| *g == game) {
                             present = None;
                             restart_due = None;
                         }
-                        let Some((name, thread)) = running.take() else {
+                        let Some((recorded, thread)) = running.take() else {
                             continue;
                         };
-                        if name != game.name {
+                        if recorded != game {
                             // A game other than the recorded one stopped; keep recording.
-                            running = Some((name, thread));
+                            running = Some((recorded, thread));
                             continue;
                         }
                         tracing::info!("{game} stopped: closing the recording");
+                        record_boundary(&commands, boundary);
                         // Clear before the shutdown below, not after: `matched_game` must be `None` while nothing is
                         // recorded, and the engine clears `running` as its shutdown returns, so clearing after the join
                         // leaves a window (widened by the retention pass) where status names a game not being recorded.
                         status.set_game(None);
                         // Clearing the command channel drops the engine's last sender, ending its loop; the join waits for the shutdown work.
                         *commands.lock().unwrap_or_else(|p| p.into_inner()) = None;
-                        settle_engine(&mut prepared, &name, thread.join(), &status);
+                        settle_engine(&mut prepared, &recorded.name, thread.join(), &status);
                         // The retention pass between game sessions manages the session that just ended.
                         if let Some(store) = &prepared.store {
                             let mut report = CleanupReport::default();
@@ -2062,17 +2214,38 @@ fn spawn_supervisor(
                             );
                         }
                     }
-                    Err(RecvTimeoutError::Timeout) => {}
-                    // Nothing is watching any more: stop rather than capture for nobody.
-                    Err(RecvTimeoutError::Disconnected) => break,
+                    None if flag.load(Ordering::SeqCst) => break,
+                    None => {
+                        // The watcher queue and the match gate are both caught up.
+                        let (game, boundary) = if let Some(start) = starts.pop_front() {
+                            present = Some(start.0.clone());
+                            restart_due = None;
+                            restarts = 0;
+                            start
+                        } else if restart_due.is_some_and(|due| Instant::now() >= due) {
+                            restart_due = None;
+                            let Some(game) = present.clone() else { continue };
+                            restarts += 1;
+                            tracing::warn!("{game} is still running: recording it again");
+                            (game, None)
+                        } else {
+                            continue;
+                        };
+                        if let Some(active) = begin_game(&mut prepared, &game, &status, &commands) {
+                            // As for live arrivals, the first recording keeps the machine.
+                            starts.clear();
+                            record_boundary(&commands, boundary);
+                            running = Some((game, active));
+                        }
+                    }
                 }
             }
 
             // Leaving (application shutting down): stop a recording still running.
-            if let Some((name, thread)) = running.take() {
-                tracing::info!("stopping the recording of {name}: the recorder is shutting down");
+            if let Some((recorded, thread)) = running.take() {
+                tracing::info!("stopping the recording of {recorded}: the recorder is shutting down");
                 *commands.lock().unwrap_or_else(|p| p.into_inner()) = None;
-                settle_engine(&mut prepared, &name, thread.join(), &status);
+                settle_engine(&mut prepared, &recorded.name, thread.join(), &status);
             }
             status.watching.store(false, Ordering::SeqCst);
             status.set_game(None);
@@ -2083,6 +2256,35 @@ fn spawn_supervisor(
         stop,
         thread: Mutex::new(Some(thread)),
     })
+}
+
+/// Boundary markers run on the same queue as ordinary markers. The engine
+/// drains the end marker before the supervisor drops its last command sender.
+fn record_boundary(commands: &Mutex<Option<RecordingCommands>>, boundary: Option<GameEvent>) {
+    if let Some(event) = boundary {
+        if let Some(sender) = commands.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+            let at_ms = (event.kind == replayed_events::EventKind::GameStart).then_some(0);
+            let _ = sender.sender.send(Command::Note {
+                event,
+                at_ms,
+                reply: mpsc::channel().0,
+            });
+        }
+    }
+}
+
+/// Size the ring for this title only. The byte limit continues to take priority.
+fn include_highlight_windows(buffer: &mut BufferSection, game: &WatchedGame) {
+    if let Some(profile) = &game.capture {
+        for rule in &profile.events {
+            // The profile coalesces for up to half a second and media time
+            // advances by whole fragments. Keep one extra segment for that wait.
+            buffer.max_pre_seconds = buffer
+                .max_pre_seconds
+                .max(rule.pre_seconds.saturating_add(buffer.segment_time.max(1)));
+            buffer.max_post_seconds = buffer.max_post_seconds.max(rule.post_seconds);
+        }
+    }
 }
 
 /// How many times the supervisor records a game again after its recording ended on its own, per run of
@@ -2108,7 +2310,7 @@ fn begin_game(
     prepared: &mut Prepared,
     game: &WatchedGame,
     status: &Arc<SharedStatus>,
-    commands: &Mutex<Option<Sender<Command>>>,
+    commands: &Mutex<Option<RecordingCommands>>,
 ) -> Option<JoinHandle<Option<Store>>> {
     // The shipping measurement: this recording begins on this thread, not the caller's.
     let bin = prepared.cfg.bin.clone();
@@ -2119,7 +2321,7 @@ fn begin_game(
             replayed_encoder::throughput::PROBE_BUDGET,
         )
     };
-    match prepared.begin(Some(game.name.clone()), &measure, status) {
+    match prepared.begin(Some(game), &measure, status) {
         Ok(active) => {
             tracing::info!(
                 "{game} started: recording a {} session (stop the recording by quitting the \
@@ -2615,6 +2817,8 @@ struct Engine {
     /// Whether this recording has a microphone track. Read by the shutdown path, after [`Engine::mic`]
     /// is taken, to choose the concatenation (a second audio track needs `-map 0`).
     microphone: bool,
+    /// Optional isolated process audio, drained on the game audio clock.
+    application: Option<Box<dyn AudioBackend>>,
     encoder: Box<dyn Encoder>,
     /// The configuration [`Engine::encoder`] was spawned with, kept so a capture resize can spawn
     /// the next one from it: same codec, rate, audio and output, with a new source size.
@@ -3024,6 +3228,7 @@ pub(crate) enum ClipSource {
         bytes: Vec<u8>,
         /// How many audio tracks the footage carries, so the copy can name them again.
         audio_tracks: usize,
+        application: bool,
         /// Where the clip's first frame is, on the media timeline.
         start_ms: u64,
         /// How much media the window covers.
@@ -3066,8 +3271,9 @@ impl ClipSource {
             ClipSource::Stream {
                 bytes,
                 audio_tracks,
+                application,
                 ..
-            } => ClipSplicer::splice_stream(bin, bytes, out, encoder, audio_tracks),
+            } => ClipSplicer::splice_stream(bin, bytes, out, encoder, audio_tracks, application),
             ClipSource::Segments { window } => ClipSplicer::splice(bin, &window, out, encoder),
         }
     }
@@ -3151,13 +3357,6 @@ impl Engine {
             }
         }
 
-        // A clip that was still being spliced when the loop ended is finished now: the file
-        // is written, and so is its index row. The recording is over, but the clip the user
-        // asked for exists.
-        self.advance_awaiting_clips(true);
-        self.finish_pending_clips();
-        self.collect_retention(true);
-
         // Flush and shut down; best effort on the failure path, since the encoder may be what failed.
         if let Err(err) = self.shutdown() {
             self.fail(err);
@@ -3170,13 +3369,20 @@ impl Engine {
     /// Returns the size the capture changed to, when it did: the caller owns the encoder and the
     /// ring, so following the change is its job (see [`Engine::resize_capture`]).
     fn pump(&mut self) -> Result<Option<(u32, u32)>> {
-        let counts = pump_once_counted_with_mic(
+        let mut counts = pump_once_counted_with_mic(
             &mut self.pacer,
             self.capture.as_mut(),
             self.audio.as_deref_mut(),
             self.mic.as_deref_mut(),
             self.encoder.as_mut(),
         )?;
+        if let Some(application) = self.application.as_mut() {
+            let before = Instant::now();
+            while let Some(block) = application.next_buffer(Duration::ZERO)? {
+                self.encoder.submit_app_audio(block)?;
+            }
+            counts.submit += before.elapsed();
+        }
         let resized = counts.resized;
         self.account(counts);
         Ok(resized)
@@ -3325,7 +3531,7 @@ impl Engine {
         // Told again, because what the new encoder accepts is the new encoder's to say.
         self.capture
             .deliver_textures(self.encoder.accepts_textures());
-        self.status.publish_recording(
+        self.status.publish_encoder(
             self.configured_fps,
             self.effective_fps,
             self.encoder.mic_port(),
@@ -3568,6 +3774,9 @@ impl Engine {
     ) -> Result<()> {
         let (pre_ms, post_ms) =
             window.resolve(self.pre_ms, self.post_ms, self.max_pre_ms, self.max_post_ms);
+        // Clip ranges exclude their end. A zero tail still needs the fragment containing
+        // the trigger, even when the encoder has yet to close its first fragment.
+        let post_ms = post_ms.max(1);
         // The trigger is "now" on the ledger's media timeline, not the wall clock. The clocks only agree
         // while the pipeline keeps up, and a wall-clock `trigger_ms` makes `need_ms` unreachable (the
         // ledger can never catch a target derived from a faster clock; the post-roll wait times out).
@@ -3949,6 +4158,9 @@ impl Engine {
         // The mic's drop counter shares the status surface: a voice track quietly losing blocks must be visible.
         self.status
             .publish_mic(self.encoder.dropped_mic_audio_blocks());
+        self.status
+            .dropped_app
+            .store(self.encoder.dropped_app_audio_blocks(), Ordering::Relaxed);
     }
 
     /// Wall clock minus media time, in ms.
@@ -3997,13 +4209,6 @@ impl Engine {
             self.finish_encoder()
                 .with_context(|| format!("flushing the encoder ({audio})"))
         };
-        let scanned = if flushed.is_ok() {
-            self.ledger
-                .scan()
-                .context("scanning for new segments at shutdown")
-        } else {
-            Ok(())
-        };
         let ledger = match &mut self.ledger {
             // Nothing on disk to save: the replay buffer lives in RAM. The reader is joined here because the
             // flushed encoder's child has exited, so the stream has ended; an early-stopped reader is reported.
@@ -4024,11 +4229,30 @@ impl Engine {
             Some(mut mic) => mic.stop().context("stopping the microphone"),
             None => Ok(()),
         };
-        let session = self.finish_session();
+        let application = match self.application.take() {
+            Some(mut app) => app.stop().context("stopping application audio"),
+            None => Ok(()),
+        };
+        // A failed flush can leave a corrupt last file. In that case cut from the
+        // known good files before trying to recover the full session.
+        if flushed.is_err() && matches!(self.ledger, Ledger::Session(_)) {
+            self.advance_awaiting_clips(true);
+        }
+        // The last fragment is available only after the RAM reader joins or the
+        // closed files are scanned. Finish every splice before session cleanup
+        // can remove its sources, without waiting for any more post-roll.
+        let scanned = self
+            .ledger
+            .scan_all()
+            .context("scanning for new segments at shutdown");
+        self.advance_awaiting_clips(true);
+        self.finish_pending_clips();
+        self.collect_retention(true);
+        let session = scanned.and_then(|()| self.finish_session());
         // Every step ran, and every failure is reported. `Result::and` keeps only the *first*
         // error, and the one the recovery pass needs is often the last: a session that could
         // not be concatenated was invisible whenever the encoder flush also failed.
-        let failures: Vec<String> = [flushed, scanned, ledger, audio, capture, mic, session]
+        let failures: Vec<String> = [flushed, ledger, audio, capture, mic, application, session]
             .into_iter()
             .filter_map(|step| step.err().map(|err| format!("{err:#}")))
             .collect();
@@ -4079,9 +4303,6 @@ impl Engine {
                 Ok(())
             }
             RecordingMode::FullSession => {
-                // The flushed encoder's child has exited, so the newest segment is complete and belongs in the
-                // session (the live scan does not trust it while ffmpeg writes it).
-                self.ledger.scan_all()?;
                 let (segments, directory, bin) = match &self.ledger {
                     Ledger::Session(session) => (
                         session.segments().to_vec(),
@@ -4109,16 +4330,22 @@ impl Engine {
                     return Ok(());
                 }
 
-                let meta =
-                    session::finalise(&bin, &out, &segments, &self.encoder_name, self.microphone)
-                        .with_context(|| {
-                        format!(
-                            "finalising session #{} ({} segment(s), {bytes} bytes, in {})",
-                            self.session,
-                            segments.len(),
-                            directory.display()
-                        )
-                    })?;
+                let meta = session::finalise(
+                    &bin,
+                    &out,
+                    &segments,
+                    &self.encoder_name,
+                    self.microphone,
+                    self.encode_cfg.app_audio,
+                )
+                .with_context(|| {
+                    format!(
+                        "finalising session #{} ({} segment(s), {bytes} bytes, in {})",
+                        self.session,
+                        segments.len(),
+                        directory.display()
+                    )
+                })?;
 
                 self.store
                     .end_session(
@@ -4173,8 +4400,15 @@ impl Engine {
         }
         let part = dir.join(memory_ring::SESSION_PART);
         let out = session::session_file_for_dir(&dir);
-        let meta = session::finalise_part(&bin, &part, &out, &self.encoder_name, self.microphone)
-            .with_context(|| {
+        let meta = session::finalise_part(
+            &bin,
+            &part,
+            &out,
+            &self.encoder_name,
+            self.microphone,
+            self.encode_cfg.app_audio,
+        )
+        .with_context(|| {
             format!(
                 "finalising the saved session #{} in {}",
                 self.session,
@@ -4377,6 +4611,32 @@ impl RecorderConfig {
     }
 }
 
+/// Use the same image-name snapshot as the game watcher. An unavailable
+/// snapshot has no target and may never widen an isolated audio input.
+fn process_finder(watch: Vec<WatchedGame>) -> replayed_capture::GameFinder {
+    Box::new(move || {
+        replayed_events::process::running_game_pid(&watch).unwrap_or_else(|e| {
+            tracing::debug!(error = %e, "could not look for the audio process");
+            None
+        })
+    })
+}
+
+fn application_backend(sources: Sources, exe: &str) -> Result<Option<Box<dyn AudioBackend>>> {
+    if exe.is_empty() {
+        return Ok(None);
+    }
+    match sources {
+        Sources::Platform => {
+            let find = process_finder(vec![WatchedGame::by_process("Application", exe)]);
+            replayed_capture::platform::isolated_audio_backend(find)
+                .context("opening an isolated application audio track")
+                .map(Some)
+        }
+        Sources::Stub(_) => Ok(Some(Box::new(StubAudio::new(AudioFormat::default())))),
+    }
+}
+
 /// The capture and audio backends for the configured [`Sources`].
 ///
 /// The audio backend is built only when `game_audio` is set: a video-only recording must not open
@@ -4399,20 +4659,17 @@ fn build_sources(
             };
             let capture = default_video_backend(stub, &capture_section.target())?;
             let audio: Option<Box<dyn AudioBackend>> = if game_audio {
-                // The same snapshot the game watcher takes, so the audio follows the game it detects.
-                let watch = watch.to_vec();
-                let find_game = Box::new(move || {
-                    replayed_events::process::running_game_pid(&watch).unwrap_or_else(|e| {
-                        tracing::debug!(error = %e, "could not look for the game process");
-                        None
-                    })
-                });
-                Some(game_audio_backend(
-                    AudioFormat::default(),
-                    capture_section.game_audio,
-                    find_game,
-                    &capture_section.output_device,
-                )?)
+                let find = process_finder(watch.to_vec());
+                if capture_section.application_audio.is_empty() {
+                    Some(game_audio_backend(
+                        AudioFormat::default(),
+                        capture_section.game_audio,
+                        find,
+                        &capture_section.output_device,
+                    )?)
+                } else {
+                    Some(replayed_capture::platform::isolated_audio_backend(find)?)
+                }
             } else {
                 None
             };
@@ -4499,6 +4756,7 @@ fn build_encode_config(
     // Whether the game-audio track exists, from the same rule the capture backends used
     // (`RecorderConfig::game_audio`): `false` declares no audio input and no loopback listener.
     encode_cfg.game_audio = cfg.game_audio();
+    encode_cfg.app_audio = !cfg.capture.application_audio.is_empty();
 
     // The rate-control mode and the encoder's own preset, from `[encode]`. The mode is parsed
     // here, so a hand-edited value that is not one of the three is a startup failure naming the

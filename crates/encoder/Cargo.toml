@@ -17,16 +17,13 @@ tracing.workspace = true
 # the probe's own device, which has to be the *same kind* the capture backend creates
 # (`D3D11_CREATE_DEVICE_BGRA_SUPPORT`) for the handshake to mean anything.
 [target.'cfg(windows)'.dependencies]
+replayed-loopback = { path = "../loopback" }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Media_MediaFoundation",
-    # `src/audio_link.rs`: which process owns the client end of the audio connection
-    # (`GetExtendedTcpTable`), so a stranger that dials the loopback port first is refused.
-    "Win32_NetworkManagement_IpHelper",
-    "Win32_Networking_WinSock",
     "Win32_System_Com",
     "Win32_System_Ole",
     # The tests that need a Quick Sync encoder skip in session 0 (an SSH login or a service), where

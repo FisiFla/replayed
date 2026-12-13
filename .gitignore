@@ -75,6 +75,7 @@ ffprobe.exe
 # Never commit media: captures, ring-buffer scratch files, clips, thumbnails.
 recordings/
 clips/
+!apps/desktop/src-tauri/src/commands/clips/
 captures/
 thumbnails/
 scratch/

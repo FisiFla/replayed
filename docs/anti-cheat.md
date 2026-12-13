@@ -5,8 +5,9 @@ It therefore uses **only** the capture paths OBS-style recorders use:
 
 - Windows Graphics Capture (video) and WASAPI loopback / microphone (audio),
 - `RegisterHotKey` for the clip hotkey,
-- read-only, official game APIs: CS2 / Dota 2 Game State Integration (the game POSTs to us) and
-  the League Live Client Data API (`https://127.0.0.1:2999`, GET only).
+- read-only game feeds from CS2 / Dota 2 Game State Integration, the League Live Client
+  Data API (`https://127.0.0.1:2999`, GET only), and the optional
+  [Rocket League Stats API](https://www.rocketleague.com/developer/stats-api).
 
 It never injects, hooks, reads or writes another process's memory, synthesises input, or writes
 to a game client. `scripts/check-forbidden-apis.sh` enforces the API half of this in CI.
@@ -41,7 +42,9 @@ before it is installed.
   `FlashWindowEx`. A window the system will not raise stays where it is.
 - **Game APIs stay read-only.** The League presence check is one `GET /liveclientdata/gamestats`
   through the same loopback client, pinned to Riot's root certificate, as the event poller; the
-  GSI listener only receives. Neither writes to a game. The listener refuses a request a browser
+  GSI listener only receives. On Windows the optional Rocket League client reads
+  `127.0.0.1:49123` after verifying the peer PID from the TCP table. It sends no commands.
+  The GSI listener refuses a request a browser
   made (it carries `Sec-Fetch-*` headers, which the game never sends) and keeps the game's own
   requests in a lane that a stranger's traffic cannot fill; the design is in `SECURITY.md`.
 - **The CLI's console handler** (`apps/replayed-cli/src/shutdown.rs`) is `SetConsoleCtrlHandler` for

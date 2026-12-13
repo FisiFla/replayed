@@ -43,7 +43,8 @@
 //! budget for anonymous traffic. The design, and what it does and does not defend against, is
 //! written out on `serve`.
 //!
-//! The readers fold the payloads into the tracker in the order the requests were completed. A
+//! Each game has its own tracker and request order. The process watcher can use
+//! [`GsiReset`] to forget just one game after a confirmed exit without a final POST. A
 //! payload that arrives after a later one is dropped rather than folded in: the baseline would
 //! move backwards, and the next delta would be reported as a jump. That needs two of the game's
 //! own POSTs to be in flight at once, which the game does not do (it waits for the answer), so
@@ -103,7 +104,7 @@ use std::fmt;
 use std::io::{ErrorKind, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
@@ -373,6 +374,7 @@ pub fn token_matches(expected: &str, snapshot: &GsiSnapshot) -> bool {
 pub struct GsiListener {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    reset: GsiReset,
     addr: SocketAddr,
     /// The tokens in force, one per game, so that a caller holding a token file can ask
     /// whether the file is one this listener accepts. The struct deliberately has no
@@ -383,7 +385,53 @@ pub struct GsiListener {
     games: Vec<GsiGameInfo>,
 }
 
+/// A process watcher can invalidate a game's state without holding the listener, its
+/// credentials or its event channel open. A stopped listener leaves this handle inert.
+#[derive(Debug, Clone)]
+pub struct GsiReset(Weak<Mutex<State>>);
+
+impl GsiReset {
+    /// Call on confirmed process exit, never because a heartbeat is late. No synthetic
+    /// GameEnd is sent. The next in-game snapshot adopts a fresh scoreboard.
+    pub fn reset_game(&self, game: Game) {
+        if let Some(state) = self.0.upgrade() {
+            let mut state = lock(&state);
+            let app = state.app(game);
+            app.reset_at = Some(Instant::now());
+            app.tracker.reset();
+        }
+    }
+
+    /// Reject events already sent by an earlier process but still queued in the recorder.
+    /// Other sources do not belong to this listener.
+    pub fn is_current(&self, event: &GameEvent) -> bool {
+        if event.source != crate::Source::Gsi {
+            return true;
+        }
+        #[derive(serde::Deserialize)]
+        struct Stamp {
+            game: Game,
+            generation: u64,
+        }
+        let Some(stamp) = event
+            .payload
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<Stamp>(json).ok())
+        else {
+            return false;
+        };
+        self.0.upgrade().is_some_and(|state| {
+            lock(&state).app(stamp.game).tracker.generation == stamp.generation
+        })
+    }
+}
+
 impl GsiListener {
+    /// A cloneable handle for the process watcher and the event consumer.
+    pub fn reset_handle(&self) -> GsiReset {
+        self.reset.clone()
+    }
+
     /// The address actually bound (an ephemeral port in tests); what matters is that its IP is
     /// loopback.
     pub fn local_addr(&self) -> SocketAddr {
@@ -505,13 +553,16 @@ pub fn spawn(config: GsiConfig, sink: EventSink) -> Result<GsiListener> {
             app_id: game.app_id,
         })
         .collect();
+    let state = Arc::new(Mutex::new(State::default()));
+    let reset = GsiReset(Arc::downgrade(&state));
     let thread = std::thread::Builder::new()
         .name("replayed-gsi".to_string())
-        .spawn(move || serve(listener, &config, &sink, &flag))
+        .spawn(move || serve(listener, &config, &sink, &flag, &state))
         .context("spawning the GSI thread")?;
 
     Ok(GsiListener {
         stop,
+        reset,
         thread: Some(thread),
         addr,
         tokens,
@@ -522,6 +573,8 @@ pub fn spawn(config: GsiConfig, sink: EventSink) -> Result<GsiListener> {
 /// One whole request, handed to a reader.
 struct Job {
     stream: TcpStream,
+    /// The connection's acceptance time survives intake and waiting for a worker.
+    arrived: Instant,
     /// Every byte the connection sent up to the end of its request (`frame` said it was complete),
     /// so reading it touches no socket.
     request: Vec<u8>,
@@ -622,12 +675,44 @@ struct Pending {
 /// What the listener keeps between connections.
 #[derive(Debug, Default)]
 struct State {
-    /// The derivation's own state: the baseline the next payload is compared against.
-    tracker: Tracker,
+    cs2: AppState,
+    dota2: AppState,
     /// How many requests of each kind the listener has seen.
     counters: Counters,
+}
+
+#[derive(Debug, Default)]
+struct AppState {
+    tracker: Tracker,
     /// The completion order of the last payload folded into the tracker.
     last_seq: u64,
+    /// Connections already in intake or being parsed at reset belong to the old process.
+    reset_at: Option<Instant>,
+}
+
+impl State {
+    fn app(&mut self, game: Game) -> &mut AppState {
+        match game {
+            Game::Cs2 => &mut self.cs2,
+            Game::Dota2 => &mut self.dota2,
+        }
+    }
+
+    fn observe(&mut self, snapshot: &GsiSnapshot, seq: u64, arrived: Instant) -> Vec<GameEvent> {
+        let Some(game) = Game::of(snapshot) else {
+            return Vec::new();
+        };
+        let app = self.app(game);
+        if seq <= app.last_seq || app.reset_at.is_some_and(|reset| arrived <= reset) {
+            tracing::debug!(
+                "the GSI listener dropped a stale payload for {}",
+                game.as_str()
+            );
+            return Vec::new();
+        }
+        app.last_seq = seq;
+        app.tracker.observe(snapshot)
+    }
 }
 
 /// The lock, ignoring poisoning.
@@ -682,15 +767,20 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// it cannot defend against is a local process with enough CPU to starve the machine, which no
 /// listener can: that is a denial of service against the whole PC, not against this feature.
 ///
-/// The readers fold the payloads into the tracker in the order the requests were completed.
-fn serve(listener: TcpListener, config: &GsiConfig, sink: &EventSink, stop: &Arc<AtomicBool>) {
+/// The readers fold each game's payloads in the order the requests were completed.
+fn serve(
+    listener: TcpListener,
+    config: &GsiConfig,
+    sink: &EventSink,
+    stop: &Arc<AtomicBool>,
+    state: &Arc<Mutex<State>>,
+) {
     let queue = Arc::new(Queue::new());
-    let state = Arc::new(Mutex::new(State::default()));
 
     let mut readers = Vec::with_capacity(WORKERS);
     for n in 0..WORKERS {
         let worker_queue = Arc::clone(&queue);
-        let state = Arc::clone(&state);
+        let state = Arc::clone(state);
         let config = config.clone();
         let sink = sink.clone();
         let flag = Arc::clone(stop);
@@ -716,6 +806,9 @@ fn serve(listener: TcpListener, config: &GsiConfig, sink: &EventSink, stop: &Arc
     while !stop.load(Ordering::SeqCst) {
         let mut accepted_any = false;
         for _ in 0..ACCEPTS_PER_PASS {
+            // Stamp before the non-blocking accept. A reset during connection setup
+            // must also invalidate the job, even if its body is still arriving.
+            let arrived = Instant::now();
             match listener.accept() {
                 Ok((stream, _peer)) => {
                     // `_peer` is not logged: on a loopback bind it is `127.0.0.1` by definition.
@@ -728,14 +821,14 @@ fn serve(listener: TcpListener, config: &GsiConfig, sink: &EventSink, stop: &Arc
                     let _ = stream.set_nodelay(true);
                     if pending.len() >= MAX_PENDING {
                         if let Some(victim) = evict(&mut pending) {
-                            lock(&state).counters.busy();
+                            lock(state).counters.busy();
                             turn_away(victim.stream);
                         }
                     }
                     pending.push(Pending {
                         stream,
                         buf: Vec::new(),
-                        arrived: Instant::now(),
+                        arrived,
                         eof: false,
                     });
                 }
@@ -755,29 +848,35 @@ fn serve(listener: TcpListener, config: &GsiConfig, sink: &EventSink, stop: &Arc
             match intake_step(&mut pending[i], now, config) {
                 Step::Wait => i += 1,
                 step => {
-                    let Pending { stream, buf, .. } = pending.swap_remove(i);
+                    let Pending {
+                        stream,
+                        buf,
+                        arrived,
+                        ..
+                    } = pending.swap_remove(i);
                     match step {
                         Step::Wait => {}
                         Step::Gone => {}
                         Step::Refuse(reject) => {
-                            lock(&state).counters.refused(reject);
+                            lock(state).counters.refused(reject);
                             refuse(stream, reject.status());
                         }
                         Step::Dispatch(lane) => {
                             if lane == Lane::Anonymous && !limiter.allow(now) {
-                                lock(&state).counters.rate_limited();
+                                lock(state).counters.rate_limited();
                                 turn_away(stream);
                                 continue;
                             }
                             seq += 1;
                             let job = Job {
                                 stream,
+                                arrived,
                                 request: buf,
                                 seq,
                             };
                             if let Err(job) = queue.push(lane, job) {
                                 // The lane is full: refused whole rather than held.
-                                lock(&state).counters.busy();
+                                lock(state).counters.busy();
                                 turn_away(job.stream);
                             }
                         }
@@ -961,6 +1060,7 @@ fn serve_one(
 ) {
     let Job {
         mut stream,
+        arrived,
         request: raw,
         seq,
     } = job;
@@ -1043,14 +1143,7 @@ fn serve_one(
     // the same lock, so they leave in that order too.
     {
         let mut state = lock(state);
-        if seq <= state.last_seq {
-            // A payload that arrived after a later one: folding it in would move the
-            // baseline backwards, and the next delta would be reported as a jump.
-            tracing::debug!("the GSI listener dropped a payload that arrived out of order");
-            return;
-        }
-        state.last_seq = seq;
-        let events = state.tracker.observe(&snapshot);
+        let events = state.observe(&snapshot, seq, arrived);
         state.counters.accepted();
         for event in events {
             log_event(&event);
@@ -1229,6 +1322,129 @@ mod tests {
 
     fn snapshot(body: &str) -> GsiSnapshot {
         payload::parse(body.as_bytes()).expect("the fixture parses")
+    }
+
+    const CS2: &str = include_str!("../tests/fixtures/gsi_cs2_competitive.json");
+    const CS2_MENU: &str = include_str!("../tests/fixtures/gsi_cs2_menu.json");
+    const DOTA: &str = include_str!("../tests/fixtures/gsi_dota_in_game.json");
+
+    fn post(listener: &GsiListener, body: &str) {
+        use std::io::Write;
+        let mut stream = TcpStream::connect(listener.local_addr()).unwrap();
+        stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+        write!(
+            stream,
+            "POST {DEFAULT_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    }
+
+    #[test]
+    fn interleaved_apps_have_independent_match_boundaries_and_scoreboards() {
+        use crate::EventKind::{GameEnd, GameStart, Kill};
+        let (sink, events) = std::sync::mpsc::channel();
+        let listener = spawn(GsiConfig::new(0, "fixture-token-not-a-secret"), sink).unwrap();
+        post(&listener, CS2);
+        post(&listener, DOTA);
+        post(&listener, CS2);
+        post(&listener, CS2_MENU);
+        let mut next: serde_json::Value = serde_json::from_str(DOTA).unwrap();
+        next["player"]["kills"] = 5.into();
+        post(&listener, &next.to_string());
+        let events: Vec<_> = events.try_iter().collect();
+        assert_eq!(
+            events.iter().map(|event| event.kind).collect::<Vec<_>>(),
+            [GameStart, GameStart, GameEnd, Kill]
+        );
+        let end: serde_json::Value =
+            serde_json::from_str(events[2].payload.as_deref().unwrap()).unwrap();
+        assert_eq!(end["game"], "cs2");
+        assert_eq!(end["final_scoreboard"]["kills"], 12);
+        let kill: serde_json::Value =
+            serde_json::from_str(events[3].payload.as_deref().unwrap()).unwrap();
+        assert_eq!(kill["game"], "dota2");
+        assert_eq!(kill["delta"], 1);
+    }
+
+    #[test]
+    fn a_confirmed_exit_invalidates_only_that_apps_queue_and_allows_reattach() {
+        use crate::EventKind::{BombDefused, GameEnd, GameStart, Kill, RoundStart};
+        let (sink, events) = std::sync::mpsc::channel();
+        let token = "fixture-token-not-a-secret";
+        let listener = spawn(GsiConfig::new(0, token), sink).unwrap();
+        let reset = listener.reset_handle();
+        let observer = reset.clone();
+        assert!(!format!("{reset:?}").contains(token));
+
+        post(&listener, CS2);
+        post(&listener, DOTA);
+        let old_cs = events.try_recv().unwrap();
+        let dota = events.try_recv().unwrap();
+        assert!(observer.is_current(&old_cs));
+        reset.reset_game(Game::Cs2);
+        assert!(!observer.is_current(&old_cs));
+        assert!(observer.is_current(&dota));
+        assert!(observer.is_current(&GameEvent::bare(crate::Source::Lol, GameStart)));
+        assert!(!observer.is_current(&GameEvent::bare(crate::Source::Gsi, GameStart)));
+
+        // No menu or GameEnd arrived. The first snapshot of a new process can be identical.
+        post(&listener, DOTA);
+        post(&listener, CS2);
+        let start = events.try_recv().unwrap();
+        assert_eq!(start.kind, GameStart);
+        assert!(observer.is_current(&start));
+        assert!(events.try_recv().is_err());
+        let mut next: serde_json::Value = serde_json::from_str(CS2).unwrap();
+        next["player"]["match_stats"]["kills"] = 13.into();
+        next["map"]["round"] = 6.into();
+        next["bomb"]["state"] = "defused".into();
+        post(&listener, &next.to_string());
+        post(&listener, CS2_MENU);
+        let queued: Vec<_> = events.try_iter().collect();
+        assert_eq!(
+            queued.iter().map(|event| event.kind).collect::<Vec<_>>(),
+            [Kill, RoundStart, BombDefused, GameEnd]
+        );
+        assert!(queued.iter().all(|e| observer.is_current(e)));
+        reset.reset_game(Game::Cs2);
+        assert!(queued.iter().all(|e| !observer.is_current(e)));
+        assert!(observer.is_current(&dota));
+
+        listener.stop();
+        assert_eq!(
+            events.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+        assert!(!observer.is_current(&dota));
+        reset.reset_game(Game::Dota2);
+    }
+
+    #[test]
+    fn stale_connections_cannot_restart_a_game_or_advance_another_apps_sequence() {
+        let state = Arc::new(Mutex::new(State::default()));
+        let reset = GsiReset(Arc::downgrade(&state));
+        let earlier = Instant::now();
+        reset.reset_game(Game::Cs2);
+        let mut state = lock(&state);
+        let later = state.cs2.reset_at.unwrap() + Duration::from_millis(1);
+        let cs = snapshot(CS2);
+        // Already accepted, still parsing when the process stopped.
+        assert!(state.observe(&cs, 8, earlier).is_empty());
+        assert_eq!(
+            state.observe(&cs, 5, later)[0].kind,
+            crate::EventKind::GameStart
+        );
+        assert!(state.observe(&snapshot(CS2_MENU), 4, later).is_empty());
+        // An older but unrelated Dota POST completed parsing after the CS2 heartbeat.
+        assert_eq!(
+            state.observe(&snapshot(DOTA), 3, earlier)[0].kind,
+            crate::EventKind::GameStart
+        );
+        assert!(state.observe(&cs, 6, later).is_empty());
     }
 
     #[test]
@@ -1548,6 +1764,7 @@ mod tests {
             lane,
             Job {
                 stream: server,
+                arrived: Instant::now(),
                 request: Vec::new(),
                 seq,
             },

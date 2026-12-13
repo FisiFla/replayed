@@ -14,12 +14,13 @@
 #![allow(clippy::unwrap_used)]
 
 use replayed_media::export::{self, ExportPreset};
-use replayed_media::{edit, FfmpegBinaries};
+use replayed_media::{edit, stream_layout, AudioLayout, FfmpegBinaries};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const GAME_HZ: u32 = 200;
 const MIC_HZ: u32 = 6000;
+const APP_HZ: u32 = 1050;
 
 /// Louder than this at a tone's frequency: the tone is in the track.
 const PRESENT_DB: f64 = -40.0;
@@ -33,40 +34,50 @@ fn ffmpeg() -> FfmpegBinaries {
 /// 2s of video, the game audio and the microphone, tagged as the encoder tags a recording.
 /// `fragmented` writes it the way the replay buffer holds it in memory.
 fn recording(dir: &Path, name: &str, fragmented: bool) -> PathBuf {
+    recording_with_audio(dir, name, fragmented, AudioLayout::GameMic)
+}
+
+fn recording_with_audio(dir: &Path, name: &str, fragmented: bool, audio: AudioLayout) -> PathBuf {
     let out = dir.join(name);
     let bin = ffmpeg();
     let mut cmd = Command::new(&bin.ffmpeg);
     cmd.args(["-v", "error", "-y", "-f", "lavfi", "-i"])
-        .arg("testsrc2=size=320x180:rate=30")
-        .args(["-f", "lavfi", "-i"])
-        .arg(format!("sine=frequency={GAME_HZ}:sample_rate=48000"))
-        .args(["-f", "lavfi", "-i"])
-        .arg(format!("sine=frequency={MIC_HZ}:sample_rate=48000"))
-        .args([
-            "-t",
-            "2",
-            "-map",
-            "0:v",
-            "-map",
-            "1:a",
-            "-map",
-            "2:a",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-pix_fmt",
-            "yuv420p",
-            "-g",
-            "30",
-            "-c:a",
-            "aac",
-            "-ac",
-            "2",
-        ]);
-    for (index, title) in edit::audio_titles(2).iter().enumerate() {
+        .arg("testsrc2=size=320x180:rate=30");
+    for &title in audio.titles() {
+        let hz = match title {
+            edit::GAME_AUDIO_TITLE => GAME_HZ,
+            edit::MICROPHONE_TITLE => MIC_HZ,
+            edit::APPLICATION_TITLE => APP_HZ,
+            _ => panic!("a recording cannot already have a mix"),
+        };
+        cmd.args(["-f", "lavfi", "-i"])
+            .arg(format!("sine=frequency={hz}:sample_rate=48000"));
+    }
+    cmd.args(["-t", "2", "-map", "0:v"]);
+    for input in 1..=audio.titles().len() {
+        cmd.arg("-map").arg(format!("{input}:a"));
+    }
+    cmd.args([
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-g",
+        "30",
+        "-c:a",
+        "aac",
+        "-ac",
+        "2",
+    ]);
+    for (index, title) in audio.titles().iter().enumerate() {
         cmd.arg(format!("-metadata:s:a:{index}"))
             .arg(format!("title={title}"));
+        if audio.has_application() {
+            cmd.arg(format!("-metadata:s:a:{index}"))
+                .arg(format!("handler_name={title}"));
+        }
     }
     if fragmented {
         cmd.args(["-movflags", "frag_keyframe+empty_moov", "-f", "mp4"]);
@@ -158,7 +169,13 @@ fn a_clip_saved_from_memory_with_a_microphone_leads_with_a_mix_of_both() {
     let held = recording(dir.path(), "held.mp4", true);
     let clip = dir.path().join("clip.mp4");
 
-    edit::remux_stream_lossless(&bin, std::fs::read(&held).unwrap(), &clip, 2).expect("the save");
+    edit::remux_stream_lossless(
+        &bin,
+        std::fs::read(&held).unwrap(),
+        &clip,
+        AudioLayout::GameMic,
+    )
+    .expect("the save");
 
     assert_mix_leads(&bin, &clip);
 }
@@ -173,7 +190,7 @@ fn a_clip_cut_from_segments_with_a_microphone_leads_with_a_mix_of_both() {
     let total = edit::write_concat_list(&[a, b], &list).unwrap();
     let clip = dir.path().join("clip.mp4");
 
-    edit::concat_clip_sized(&bin, &list, &clip, total, 2).expect("the clip");
+    edit::concat_clip_sized(&bin, &list, &clip, total, AudioLayout::GameMic).expect("the clip");
 
     assert_mix_leads(&bin, &clip);
 }
@@ -188,7 +205,8 @@ fn a_session_file_is_not_given_a_mix() {
     let total = edit::write_concat_list(&[a], &list).unwrap();
     let session = dir.path().join("session.mp4");
 
-    edit::concat_lossless_sized(&bin, &list, &session, total, 2).expect("the session");
+    edit::concat_lossless_sized(&bin, &list, &session, total, AudioLayout::GameMic)
+        .expect("the session");
 
     assert_eq!(
         audio_names(&bin, &session),
@@ -203,7 +221,13 @@ fn a_trim_of_a_mixed_clip_keeps_the_mix_and_the_names() {
     let bin = ffmpeg();
     let held = recording(dir.path(), "held.mp4", true);
     let clip = dir.path().join("clip.mp4");
-    edit::remux_stream_lossless(&bin, std::fs::read(&held).unwrap(), &clip, 2).unwrap();
+    edit::remux_stream_lossless(
+        &bin,
+        std::fs::read(&held).unwrap(),
+        &clip,
+        AudioLayout::GameMic,
+    )
+    .unwrap();
     let trimmed = dir.path().join("trimmed.mp4");
 
     edit::trim_lossless(&bin, &clip, &trimmed, 0, 1000).expect("the trim");
@@ -220,7 +244,13 @@ fn an_export_carries_the_voice_with_or_without_a_mix_in_the_source() {
     let two_tracks = recording(dir.path(), "session.mp4", false);
     let held = recording(dir.path(), "held.mp4", true);
     let mixed = dir.path().join("clip.mp4");
-    edit::remux_stream_lossless(&bin, std::fs::read(&held).unwrap(), &mixed, 2).unwrap();
+    edit::remux_stream_lossless(
+        &bin,
+        std::fs::read(&held).unwrap(),
+        &mixed,
+        AudioLayout::GameMic,
+    )
+    .unwrap();
 
     for (src, preset) in [
         (&two_tracks, ExportPreset::Discord),
@@ -252,7 +282,7 @@ fn an_export_carries_the_voice_with_or_without_a_mix_in_the_source() {
 }
 
 #[test]
-fn three_audio_tracks_are_the_mix_the_game_and_the_microphone() {
+fn legacy_game_and_microphone_titles_stay_compatible() {
     assert_eq!(edit::audio_titles(1), vec![edit::GAME_AUDIO_TITLE]);
     assert_eq!(
         edit::audio_titles(2),
@@ -266,4 +296,105 @@ fn three_audio_tracks_are_the_mix_the_game_and_the_microphone() {
             edit::MICROPHONE_TITLE
         ]
     );
+}
+
+/// Hash the original compressed video and audio packets without the container or leading mix.
+fn original_packets(bin: &FfmpegBinaries, path: &Path, audio: AudioLayout) -> Vec<u8> {
+    let mut cmd = Command::new(&bin.ffmpeg);
+    cmd.args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-map", "0:v"]);
+    for index in usize::from(audio.has_mix())..audio.titles().len() {
+        cmd.arg("-map").arg(format!("0:a:{index}"));
+    }
+    let out = cmd
+        .args(["-c", "copy", "-f", "streamhash", "-"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+#[test]
+fn application_clips_keep_original_packets_and_play_all_sources_once() {
+    let bin = ffmpeg();
+    for (audio, expected) in [
+        (AudioLayout::GameApp, AudioLayout::MixedGameApp),
+        (AudioLayout::GameMicApp, AudioLayout::MixedGameMicApp),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let held = recording_with_audio(dir.path(), "held.mp4", true, audio);
+        let clip = dir.path().join("clip.mp4");
+        let session = dir.path().join("session.mp4");
+        edit::remux_lossless(&bin, &held, &session).unwrap();
+        assert_eq!(
+            stream_layout(&bin, &session)
+                .unwrap()
+                .audio_layout()
+                .unwrap(),
+            audio
+        );
+        edit::remux_stream_lossless(&bin, std::fs::read(&held).unwrap(), &clip, audio).unwrap();
+        assert_eq!(audio_names(&bin, &clip), names(expected.titles()));
+        assert_eq!(
+            original_packets(&bin, &clip, expected),
+            original_packets(&bin, &held, audio)
+        );
+        for hz in [GAME_HZ, APP_HZ, MIC_HZ] {
+            let present = level_at(&bin, &clip, 0, hz) > PRESENT_DB;
+            assert_eq!(
+                present,
+                hz != MIC_HZ || audio.has_mic(),
+                "{hz} Hz in {audio:?}"
+            );
+        }
+
+        let extracted = dir.path().join("extracted.mp4");
+        edit::trim_clip_lossless(&bin, &session, &extracted, 250, 1500).unwrap();
+        edit::add_chapters(
+            &bin,
+            &extracted,
+            &[edit::Chapter {
+                start_ms: 0,
+                title: "Mark".into(),
+            }],
+            1250,
+        )
+        .unwrap();
+        let trimmed = dir.path().join("trimmed.mp4");
+        edit::trim_lossless(&bin, &extracted, &trimmed, 0, 900).unwrap();
+        let combined = dir.path().join("combined.mp4");
+        edit::combine_lossless(&bin, &[trimmed.clone(), trimmed], &combined).unwrap();
+        for path in [&clip, &extracted, &combined] {
+            assert_eq!(
+                stream_layout(&bin, path).unwrap().audio_layout().unwrap(),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn equal_counts_cannot_join_different_sources_or_a_mix_with_three_originals() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = ffmpeg();
+    let mic = recording(dir.path(), "mic.mp4", false);
+    let app = recording_with_audio(dir.path(), "app.mp4", false, AudioLayout::GameApp);
+    let both = recording_with_audio(dir.path(), "both.mp4", false, AudioLayout::GameMicApp);
+    let mixed = dir.path().join("mixed.mp4");
+    edit::trim_clip_lossless(&bin, &app, &mixed, 0, 1200).unwrap();
+    let out = dir.path().join("wrong.mp4");
+    for inputs in [[mic, app], [both, mixed]] {
+        let error = edit::combine_lossless(&bin, &inputs, &out).unwrap_err();
+        assert!(
+            error.to_string().contains("differs in stream layout"),
+            "{error:#}"
+        );
+        edit::check_concat_layout_tolerating_tail(&bin, &inputs).unwrap_err();
+        assert!(!out.exists());
+    }
 }

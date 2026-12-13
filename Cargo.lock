@@ -954,6 +954,7 @@ dependencies = [
  "anyhow",
  "libc",
  "replayed-capture",
+ "replayed-loopback",
  "replayed-media",
  "tempfile",
  "tracing",
@@ -970,6 +971,7 @@ dependencies = [
  "p256",
  "rand_core 0.6.4",
  "rcgen",
+ "replayed-loopback",
  "rsa",
  "serde",
  "serde_json",
@@ -977,6 +979,13 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
+ "windows",
+]
+
+[[package]]
+name = "replayed-loopback"
+version = "0.3.0-rc.1"
+dependencies = [
  "windows",
 ]
 

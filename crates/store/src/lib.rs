@@ -11,10 +11,12 @@
 
 pub mod cleanup;
 pub mod matches;
+mod organization;
 pub mod prune;
 pub mod retention;
 pub mod roots;
 
+pub use organization::{ClipOrganization, MAX_COLLECTION_BATCH, MAX_COLLECTION_NAME_CHARS};
 pub use roots::LibraryRoots;
 use roots::Target;
 
@@ -27,9 +29,9 @@ use std::time::Duration;
 /// losing a row (see [`Store::migrate`]): v2 the session columns, v3 the media-clock anchor of a
 /// session's event timeline, v4 the media length that timeline is plotted against, v5 the clip
 /// library's title, game and tags, v6 the kind of artefact a clip row names (a video or a
-/// screenshot), v7 the `events.clip_id` index and the `pending_deletes` table (see
-/// [`V7_DDL`]).
-const SCHEMA_VERSION: i32 = 7;
+/// screenshot), v7 the `events.clip_id` index and the `pending_deletes` table, v8 the library's
+/// trash and collection memberships.
+const SCHEMA_VERSION: i32 = 8;
 
 /// The mode of a session the ring buffer opened: the row groups the clips and events of one
 /// buffer run, and there is no concatenated session file.
@@ -185,6 +187,20 @@ const V7_DDL: &str = r#"
                 path      TEXT NOT NULL,
                 queued_at INTEGER NOT NULL
             );
+            "#;
+
+/// Both keys start with the clip id so deletion, including by retention, can cascade without
+/// scanning the library. A collection exists exactly while it has a member.
+const V8_DDL: &str = r#"
+            CREATE TABLE IF NOT EXISTS clip_trash (
+                clip_id       INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,
+                trashed_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS clip_collections (
+                clip_id INTEGER NOT NULL REFERENCES clips(id) ON DELETE CASCADE,
+                name    TEXT NOT NULL,
+                PRIMARY KEY (clip_id, name)
+            ) WITHOUT ROWID;
             "#;
 
 /// The v5 tag table: one row per (clip, tag). Tags are normalized by [`normalize_tag`] before
@@ -447,6 +463,7 @@ impl Store {
     /// other connection to collide with, but the two paths must not differ in anything else.
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory().context("opening in-memory db")?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         conn.busy_timeout(BUSY_TIMEOUT)
             .context("setting the in-memory db's busy timeout")?;
         Ok(Self { conn })
@@ -459,6 +476,9 @@ impl Store {
     /// instead of waiting for it.
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        // Per connection, even on a current database opened without running migrate again.
+        // Otherwise deleted rows can leave metadata behind for a reused clip id.
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         conn.busy_timeout(BUSY_TIMEOUT)
             .with_context(|| format!("setting the busy timeout on {}", path.display()))?;
         Ok(Self { conn })
@@ -487,7 +507,6 @@ impl Store {
     /// waited for, with the busy timeout) *before* anything is read, and `user_version` is read
     /// again under it, so the second process finds the work done and returns. A transaction also
     /// means an interrupted upgrade rolls back whole rather than leaving a half-built table.
-    /// `foreign_keys` is set before the transaction because SQLite ignores that pragma inside one.
     pub fn migrate(&self) -> Result<()> {
         let current = self.schema_version()?;
         if current > SCHEMA_VERSION {
@@ -504,7 +523,6 @@ impl Store {
         // version this process saw. If another process upgraded in between, the backup is of a
         // newer file than its name says: harmless, and still a restore point.
         self.backup_before_migration(current)?;
-        self.conn.execute_batch("PRAGMA foreign_keys = ON;")?;
 
         let tx = self.immediate_tx()?;
         let current = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))?;
@@ -536,6 +554,9 @@ impl Store {
         }
         if current < 7 {
             tx.execute_batch(V7_DDL)?;
+        }
+        if current < 8 {
+            tx.execute_batch(V8_DDL)?;
         }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
         tx.commit()?;
@@ -769,7 +790,7 @@ impl Store {
 
     /// Write one `events` row and return its id.
     ///
-    /// The foreign key on `clip_id` is enforced (the migration turns `foreign_keys` on for this
+    /// The foreign key on `clip_id` is enforced (opening the store turns `foreign_keys` on for this
     /// connection), so an event cannot point at a clip that does not exist.
     pub fn insert_event(&self, event: &NewEvent) -> Result<i64> {
         self.conn.execute(
@@ -855,12 +876,24 @@ impl Store {
     /// footage, so they are kept with `clip_id` NULL (the state a marker has). Both writes are one
     /// transaction, so a crash cannot leave events detached from a clip that still exists.
     pub fn delete_clip_returning_path(&self, id: i64) -> Result<Option<String>> {
+        self.delete_clip(id, false)
+    }
+
+    /// Permanently delete from trash only. Checking under the same writer lock as the delete
+    /// makes a stale confirmation harmless if another window restored the item first.
+    /// Missing and restored clips both return `None` without detaching events or returning a path.
+    pub fn delete_trashed_clip_returning_path(&self, id: i64) -> Result<Option<String>> {
+        self.delete_clip(id, true)
+    }
+
+    fn delete_clip(&self, id: i64, require_trashed: bool) -> Result<Option<String>> {
         let tx = self.immediate_tx()?;
-        let path: Option<String> = tx
-            .query_row("SELECT path FROM clips WHERE id = ?1", params![id], |r| {
-                r.get(0)
-            })
-            .optional()?;
+        let lookup = if require_trashed {
+            "SELECT path FROM clips JOIN clip_trash ON clip_id = id WHERE id = ?1"
+        } else {
+            "SELECT path FROM clips WHERE id = ?1"
+        };
+        let path: Option<String> = tx.query_row(lookup, [id], |r| r.get(0)).optional()?;
         let Some(path) = path else {
             return Ok(None);
         };
@@ -1319,6 +1352,19 @@ impl Store {
         Ok(())
     }
 
+    /// File names that must not be reused even when missing on disk. Include pending
+    /// unlinks so a cleanup retry cannot delete a new, unindexed export. One snapshot
+    /// covers every numbered alternative without loading clip metadata or tags.
+    pub fn reserved_file_paths(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path FROM clips
+             UNION ALL SELECT final_path FROM sessions WHERE final_path IS NOT NULL
+             UNION ALL SELECT path FROM pending_deletes WHERE target IN ('clip_file', 'session_file')",
+        )?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Whether a live row names `path` as what `target` is. A tombstone whose path a *new* row has
     /// since adopted (the same file name re-recorded while the old unlink kept failing) must not be
     /// removed: it is somebody's footage again.
@@ -1530,6 +1576,8 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod organization;
 
     #[test]
     fn migrating_is_idempotent() {
@@ -3087,6 +3135,33 @@ mod tests {
             1,
             "only the forgotten one is dropped"
         );
+    }
+
+    #[test]
+    fn pending_unlinks_keep_file_names_reserved_until_cleanup_finishes() {
+        let s = Store::open_in_memory().unwrap();
+        s.migrate().unwrap();
+        let clip = s.insert_clip(&new_clip("/clips/a.mp4")).unwrap();
+        let session = ended_session(
+            &s,
+            SESSION_MODE_SESSION,
+            "/sessions/session-1",
+            Some("/sessions/session-1.mp4"),
+        );
+        let reserved = || {
+            let mut paths = s.reserved_file_paths().unwrap();
+            paths.sort();
+            paths
+        };
+        let files = ["/clips/a.mp4", "/sessions/session-1.mp4"];
+        assert_eq!(reserved(), files);
+        s.evict_clip(clip).unwrap();
+        s.evict_session(session).unwrap();
+        assert_eq!(reserved(), files);
+        for item in s.pending_deletes().unwrap() {
+            s.forget_pending(item.id).unwrap();
+        }
+        assert!(reserved().is_empty());
     }
 
     #[test]

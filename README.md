@@ -49,6 +49,12 @@ reviewers and developers, and assumes you are reading the source.
   The replay buffer keeps the last 30 seconds in memory, so the clip includes the seconds
   *before* you pressed the key. A game event can cut a clip for you, on the games listed in
   [the user guide](docs/USER-GUIDE.md#the-games-that-are-supported).
+- **Choose what to keep.** In [Automatic recording](docs/USER-GUIDE.md#automatic-recording-is-off-by-default),
+  choose manual clips, selected highlights, full matches or full sessions by game. Then
+  press **Start recording** to arm the watcher.
+- **Review and edit.** Build a reel from match markers or [arrange cuts](docs/USER-GUIDE.md#combining-clips-and-exporting-one)
+  from several clips. Adjust game, microphone and one optional application track on export.
+  The Library includes [collections and Recently deleted](docs/USER-GUIDE.md#collections-and-recently-deleted).
 - **Where things live.** Everything is under `%LOCALAPPDATA%\replayed` — the clips, the index,
   the logs and the settings. There is no account, no telemetry and no upload.
 
@@ -73,7 +79,7 @@ these is a bug, not a tradeoff.
 | 2 | **No Overwolf** | Any dependency on the Overwolf runtime, its SDK, or its ad-injection model |
 | 3 | **Minimal resource usage** | Bundled Chromium/Electron, always-on GPU readback, unbounded RAM buffers |
 | 4 | **Auto & manual clipping** | Hotkey-only clipping; game events must be able to trigger the buffer too |
-| 5 | **Instant scrubbing & trim** | Re-encoding on export. Trims are FFmpeg stream copies — keyframe-aligned, sub-second |
+| 5 | **Instant scrubbing & trim** | Video re-encoding for trims, joins or original-resolution exports. Only explicit size or format conversions encode the video again. |
 
 ---
 
@@ -108,6 +114,9 @@ test` proves none of the eight acceptance criteria.
 The [verification ledger](docs/verification-status.md) separates earlier Windows runs from
 this candidate's Mac tests. Game events have only been exercised with fixtures and mock servers.
 
+**Before trying the new build**, back up the library and configuration. It upgrades the
+database to v8 and saves settings as v2. See [rollback guidance](docs/runbooks/release-checklist.md#rollback-of-a-test-library).
+
 ---
 
 ## What replayed will not do
@@ -117,11 +126,11 @@ promise to add them later would be a promise to break one of the principles abov
 
 | Not planned | Why |
 |---|---|
-| **Automatic highlights for the eight provider-only games** (Valorant, Rainbow Six Siege, Overwatch 2, Fortnite, Apex Legends and the rest of the list Outplayed covers through its own game provider) | Those titles publish no local event API. The only way Outplayed gets their kills and rounds is a third-party game-events provider, which is Overwolf-adjacent and closed. **Full sessions still work for every one of them**: the watcher starts the recording when the game starts, the whole match is saved when it stops, and clips are taken on the hotkey with timeline markers. That is the honest parity tier, not a stand-in for highlights. |
+| **Highlights that require a third-party event provider** | Games without an integrated local feed, including Valorant and Rainbow Six Siege, support process detection, full sessions and manual clips. |
 | **Cloud upload, sharing, accounts, a profile** | Principle 1: zero cloud, zero logins. A clip leaves the machine when the user copies it somewhere and not before. |
 | **An effects editor** — transitions, filters, keyframes, speed ramps | Principle 5: trims are lossless stream copies and an export that re-encodes is not one. An effects editor is, by definition, a re-encoder. |
 | **A webcam overlay** | It would mean compositing a second capture source into every frame: a second capture path, a second encoder input, and a CPU or GPU composite the zero-copy path exists to avoid. |
-| **A software-encoder fallback in a release build** | `libx264` exists in this tree only behind the `test-encoders` feature, for CI and for a host with no GPU encoder. A release falls back to the configured rate with a named reason rather than to a CPU encoder that would cost the frame rate it is meant to protect. |
+| **Automatic CPU fallback during capture** | Live recording requires a working GPU encoder. The testing encoder stays behind a build feature. Converting a saved clip to another size or format is a separate, offline action. |
 
 ## Privacy
 
@@ -129,19 +138,20 @@ What this app records, and where it goes. Nothing in it phones home.
 
 **What is recorded**
 
-- **Your screen** (the captured display, via Windows Graphics Capture) and **the game's own
-  audio** (WASAPI *process* loopback on the watched game's process id, so voice chat and
-  music stay out of the clip; while no watched game is running the whole default output is
-  captured instead — `[capture] game_audio = "app"` is the default, `"system"` always takes
-  everything). These are kept in a rolling buffer (in RAM for the replay buffer; as
-  segments on disk for a full session) and only the window around a clip you take, or
-  a whole session you chose to record, is saved as a file.
+- **Your display or window** via Windows Graphics Capture and **game audio** via
+  WASAPI. With the default `[capture] game_audio = "app"`, the recorder targets the
+  watched game and its child processes. **Without a running game or supported process
+  loopback, this default can record the entire output device.** Choosing `"system"`
+  always captures the selected device. The separate application option below requires
+  process isolation. A replay buffer holds footage in RAM. Saving a full session also
+  writes video to disk.
 - **Your microphone, only if you turn it on.** It is off by default (`[mic] enabled`) and goes on
   its own audio track.
-- **Game events**, only while a recording runs and the matching source is enabled: kills,
-  objectives and round boundaries from League of Legends (Riot's local Live Client API) and
-  CS2 / Dota 2 (Valve's Game State Integration). They are stored as markers beside the clip or
-  session they belong to.
+- **One optional application**, including its child processes. Entering an executable in
+  *Separate application audio* requires process isolation for both game and app. Absent
+  processes leave silence on their track. Both tracks are audible in the default clip mix.
+- **Game events** while watching or recording. League, CS2, Dota 2 and optionally Rocket
+  League can mark a timeline and start or end a match. See the [game list](docs/USER-GUIDE.md#the-games-that-are-supported).
 - **A clip index** (a local SQLite database: clip and session paths, sizes, durations, favourite
   flags, the marker rows) and **a log file** of the app's own warnings and errors. The log
   holds file paths and error text, never the GSI token and never footage.
@@ -150,16 +160,19 @@ What this app records, and where it goes. Nothing in it phones home.
 `events.payload` column and in the log: in-game **player names**, kill/death/assist totals, and
 for League the match **scoreboard** — every player's name, champion, team, kills, deaths,
 assists and an `is_local` flag. It is a record of the match, not a clip of it. The GSI token
-and the footage are never in either place.
+and the footage are never in either place. The Rocket League reader discards player
+names and match identifiers before publishing an event.
 
 **Where it lives.** All of it is under one per-user folder (`%LOCALAPPDATA%\replayed`: the
 config, the database, the logs, the thumbnails and, unless you chose another folder in
-Settings, the clips). Deleting a clip or session in the app deletes its files; uninstalling does
-not delete your clips.
+Settings, the clips). Moving a clip to Recently deleted leaves the file in place, subject
+to the usual cleanup rules. Permanent deletion, session deletion and storage cleanup remove
+the files. Uninstalling leaves your clips in place.
 
 **Local only.** There is no account, no sign-in, no telemetry, no crash reporting, no analytics
 and no upload. The network traffic the app creates is to your own machine: it polls
 `127.0.0.1:2999` for League events and, if enabled, listens on `127.0.0.1` for CS2 / Dota 2.
+The optional Rocket League reader checks the peer process on `127.0.0.1:49123` before reading.
 The listener binds loopback only and rejects any request without its generated token; a test
 in `crates/events` asserts that nothing else in that crate opens a socket to a non-loopback
 address.
@@ -172,12 +185,12 @@ if you press **Download and install**, one download of the installer from the sa
 There is no check at startup, no polling, no background task and no telemetry — if you never
 press the button, nothing is ever requested. What it downloads is checked against the
 minisign public key this build was made with, and a file that does not match is refused
-before anything is installed; the private half of that key lives in the release pipeline's
-secrets and never ships.
+before anything is installed. The release workflow requires the corresponding private
+key in the protected signing environment. That key is never part of the application.
 
 **Your input.** The app never sends keystrokes or mouse input and never writes to a game
 client's API. The Settings button that installs the Game State Integration file writes exactly
-one file into the game's own `cfg` folder, only when you press it.
+one file into the game's own `cfg` folder. The desktop can refresh an existing integration when recording starts.
 
 ---
 
@@ -232,10 +245,10 @@ nothing to the disk at all**. (A full *session* recording does write segments to
 `[trigger − pre_seconds, trigger + post_seconds]` and hands it to `media` for a
 lossless `-c copy` container remux.
 
-**Lossless trim.** Every trim is `ffmpeg -ss <t> -i in -c copy out`. No decode, no
-encode, no quality loss. The consequence is honest and intentional: cuts snap to the
-nearest keyframe. Clip export works around this by forcing a keyframe on the buffer
-boundary; arbitrary scrubbing trims accept keyframe granularity.
+**Lossless edits.** Trims, sequences and highlight reels copy video packets. A cut
+can start at the preceding keyframe. An MP4 player may hide lead-in still present
+in the file. Do not rely on these edits for redaction. Joins require compatible
+stream layouts, including matching audio roles and time bases.
 
 **Background operation (the desktop app).** `replayed.exe` is a tray application: the
 window is a review pane you open when you want it, and *closing* it hides it, because a
@@ -254,13 +267,14 @@ start_with_system` (default `false`) is the Windows Run-key entry; it starts the
 stops the recorder and finalises the segment in flight; installing an update asks first, because
 the updater's own exit bypasses that path.
 
-**Game events.** Two local-only sources, no network egress:
+**Game events.** Three integrations use local connections while watching or recording.
 - *League of Legends* — poll `https://127.0.0.1:2999/liveclientdata/allgamedata`
   (its certificate is issued by a root the client pins) for kills/deaths/objectives. On by
-  default (`[events] lol_poll_enabled`); it only runs while a recording is running.
+  default (`[events] lol_poll_enabled`).
 - *CS2 / Dota 2* — a `127.0.0.1`-bound HTTP listener consuming Valve's Game State
   Integration POSTs via a user-installed config file.
-- *Everything else* — the global hotkey path, which needs no integration at all.
+- *Rocket League* — an optional read-only Stats API connection to `127.0.0.1:49123`.
+- *Other games* — manual clips and full sessions work without a game-event feed.
 
 The one request that leaves the machine is the update check you ask for in *Settings →
 Updates*, and it goes to this project's own GitHub release page — see the
@@ -276,7 +290,7 @@ Updates*, and it goes to this project's own GitHub release page — see the
 | GUI shell | **Tauri v2** | Uses the OS webview (WebView2) — no bundled Chromium, ~10 MB shell |
 | Frontend | **Vite + Svelte** | Small runtime, fine-grained reactivity fits a live timeline well |
 | Capture | **Windows Graphics Capture** (no fallback backend; off Windows a synthetic stub) | Supported on Win10 1903+, per-window capture, no hook injection |
-| Audio | **WASAPI process loopback** of the watched game, falling back to the whole default render endpoint; a separate **WASAPI microphone** track of its own | Game audio isn't a capture device; loopback needs no virtual audio driver |
+| Audio | **WASAPI** game or device audio, optional microphone and application tracks. Separate application audio disables desktop fallback | Game audio isn't a capture device; loopback needs no virtual audio driver |
 | Encode | **NVENC / QuickSync / AMD AMF** in-process, through a Media Foundation hardware MFT; the bundled `ffmpeg` sidecar only *copies* the resulting stream | Hardware encoding on the GPU at near-zero CPU cost, and one code path for all three vendors. `encode.zero_copy` unset means the hardware path whenever the hardware is there; `false` hands the frames back to ffmpeg's encoder |
 | Video I/O | **Bundled `ffmpeg`/`ffprobe` sidecars** | Lossless `-c copy`, thumbnails, remux — no libav build in-tree |
 | Index | **SQLite (rusqlite, bundled)** | Single-file, zero-config, embedded; indexes matches/timestamps/tags |
@@ -308,7 +322,8 @@ replayed/
 │   ├── replay/                 # ring buffer, segment ledger, trigger windows, clip splice
 │   ├── recorder/               # the recording engine both front-ends drive
 │   ├── media/                  # ffmpeg/ffprobe sidecar driver, lossless trim
-│   ├── events/                 # LoL Live Client, CS2/Dota2 GSI
+│   ├── events/                 # LoL Live Client, CS2/Dota2 GSI, Rocket League Stats API
+│   ├── loopback/               # Windows TCP connection owner checks for audio and events
 │   └── store/                  # SQLite schema + clip/session/event index, cleanup policy
 ├── apps/
 │   ├── replayed-cli/          # headless binary: a hotkey driver over `recorder`
@@ -342,9 +357,9 @@ caused bugs here. The architecture is described above; Phase 1 acceptance is in 
 
 ### Game event integrations (Phase 4)
 
-Two sources, both **loopback-only by construction** and both configured from `[events]` in
-the config file (the League poll is on by default; the GSI listener is on at its default port and
-`gsi_port = 0` turns it off):
+Three loopback integrations cover four games. The League poll and GSI listener are
+enabled by default in `[events]`. Set `gsi_port = 0` to turn off GSI. Rocket League
+requires an explicit game profile and the game's own opt-in.
 
 - **League of Legends** — polls Riot's Live Client Data API
   (`https://127.0.0.1:2999/liveclientdata/allgamedata`) once a second while a game is
@@ -363,11 +378,14 @@ the config file (the League poll is on by default; the GSI listener is on at its
   by an earlier build (one shared token) is refreshed by the desktop app when a recording starts,
   and has to be installed again with the CLI.
 
-An event takes a clip through **the hotkey's own trigger** — same pre-roll, same post-roll,
-same lossless splice in media time — and writes why it was taken into the `events` table,
-linked to the clip. A kill, a bomb or the end of a match clips; a round boundary is recorded
-as a timeline marker without taking footage. No game has been contacted to verify any of
-this yet: the payloads are canned fixtures and the servers are mocks in the test process.
+- **Rocket League** uses the [Stats API](https://www.rocketleague.com/developer/stats-api).
+  Add `RocketLeague.exe` by process name and follow the [setup guide](docs/USER-GUIDE.md#enabling-rocket-league-events).
+  Replayed verifies the local peer, reads match-wide goals, crossbar hits and match
+  boundaries, and sends no application data.
+
+Selected highlights use the same lossless clip path as the hotkey. Per-event timings
+can override the default clip length. Full match and full session keep event markers and
+allow manual clips. None of these integrations has been verified against a live game.
 
 ---
 

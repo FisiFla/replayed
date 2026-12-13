@@ -179,11 +179,13 @@ export function describeHotkey(
  * caught. `null` until the first status arrives — the panel shows nothing rather than a
  * verdict about a recorder it has not heard from.
  */
-export function describeAutoRecord(status: RecordingStatus | null): string | null {
+export function describeAutoRecord(status: RecordingStatus | null, enabled = false): string | null {
   if (status === null) return null;
-  if (!status.watching_games) return 'Automatic recording is off.';
+  if (!status.watching_games) {
+    return enabled ? 'Press Start recording to watch for games.' : 'Automatic recording is off.';
+  }
   if (status.matched_game !== null) return `${status.matched_game} detected — recording.`;
-  return 'Watching for a game — recording starts on match.';
+  return 'Watching for a game or match to start.';
 }
 
 /**

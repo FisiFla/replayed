@@ -25,6 +25,12 @@ const MAX_PACKETS_PER_POLL: usize = 16;
 #[error("the audio endpoint behind the capture stream went away: {0}")]
 pub(crate) struct SourceGone(pub String);
 
+/// A selected process is not running. Waiting is normal and should not produce a
+/// health warning or suppress a later warning if activation really fails.
+#[derive(Debug, thiserror::Error)]
+#[error("waiting for the selected application to start")]
+pub(crate) struct SourceAbsent;
+
 /// Opens capture streams, and names which one should be open right now.
 pub(crate) trait SourceOpener {
     type Stream: PacketSource;
@@ -65,14 +71,24 @@ impl<O: SourceOpener> RecoveringSource<O> {
             .open()
             .context("opening the first audio source: the recording cannot start without it")?;
         Ok(Self {
-            opener,
             stream: Some(stream),
+            generation: 1,
+            ..Self::waiting(opener, timeline, now)
+        })
+    }
+
+    /// Begin on the same timeline as a live source, but with no stream yet.
+    /// The first poll tries to open it. An isolated app may start after recording.
+    pub fn waiting(opener: O, timeline: AudioTimeline, now: Duration) -> Self {
+        Self {
+            opener,
+            stream: None,
             timeline,
             retry_at: now,
             next_switch_check: now + SWITCH_CHECK_INTERVAL,
-            generation: 1,
+            generation: 0,
             failed_reopens: 0,
-        })
+        }
     }
 
     pub fn stream(&self) -> Option<&O::Stream> {
@@ -149,6 +165,10 @@ impl<O: SourceOpener> RecoveringSource<O> {
                 self.generation += 1;
                 self.failed_reopens = 0;
                 self.next_switch_check = now + SWITCH_CHECK_INTERVAL;
+            }
+            Err(e) if e.is::<SourceAbsent>() => {
+                self.failed_reopens = 0;
+                self.retry_at = now + RETRY_INTERVAL;
             }
             Err(e) => {
                 if self.failed_reopens == 0 {

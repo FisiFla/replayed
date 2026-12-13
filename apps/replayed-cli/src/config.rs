@@ -115,6 +115,9 @@ impl Config {
     /// audio off (refused by the recorder itself).
     fn validate(&self) -> Result<()> {
         replayed_recorder::config::validate(&self.buffer, &self.encode, &self.storage)?;
+        self.events.validate_profiles(&self.games)?;
+        self.capture
+            .validate_application_audio(self.audio.enabled, &self.games.watch)?;
         self.validate_cli_rules()
     }
 
@@ -158,12 +161,12 @@ mod tests {
     #[test]
     fn a_newer_schema_version_is_refused_and_an_absent_one_is_accepted() {
         let example = include_str!("../../../config.example.toml");
-        let newer = example.replace("schema_version = 1", "schema_version = 2");
+        let newer = example.replace("schema_version = 2", "schema_version = 3");
         assert_ne!(newer, example);
         let err = Config::from_toml(&newer).expect_err("a layout from the future must not load");
-        assert!(format!("{err:#}").contains("schema version 2"), "{err:#}");
+        assert!(format!("{err:#}").contains("schema version 3"), "{err:#}");
 
-        let legacy = example.replace("schema_version = 1\n", "");
+        let legacy = example.replace("schema_version = 2\n", "");
         assert!(
             Config::from_toml(&legacy).is_ok(),
             "files from before the field are version 1"

@@ -376,7 +376,7 @@ jobs:
           "name=$($exe.Name)" >> $env:GITHUB_OUTPUT
           "sha256=$hash" >> $env:GITHUB_OUTPUT
 
-      - name: Verify the installed media tools and run the binary guard
+      - name: Verify the installed media tools, exports and binary imports
         shell: pwsh
         env:
           INSTALLER_PATH: ${{ steps.installer.outputs.path }}
@@ -389,6 +389,9 @@ jobs:
           if ($exes.Count -ne 1) { throw "expected one replayed.exe in the installer, found $($exes.Count)" }
           & python -I scripts/check-bundled-sidecars.py $exes[0].Directory.FullName
           if ($LASTEXITCODE -ne 0) { throw "the installer media tools do not match the reviewed pair" }
+          $env:REPLAYED_TEST_SIDECARS = Join-Path $exes[0].Directory.FullName 'binaries'
+          & cargo test --locked -p replayed-media --test export_audio
+          if ($LASTEXITCODE -ne 0) { throw "the installed media tools failed the export checks" }
           & bash scripts/check-forbidden-apis.sh --binary $exes[0].FullName
           if ($LASTEXITCODE -ne 0) {
             throw "the executable the installer ships names a forbidden Windows API (docs/anti-cheat.md)"

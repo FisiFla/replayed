@@ -20,7 +20,7 @@ use serde::de::DeserializeOwned;
 use std::fmt;
 
 /// The layout version this build reads and writes.
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// The top-level key that carries the version.
 pub const SCHEMA_VERSION_KEY: &str = "schema_version";
@@ -29,8 +29,10 @@ pub const SCHEMA_VERSION_KEY: &str = "schema_version";
 pub type Migration = fn(&mut toml::Table);
 
 /// `MIGRATIONS[i]` upgrades version `i + 1` to `i + 2`, so its length is always
-/// `CURRENT_SCHEMA_VERSION - 1`. Version 1 is the baseline, hence empty.
-pub const MIGRATIONS: &[Migration] = &[];
+/// `CURRENT_SCHEMA_VERSION - 1`. Version 2 adds optional per-game capture overrides. A v1
+/// entry inherits the global settings unchanged. The version stamp prevents an earlier
+/// build from ignoring an explicit manual-only profile and saving a full session.
+pub const MIGRATIONS: &[Migration] = &[|_| {}];
 
 /// Why a config file's version could not be accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,7 +249,7 @@ mod tests {
         ));
         assert!(matches!(parse::<S>("x ="), Err(ParseError::Toml(_))));
         assert!(matches!(
-            parse::<S>("schema_version = 2\nx = 5\n"),
+            parse::<S>("schema_version = 3\nx = 5\n"),
             Err(ParseError::Schema(_))
         ));
     }

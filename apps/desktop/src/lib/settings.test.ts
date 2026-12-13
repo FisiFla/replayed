@@ -36,7 +36,7 @@ function settings(overrides: Partial<SettingsDto> = {}): SettingsDto {
     capture_monitor: 0,
     capture_window: '',
     mic_device: '',
-    output_device: '',
+    output_device: '', application_audio: '',
     save_session: false,
     watch_games: [{ name: 'League of Legends', exe: 'League of Legends.exe', signal: 'live_client_api' }],
     defaulted: [],
@@ -93,6 +93,7 @@ describe('the capture drafts', () => {
     window: '',
     micDevice: '',
     outputDevice: '',
+    applicationAudio: '',
   };
 
   it('writes nothing for an untouched panel', () => {
@@ -210,6 +211,11 @@ describe('the watch list', () => {
   it('refuses an entry whose executable cannot match a running game', () => {
     expect(watchListProblem([watch('R6', '   ')])).toContain('no executable name');
     expect(watchListProblem([watch('R6', 'RainbowSix')])).toContain('does not end in .exe');
+  });
+
+  it('only lets League detect a game via the live client, even without an override', () => {
+    expect(watchListProblem([watch('League', 'other.exe', 'live_client_api')])).toContain('Only League');
+    expect(watchListProblem([watch('Renamed', 'LEAGUE OF LEGENDS.EXE', 'live_client_api')])).toBeNull();
   });
 
   it('refuses the same executable twice, case-insensitively', () => {

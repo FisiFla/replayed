@@ -723,8 +723,7 @@ pub struct EncodeConfig {
     /// container carries no audio stream (`[audio] enabled = false`).
     pub game_audio: bool,
     /// When `Some`, a second audio input is declared and mapped as the container's second audio
-    /// track (`Microphone`); the first stays `Game Audio`. When `None` the argument list is the
-    /// one-track list, byte for byte.
+    /// track (`Microphone`); the first stays `Game Audio`.
     ///
     /// The encoder binds the port, owns the pump thread and feeds ffmpeg's input 1, as it does for
     /// the game audio on input 0. The caller hands PCM to [`Encoder::submit_mic_audio`] and reads
@@ -736,6 +735,9 @@ pub struct EncodeConfig {
     /// It cannot stand alone: `replayed_media::edit::audio_titles` names a one-track container
     /// `Game Audio`, so `game_audio = false` with a microphone is refused at spawn.
     pub mic_audio: Option<MicAudioSpec>,
+    /// Opt in to a separate `Application` track after the game and optional microphone.
+    /// Requires `game_audio`. Submit 48 kHz stereo s16le via [`Encoder::submit_app_audio`].
+    pub app_audio: bool,
     /// `None` means the real hardware encoder, the only shipping configuration.
     pub(crate) software_encoder: Option<&'static str>,
     /// Where the encoded stream goes: files on disk, or a fragmented-MP4 pipe. Defaults to [`EncodeOutput::Segmented`].
@@ -851,6 +853,7 @@ impl EncodeConfig {
             start_number: 0,
             // Off unless a caller sets it: the microphone is explicit opt-in.
             mic_audio: None,
+            app_audio: false,
             // On unless a caller that has read `[audio] enabled` says otherwise (today the CLI alone).
             game_audio: true,
             software_encoder: Some(codec.hw_encoder_name(vendor)),
@@ -888,6 +891,7 @@ impl EncodeConfig {
             audio_bitrate_kbps: 128,
             start_number: 0,
             mic_audio: None,
+            app_audio: false,
             // On, like the shipping constructor; a video-only test sets it to `false` itself.
             game_audio: true,
             software_encoder: None,
@@ -939,6 +943,12 @@ pub trait Encoder: Send {
         )
     }
 
+    /// Hand over one 48 kHz stereo s16le application block on the capture clock. The
+    /// caller supplies silence for gaps just as it does for the other audio inputs.
+    fn submit_app_audio(&mut self, _audio: AudioBuffer) -> anyhow::Result<()> {
+        anyhow::bail!("this encoder has no application input (EncodeConfig::app_audio is off)")
+    }
+
     fn finish(&mut self) -> anyhow::Result<()>;
     /// Codec actually in use, for ffprobe assertions and the UI.
     fn active_encoder(&self) -> &'static str;
@@ -983,6 +993,11 @@ pub trait Encoder: Send {
     /// Microphone audio blocks discarded because the encoder could not keep up. Zero for encoders
     /// with no second audio input.
     fn dropped_mic_audio_blocks(&self) -> u64 {
+        0
+    }
+
+    /// Application blocks lost to backpressure in that track's own writer queue.
+    fn dropped_app_audio_blocks(&self) -> u64 {
         0
     }
 

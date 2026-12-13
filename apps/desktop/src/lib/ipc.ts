@@ -24,10 +24,13 @@ import { type Channel, convertFileSrc, invoke as tauriInvoke } from '@tauri-apps
 import type {
   AppStatus,
   ClipDto,
+  SequenceCut,
   CommandError,
   DeleteOutcome,
   DeleteSessionOutcome,
   ErrorCode,
+  ClipAudioLayout,
+  ExportAudioMix,
   ExportOutcome,
   GsiGame,
   GsiInstallOutcome,
@@ -151,6 +154,9 @@ export interface DiagnosticsReport {
 /** The commands this window can call, as an interface. */
 export interface ClipSource {
   listClips(): Promise<ClipDto[]>;
+  setClipTrashed(id: number, trashed: boolean): Promise<void>;
+  updateCollection(ids: number[], name: string, add: boolean): Promise<void>;
+  assembleSequence(cuts: SequenceCut[]): Promise<ClipDto>;
   storageStats(): Promise<StorageStats>;
   setFavourite(id: number, favourite: boolean): Promise<ClipDto>;
   /** Set the clip's display title (blank clears it). The file keeps its name. */
@@ -183,10 +189,11 @@ export interface ClipSource {
    */
   combineClips(ids: number[]): Promise<ClipDto>;
   /**
-   * Re-encode a clip with an export preset into a new file beside it. Not added to the library:
+   * Export a clip with a preset into a new file beside it. Not added to the library:
    * an export is an artefact to upload, not more footage under the storage cap.
    */
-  exportClip(id: number, preset: string): Promise<ExportOutcome>;
+  exportClip(id: number, preset: string, audio?: ExportAudioMix): Promise<ExportOutcome>;
+  clipAudioLayout(id: number): Promise<ClipAudioLayout>;
   /**
    * Take one frame of the configured capture target and save it as a PNG in the library.
    *
@@ -219,6 +226,7 @@ export interface ClipSource {
   sessionMatches(sessionId: number): Promise<MatchDto[]>;
   /** Cut one match out of a **finished** session as a clip. */
   extractMatch(sessionId: number, matchIndex: number): Promise<ClipDto>;
+  extractHighlights(sessionId: number, matchIndex: number | null, kinds: string[], beforeSecs: number, afterSecs: number): Promise<ClipDto>;
   setSessionFavourite(sessionId: number, favourite: boolean): Promise<SessionDto>;
   /** Delete a session: its row, then its segments and its recorded file. */
   deleteSession(sessionId: number): Promise<DeleteSessionOutcome>;
@@ -392,6 +400,9 @@ function logFailure(command: string, err: unknown): void {
 /** The real IPC, backed by the Tauri runtime. */
 export const tauriIpc: ClipSource = {
   listClips: () => invoke<ClipDto[]>('list_clips'),
+  setClipTrashed: (id, trashed) => invoke<void>('set_clip_trashed', { id, trashed }),
+  updateCollection: (ids, name, add) => invoke<void>('update_collection', { ids, name, add }),
+  assembleSequence: (cuts) => invoke<ClipDto>('assemble_sequence', { cuts }),
   storageStats: () => invoke<StorageStats>('storage_stats'),
   setFavourite: (id, favourite) => invoke<ClipDto>('set_favourite', { id, favourite }),
   setClipTitle: (id, title) => invoke<ClipDto>('set_clip_title', { id, title }),
@@ -405,7 +416,8 @@ export const tauriIpc: ClipSource = {
   deleteClip: (id) => invoke<DeleteOutcome>('delete_clip', { id }),
   pruneMissing: () => invoke<PruneOutcome>('prune_missing'),
   combineClips: (ids) => invoke<ClipDto>('combine_clips', { ids }),
-  exportClip: (id, preset) => invoke<ExportOutcome>('export_clip', { id, preset }),
+  clipAudioLayout: (id) => invoke<ClipAudioLayout>('clip_audio_layout', { id }),
+  exportClip: (id, preset, audio) => invoke<ExportOutcome>('export_clip', { id, preset, audio: audio ?? null }),
   openDataDir: () => invoke<void>('open_data_dir'),
   screenshotNow: () => invoke<ClipDto>('screenshot_now'),
   listSessions: () => invoke<SessionDto[]>('list_sessions'),
@@ -414,6 +426,10 @@ export const tauriIpc: ClipSource = {
     invoke<SessionEvent[]>('session_events', { session_id: sessionId }),
   sessionMatches: (sessionId) =>
     invoke<MatchDto[]>('session_matches', { session_id: sessionId }),
+  extractHighlights: (sessionId, matchIndex, kinds, beforeSecs, afterSecs) =>
+    invoke<ClipDto>('extract_highlights', {
+      session_id: sessionId, match_index: matchIndex, kinds, before_secs: beforeSecs, after_secs: afterSecs,
+    }),
   extractMatch: (sessionId, matchIndex) =>
     invoke<ClipDto>('extract_match', { session_id: sessionId, match_index: matchIndex }),
   setSessionFavourite: (sessionId, favourite) =>

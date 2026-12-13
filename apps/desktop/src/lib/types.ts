@@ -35,6 +35,14 @@ export interface ClipDto {
   game: string | null;
   /** User tags: lower-case, sorted. */
   tags: string[];
+  collections?: string[];
+  trashed_at_ms?: number | null;
+}
+
+export interface SequenceCut {
+  id: number;
+  start_ms: number;
+  end_ms: number;
 }
 
 /** The storage panel's data. */
@@ -64,14 +72,20 @@ export interface StorageStats {
   warnings: string[];
 }
 
+export type ClipAudioLayout = 'none' | 'single' | 'separate' | 'game_app' | 'game_mic_app' | 'unknown';
+export interface ExportAudioMix {
+  game: number;
+  mic: number;
+  application?: number;
+}
+
 /**
  * Where an export went, and what it is.
  *
- * No clip id: an export is a file beside the clip, not a library entry. It is re-encoded on
- * purpose — that is what makes it an export — so it is not managed by the storage policy.
+ * An export is an unindexed copy beside the clip, outside the storage policy.
  */
 export interface ExportOutcome {
-  /** The preset that produced it, by its wire name: `discord`, `vertical` or `gif`. */
+  /** The preset that produced it, by its wire name: `original`, `discord`, `vertical` or `gif`. */
   preset: string;
   /**
    * The file written. The window only *reports* it, in a notice that names the file and says
@@ -243,6 +257,8 @@ export interface RecordingStatus {
   dropped: number;
   /** The same for audio blocks. */
   dropped_audio: number;
+  dropped_app_audio: number;
+  app_audio: boolean;
   /** Frames the capture source offered that were skipped without being read back. */
   skipped: number;
   /** Achieved frame rate over the last second; 0 until one has been measured. */
@@ -266,6 +282,7 @@ export interface RecordingStatus {
   clips: number;
   /** Clips waiting for post-roll or being written to disk. */
   pending_clips: number;
+  missed_highlights: number;
   /** True while keeping the whole session, including alongside a replay buffer. */
   saving_session: boolean;
   /** Why the engine stopped, when it stopped for a failure. */
@@ -307,6 +324,17 @@ export interface AudioDevices {
   outputs: AudioDevice[];
 }
 
+export interface HighlightRule {
+  kind: string;
+  pre_seconds: number;
+  post_seconds: number;
+}
+
+export interface CaptureProfile {
+  mode: 'manual' | 'highlights' | 'full_match' | 'full_session';
+  events: HighlightRule[];
+}
+
 /**
  * One `[[games.watch]]` entry: a title the watcher looks for.
  *
@@ -316,6 +344,7 @@ export interface AudioDevices {
  * API that only Riot titles publish.
  */
 export interface WatchGame {
+  capture?: CaptureProfile;
   /** Human name shown in the panel and the tray: "Rainbow Six Siege". */
   name: string;
   /** Executable file name compared against the process list: `RainbowSix.exe`. */
@@ -340,6 +369,7 @@ export interface SettingsDto {
   mic_device: string;
   /** `[capture] output_device` — an output endpoint id; empty is the Windows default output. */
   output_device: string;
+  application_audio: string;
   /** `[recorder] save_session` — also keep the whole recording as a session file. */
   save_session: boolean;
   /** `[games] auto_record`. */
@@ -380,6 +410,7 @@ export interface SettingsUpdate {
   mic_enabled?: boolean;
   mic_device?: string;
   output_device?: string;
+  application_audio?: string;
   save_session?: boolean;
   auto_record?: boolean;
   /** `[app] start_with_system`: the writer then reports what Windows did with it. */

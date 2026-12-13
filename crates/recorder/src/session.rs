@@ -23,7 +23,7 @@
 
 use crate::index::now_ms;
 use anyhow::{bail, Context, Result};
-use replayed_media::{edit, FfmpegBinaries, MediaInfo};
+use replayed_media::{edit, AudioLayout, FfmpegBinaries, MediaInfo};
 use replayed_replay::ledger::{Segment, SegmentLedger};
 use replayed_replay::scanner::{self, newly_complete, next_segment_number};
 use replayed_replay::splice::ClipMetadata;
@@ -403,7 +403,8 @@ pub fn finalise(
     out: &Path,
     segments: &[Segment],
     encoder: &str,
-    multitrack: bool,
+    microphone: bool,
+    application: bool,
 ) -> Result<ClipMetadata> {
     if segments.is_empty() {
         bail!("no segments to concatenate: this session recorded nothing");
@@ -415,21 +416,30 @@ pub fn finalise(
     // re-name, since a `-c copy` concat loses the encoder's per-stream names.
     let layout = edit::check_concat_layout(bin, &files)?;
 
-    write_session(bin, out, encoder, &layout, multitrack, || {
-        let list = out.with_extension("concat.txt");
-        std::fs::File::create_new(&list).with_context(|| format!("claiming {}", list.display()))?;
-        let concat = edit::write_concat_list(&files, &list).and_then(|total_bytes| {
-            edit::concat_lossless_sized(bin, &list, out, total_bytes, layout.audio_count())
-        });
-        let _ = std::fs::remove_file(&list);
-        concat.with_context(|| {
-            format!(
-                "concatenating {} segment(s) into {}",
-                segments.len(),
-                out.display()
-            )
-        })
-    })
+    write_session(
+        bin,
+        out,
+        encoder,
+        &layout,
+        microphone,
+        application,
+        |audio| {
+            let list = out.with_extension("concat.txt");
+            std::fs::File::create_new(&list)
+                .with_context(|| format!("claiming {}", list.display()))?;
+            let concat = edit::write_concat_list(&files, &list).and_then(|total_bytes| {
+                edit::concat_lossless_sized(bin, &list, out, total_bytes, audio)
+            });
+            let _ = std::fs::remove_file(&list);
+            concat.with_context(|| {
+                format!(
+                    "concatenating {} segment(s) into {}",
+                    segments.len(),
+                    out.display()
+                )
+            })
+        },
+    )
 }
 
 /// Make the file a replay buffer wrote alongside itself ([`crate::memory_ring::SESSION_PART`], fragmented MP4 as
@@ -437,14 +447,15 @@ pub fn finalise(
 ///
 /// `None` when the part is missing or empty: a recording that never produced a fragment has no session
 /// to name. A part cut short by a crash or a full disk is still read up to its last whole fragment,
-/// which is why recovery uses this too. The audio tracks are named from the part's own stream count, so
-/// a recovered session needs no word from the row about its microphone.
+/// which is why recovery uses this too. The part's own track labels identify isolated sources
+/// even after a crash, when the recording settings are no longer available.
 pub fn finalise_part(
     bin: &FfmpegBinaries,
     part: &Path,
     out: &Path,
     encoder: &str,
-    multitrack: bool,
+    microphone: bool,
+    application: bool,
 ) -> Result<Option<ClipMetadata>> {
     let meta = match std::fs::symlink_metadata(part) {
         Ok(meta) => meta,
@@ -458,10 +469,18 @@ pub fn finalise_part(
         return Ok(None);
     }
     let layout = replayed_media::stream_layout(bin, part)?;
-    write_session(bin, out, encoder, &layout, multitrack, || {
-        edit::remux_file_lossless_titled(bin, part, out, layout.audio_count())
-            .with_context(|| format!("remuxing {} into {}", part.display(), out.display()))
-    })
+    write_session(
+        bin,
+        out,
+        encoder,
+        &layout,
+        microphone,
+        application,
+        |audio| {
+            edit::remux_file_lossless_titled(bin, part, out, audio)
+                .with_context(|| format!("remuxing {} into {}", part.display(), out.display()))
+        },
+    )
     .map(Some)
 }
 
@@ -472,24 +491,32 @@ fn write_session(
     out: &Path,
     encoder: &str,
     layout: &replayed_media::StreamLayout,
-    multitrack: bool,
-    write: impl FnOnce() -> Result<()>,
+    microphone: bool,
+    application: bool,
+    write: impl FnOnce(AudioLayout) -> Result<()>,
 ) -> Result<ClipMetadata> {
-    if layout.video_count() != 1 || (multitrack && layout.audio_count() < 2) {
+    let audio = layout.audio_layout()?;
+    // The enabled sources are requirements, never a guess at a stream's role.
+    // Crash recovery has no saved flags and relies entirely on the source labels.
+    if layout.video_count() != 1
+        || audio.has_mix()
+        || (microphone && !audio.has_mic())
+        || (application && !audio.has_application())
+    {
         bail!(
-            "cannot save session with missing tracks ({})",
+            "cannot save session with missing or unexpected tracks ({}, {audio:?})",
             layout.counts_summary()
         );
     }
     std::fs::File::create_new(out).with_context(|| format!("claiming {}", out.display()))?;
-    write()
+    write(audio)
         .and_then(|()| {
             let info = MediaInfo::probe(bin, out)
                 .with_context(|| format!("probing the saved session {}", out.display()))?;
             if info.video.is_none()
                 || info.duration_ms == 0
                 || info.size_bytes == 0
-                || replayed_media::stream_layout(bin, out)?.audio_count() != layout.audio_count()
+                || replayed_media::stream_layout(bin, out)?.labelled_audio_layout() != Some(audio)
             {
                 bail!("{} is empty or lost a recorded stream", out.display());
             }
@@ -750,7 +777,7 @@ fn recover_session_row(
     let part = dir.join(crate::memory_ring::SESSION_PART);
     if segments.is_empty() {
         let out = recovery_output(&dir);
-        match finalise_part(bin, &part, &out, encoder, false) {
+        match finalise_part(bin, &part, &out, encoder, false, false) {
             Ok(meta) => {
                 let (path, size, duration) = match &meta {
                     Some(m) => (
@@ -843,8 +870,8 @@ fn recover_session_row(
         return;
     }
     let bytes: u64 = segments.iter().map(|s| s.bytes).sum();
-    // The row does not record whether the microphone was enabled. Preserve the source layout.
-    match finalise(bin, &out, &segments, encoder, false) {
+    // The row does not record which audio sources were enabled. Preserve the source layout.
+    match finalise(bin, &out, &segments, encoder, false, false) {
         Ok(meta) => {
             let path = meta.path.display().to_string();
             match store.end_session(
@@ -966,7 +993,12 @@ pub(crate) fn layout_test_segments(dir: &Path, audio: usize) -> Result<Vec<Segme
             "-c:v", "libx264", "-g", "10", "-c:a", "aac", "-map", "0:v", "-map", "1:a",
         ]);
         if audio == 2 {
-            cmd.args(["-map", "2:a"]);
+            cmd.args(["-map", "2:a"]).args([
+                "-metadata:s:a:0",
+                "title=Game Audio",
+                "-metadata:s:a:1",
+                "title=Microphone",
+            ]);
         }
         cmd.args(["-t", "1"]).arg(&out);
         let output = cmd.output().context("running ffmpeg to build a segment")?;
@@ -1088,7 +1120,8 @@ mod tests {
 
         // The finalise: both tracks, and the file is as long as the two segments.
         let out = dir.path().join("session.mp4");
-        let meta2 = finalise(&bin(), &out, &segments, "libx264", true).expect("the finalise");
+        let meta2 =
+            finalise(&bin(), &out, &segments, "libx264", true, false).expect("the finalise");
         assert_eq!(
             audio_stream_count(&bin(), &out),
             Some(2),
@@ -1120,7 +1153,8 @@ mod tests {
         let segments = write_segments(&dir.path().join("session-1"), 1);
         let out = dir.path().join("session.mp4");
 
-        let meta = finalise(&bin(), &out, &segments, "libx264", false).expect("the finalise");
+        let meta =
+            finalise(&bin(), &out, &segments, "libx264", false, false).expect("the finalise");
 
         assert!(out.is_file());
         assert_eq!(meta.size_bytes, std::fs::metadata(&out).unwrap().len());
@@ -1134,8 +1168,15 @@ mod tests {
         );
 
         // A finalise with nothing to concatenate is an error, not an empty file.
-        let err = finalise(&bin(), &dir.path().join("empty.mp4"), &[], "libx264", false)
-            .expect_err("no segments is not a session");
+        let err = finalise(
+            &bin(),
+            &dir.path().join("empty.mp4"),
+            &[],
+            "libx264",
+            false,
+            false,
+        )
+        .expect_err("no segments is not a session");
         assert!(err.to_string().contains("no segments"), "{err}");
     }
 
@@ -1390,6 +1431,80 @@ mod tests {
             .is_none());
         assert!(segments.iter().all(|seg| seg.file.is_file()));
         assert_eq!(recover(&store, &sessions).recovered, vec![id]);
+    }
+
+    #[test]
+    fn ram_clips_and_recovery_identify_application_with_or_without_a_microphone() {
+        let bins = bin();
+        for audio in [AudioLayout::GameApp, AudioLayout::GameMicApp] {
+            let home = temp_dir("session-");
+            let sessions = home.path().join("sessions");
+            let dir = sessions.join("session-5");
+            std::fs::create_dir_all(&dir).unwrap();
+            let part = dir.join(crate::memory_ring::SESSION_PART);
+            let mut cmd = replayed_media::sidecar_command(&bins.ffmpeg);
+            cmd.args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=64x48:r=10:d=1",
+            ])
+            .args(["-f", "lavfi", "-i", "sine=duration=1", "-map", "0:v"]);
+            // Exercise a fragmented header with just the MP4 handlers available.
+            for (index, label) in audio.titles().iter().enumerate() {
+                cmd.args(["-map", "1:a"])
+                    .arg(format!("-metadata:s:a:{index}"))
+                    .arg(format!("handler_name={label}"));
+            }
+            cmd.args([
+                "-c:v",
+                "libx264",
+                "-c:a",
+                "aac",
+                "-f",
+                "mp4",
+                "-movflags",
+                "frag_keyframe+empty_moov+default_base_moof",
+            ]);
+            assert!(cmd.arg(&part).status().unwrap().success());
+
+            let clip = home.path().join("clip.mp4");
+            replayed_replay::splice::ClipSplicer::splice_stream(
+                &bins,
+                std::fs::read(&part).unwrap(),
+                &clip,
+                "libx264",
+                audio.titles().len(),
+                true,
+            )
+            .unwrap();
+            assert_eq!(
+                replayed_media::stream_layout(&bins, &clip)
+                    .unwrap()
+                    .audio_layout()
+                    .unwrap(),
+                audio.for_clip()
+            );
+
+            let output = session_file_for_dir(&dir);
+            if !audio.has_mic() {
+                // A second track alone cannot satisfy a microphone requirement.
+                finalise_part(&bins, &part, &output, "libx264", true, false).unwrap_err();
+                assert!(part.is_file() && !output.exists());
+            }
+            let store = store();
+            let id = running_session(&store, &dir, SESSION_MODE_SESSION);
+            assert_eq!(recover(&store, &sessions).recovered, vec![id]);
+            assert_eq!(
+                replayed_media::stream_layout(&bins, &output)
+                    .unwrap()
+                    .audio_layout()
+                    .unwrap(),
+                audio
+            );
+        }
     }
 
     #[test]

@@ -2,9 +2,10 @@
 //!
 //! Per-application capture (WASAPI process loopback) keeps Discord, music and notifications out
 //! of the clip. It needs a running game to target, so with none found, or where the OS cannot do
-//! it, the whole default output is captured instead, and the log says which one is in use.
+//! it, the standard game track can use the default output. An explicitly isolated track
+//! has no endpoint factory and remains silent while its target is absent.
 
-use crate::audio_recovery::SourceOpener;
+use crate::audio_recovery::{SourceAbsent, SourceOpener};
 use crate::audio_timeline::PacketSource;
 use anyhow::Result;
 use serde::Deserialize;
@@ -30,6 +31,51 @@ pub(crate) trait LoopbackFactory {
     /// The default output, with its key (see [`SourceOpener::wanted`]).
     fn open_system(&mut self) -> Result<(Self::Stream, String)>;
     fn system_key(&mut self) -> Result<String>;
+}
+
+/// Only the standard path owns a factory that can open the system output.
+/// The isolated path gets one capability, opening a single process tree by PID.
+pub(crate) enum LoopbackOpener<F: LoopbackFactory> {
+    Standard(GameAudioOpener<F>),
+    Isolated {
+        find: GameFinder,
+        open_process: fn(u32) -> Result<F::Stream>,
+    },
+}
+
+fn isolated_target(find: &mut GameFinder) -> Option<u32> {
+    // Neither the idle/system processes nor an invalid PID can be an opted-in app.
+    find().filter(|pid| !matches!(*pid, 0 | 4 | u32::MAX))
+}
+
+impl<F: LoopbackFactory> SourceOpener for LoopbackOpener<F> {
+    type Stream = F::Stream;
+
+    fn open(&mut self) -> Result<(Self::Stream, String)> {
+        match self {
+            Self::Standard(opener) => opener.open(),
+            Self::Isolated { find, open_process } => {
+                let pid = isolated_target(find).ok_or(SourceAbsent)?;
+                tracing::debug!(pid, "opening isolated application audio");
+                let stream = open_process(pid)?;
+                // Activation is asynchronous. Do not retain a stale stream if the
+                // selected process exited or changed while waiting for the OS.
+                if isolated_target(find) != Some(pid) {
+                    anyhow::bail!("selected application changed during audio activation");
+                }
+                Ok((stream, process_key(pid)))
+            }
+        }
+    }
+
+    fn wanted(&mut self) -> Result<String> {
+        match self {
+            Self::Standard(opener) => opener.wanted(),
+            Self::Isolated { find, .. } => Ok(isolated_target(find)
+                .map(process_key)
+                .unwrap_or_else(|| "waiting".into())),
+        }
+    }
 }
 
 /// Opens the game's own audio when there is a game to target, and the whole output otherwise.
@@ -130,7 +176,7 @@ impl<F: LoopbackFactory> SourceOpener for GameAudioOpener<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio_recovery::RecoveringSource;
+    use crate::audio_recovery::{RecoveringSource, SourceGone};
     use crate::audio_timeline::{AudioTimeline, PacketInfo};
     use crate::AudioFormat;
     use anyhow::anyhow;
@@ -142,6 +188,9 @@ mod tests {
 
     impl PacketSource for Tagged {
         fn pull(&mut self, out: &mut Vec<u8>) -> Result<Option<PacketInfo>> {
+            if self.0 == 0 {
+                return Err(SourceGone("lost process loopback".into()).into());
+            }
             if std::mem::take(&mut self.1) {
                 out.extend(std::iter::repeat_n(self.0, 480 * 4));
                 return Ok(Some(PacketInfo {
@@ -338,6 +387,103 @@ mod tests {
 
     fn source_factory(source: &RecoveringSource<GameAudioOpener<Fake>>) -> &Fake {
         &source.opener().factory
+    }
+
+    fn isolated(find: GameFinder) -> RecoveringSource<LoopbackOpener<Fake>> {
+        let opener = LoopbackOpener::Isolated {
+            find,
+            open_process: |pid| match pid {
+                7 => Err(anyhow!("activation refused")),
+                42 | 43 => Ok(Tagged(pid as u8, true)),
+                44 => Ok(Tagged(0, false)),
+                _ => panic!("unexpected process {pid}"),
+            },
+        };
+        RecoveringSource::waiting(
+            opener,
+            AudioTimeline::new(AudioFormat::default(), Duration::ZERO),
+            Duration::ZERO,
+        )
+    }
+
+    #[test]
+    fn isolated_capture_waits_and_resumes_without_a_whole_output_sample() {
+        let ms = Duration::from_millis;
+        let (pid, find) = finder();
+        let mut source = isolated(find);
+        source.poll(ms(0)).unwrap();
+        source.poll(ms(400)).unwrap();
+        assert!(source.stream().is_none());
+        *pid.lock().unwrap() = Some(7);
+        source.poll(ms(500)).unwrap();
+        assert!(source.stream().is_none(), "activation refused");
+        *pid.lock().unwrap() = Some(42);
+        source.poll(ms(1_000)).unwrap();
+        source.poll(ms(1_010)).unwrap();
+        assert_eq!(source.generation(), 1);
+        *pid.lock().unwrap() = None;
+        source.poll(ms(2_000)).unwrap();
+        assert!(source.stream().is_none(), "the process exited");
+        *pid.lock().unwrap() = Some(43);
+        source.poll(ms(2_500)).unwrap();
+        source.poll(ms(2_510)).unwrap();
+        assert_eq!(source.generation(), 2);
+
+        // The fake emits one packet per successful activation. Every other
+        // block, including the first 900 ms and the entire outage, is padding.
+        let blocks: Vec<_> = std::iter::from_fn(|| source.next_block()).collect();
+        assert_eq!(blocks.len(), 241);
+        for (i, block) in blocks.iter().enumerate() {
+            let expected = match i {
+                90 => 42,
+                240 => 43,
+                _ => 0,
+            };
+            assert_eq!(block.buffer.pts, ms(10 * i as u64));
+            assert_eq!(block.buffer.data.len(), 480 * 4);
+            assert_eq!(block.filler, expected == 0);
+            assert!(block.buffer.data.iter().all(|&b| b == expected));
+        }
+    }
+
+    #[test]
+    fn isolated_capture_recovers_from_a_lost_stream_without_using_an_endpoint() {
+        let ms = Duration::from_millis;
+        let (pid, find) = finder();
+        *pid.lock().unwrap() = Some(44);
+        let mut source = isolated(find);
+        source.poll(ms(0)).unwrap();
+        assert!(source.stream().is_some());
+
+        *pid.lock().unwrap() = Some(7);
+        source.poll(ms(10)).unwrap(); // lost stream, replacement refused
+        assert!(source.stream().is_none());
+        *pid.lock().unwrap() = Some(42);
+        source.poll(ms(500)).unwrap();
+        assert!(source.stream().is_none(), "still in the retry interval");
+        source.poll(ms(510)).unwrap();
+        source.poll(ms(520)).unwrap();
+        assert_eq!(source.generation(), 2);
+        let blocks: Vec<_> = std::iter::from_fn(|| source.next_block()).collect();
+        assert_eq!(blocks.len(), 42);
+        assert!(blocks[..41].iter().all(|block| block.filler));
+        assert!(blocks[41].buffer.data.iter().all(|&b| b == 42));
+    }
+
+    #[test]
+    fn isolated_capture_never_opens_reserved_pids_or_keeps_a_stale_activation() {
+        let ms = Duration::from_millis;
+        let (pid, find) = finder();
+        let mut source = isolated(find);
+        for (at, id) in [(0, 0), (500, 4), (1_000, u32::MAX)] {
+            *pid.lock().unwrap() = Some(id);
+            source.poll(ms(at)).unwrap();
+            assert!(source.stream().is_none());
+        }
+        let mut answers = [Some(42), None].into_iter();
+        let mut source = isolated(Box::new(move || answers.next().flatten()));
+        source.poll(ms(0)).unwrap();
+        assert!(source.stream().is_none(), "the app quit during activation");
     }
 
     #[test]

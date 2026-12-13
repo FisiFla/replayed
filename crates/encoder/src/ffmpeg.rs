@@ -1,4 +1,4 @@
-//! One ffmpeg process, a pipe video input, up to two optional local-link audio inputs, segmented
+//! One ffmpeg process, a pipe video input, up to three local-link audio inputs, segmented
 //! MP4 output.
 //!
 //! Video arrives on `pipe:0` (the child's stdin). Audio arrives over an authenticated local link
@@ -13,7 +13,8 @@
 //! |---|---|---|
 //! | 0 | system/game audio ([`EncodeConfig::game_audio`]) | loopback TCP (Windows) / Unix socket |
 //! | 1 | microphone (`EncodeConfig::mic_audio`) | loopback TCP (Windows) / Unix socket |
-//! | last | raw BGRA video | `pipe:0` |
+//! | 1 or 2 | application (`EncodeConfig::app_audio`) | loopback TCP (Windows) / Unix socket |
+//! | last | raw BGRA video or encoded bitstream | `pipe:0` |
 //!
 //! **The audio is declared first on purpose** (issue #78). ffmpeg opens its inputs in the order
 //! they are declared, and the raw video input's *probe blocks*: a raw H.264 demuxer cannot probe
@@ -23,15 +24,12 @@
 //! and the recording died before it began. With the audio first, the child dials the audio socket
 //! before it looks at the video at all.
 //!
-//! Input 0 exists only when `game_audio` is true and input 1 only when `mic_audio` is `Some`.
-//! With `game_audio` off there is no audio input at all (no listener, no `-c:a`, no audio
-//! stream). The output is mapped explicitly, and the mapping is what fixes the places the tracks
-//! are named by: the video first, then the game audio (`Game Audio`), then the microphone
-//! (`Microphone`) — the order the file has always had. A microphone with the game audio off is
-//! refused at [`FfmpegEncoder::spawn`], because a one-track container would carry it as
-//! `Game Audio`.
+//! A video-only recording binds no audio listeners. Optional inputs require game audio.
+//! The output order is video, game, microphone if configured, then application if configured.
+//! Only the first input participates in startup readiness. ffmpeg can wait for PCM on each
+//! input before opening the next one.
 //!
-//! The microphone is pumped by the same [`pump_audio`] on its own thread: PCM is written as
+//! Each audio input runs [`pump_audio`] on its own thread: PCM is written as
 //! submitted, the media timeline is the sample count, and a full queue drops and counts a block
 //! rather than blocking capture ([`enqueue_or_drop`]). One writer thread per input is
 //! load-bearing: ffmpeg will not pull one input far ahead of another, so writing two inputs
@@ -110,10 +108,13 @@
 
 use crate::audio_link::AudioListener;
 use crate::timeline::{AudioOrigin, FrameSchedule, TimedAudio};
-use crate::{EncodeConfig, EncodeOutput, Encoder, RateControl, SampleFormat, VideoInput};
+use crate::{
+    EncodeConfig, EncodeOutput, Encoder, MicAudioSpec, RateControl, SampleFormat, VideoInput,
+};
 use anyhow::{bail, Context, Result};
 use replayed_capture::{AudioBuffer, Frame};
 use replayed_media::binaries::stderr_reader;
+use replayed_media::edit::{APPLICATION_TITLE, GAME_AUDIO_TITLE, MICROPHONE_TITLE};
 use replayed_media::FfmpegBinaries;
 use std::ffi::OsString;
 use std::io::Write;
@@ -181,22 +182,14 @@ const MUX_QUEUE_PACKETS: usize = 240;
 /// Blocks are 1920 B at 48kHz stereo s16le, so this is ~576 KB: three seconds of slack. The drop
 /// path exists for an encoder that is permanently behind. Windows ffmpeg stops reading for a
 /// second or so at the first segment's boundary, and at 320 ms of slack that transient discarded
-/// 760 ms of a 3 s feed for good, so the slack is measured in seconds. The microphone's queue
-/// (`FfmpegEncoder::mic_tx`) is sized the same way.
+/// 760 ms of a 3 s feed for good, so the slack is measured in seconds. Every audio input has its own queue of this size.
 const AUDIO_QUEUE_BLOCKS: usize = 300;
 
-/// The format the game/system audio input is declared with: raw s16le PCM at 48kHz stereo.
-///
-/// Named because the microphone input is declared by the same function ([`audio_input_args`]),
-/// so both inputs share one clock discipline mechanically. These are the pipeline's published
-/// values (`replayed_capture::AudioFormat::default`), not settings.
-const GAME_AUDIO_SAMPLE_RATE: u32 = 48_000;
-const GAME_AUDIO_CHANNELS: u16 = 2;
-
 /// What an audio input is called in error messages and the writer thread's name. The game audio
-/// keeps the original wording; the second input names itself.
+/// keeps the original wording.
 const GAME_AUDIO_LABEL: &str = "audio";
 const MICROPHONE_LABEL: &str = "microphone";
+const APPLICATION_LABEL: &str = "application";
 
 /// Bytes queued by the caller, written to the child by a dedicated thread.
 type WriterHandle = JoinHandle<std::io::Result<()>>;
@@ -462,8 +455,7 @@ pub fn preset_args(encoder: &str, preset: &str) -> Vec<String> {
 /// The ffmpeg arguments that declare one raw-PCM loopback audio input: format, sample rate,
 /// channel count and the URL ffmpeg dials.
 ///
-/// Both audio inputs are declared here (the game audio from the constants above, the microphone
-/// from [`crate::MicAudioSpec`]), so they cannot be declared differently. A rate or channel count
+/// Every audio input is declared here. A rate or channel count
 /// that disagrees with the PCM actually submitted shifts the track against the others instead of failing.
 fn audio_input_args(
     url: &str,
@@ -485,7 +477,7 @@ fn audio_input_args(
 
 /// The complete ffmpeg argument list for one recording child, program name excepted.
 ///
-/// A pure function of the configuration and the two loopback URLs, so a test can assert the whole
+/// A pure function of the configuration and the local audio URLs, so a test can assert the whole
 /// list element for element.
 ///
 /// **The input order is the fix for issue #78, and it is load-bearing.** ffmpeg opens its inputs
@@ -502,12 +494,16 @@ fn audio_input_args(
 ///
 /// The output is mapped explicitly, because the default stream selection cannot be relied on
 /// once the inputs are in this order, and because the mapping is what fixes the *positions* the
-/// audio tracks are named by (`replayed_media::edit::audio_titles`): the game audio is the first
-/// audio stream and the microphone the second.
+/// audio tracks are named by. Game audio comes first, then the optional microphone and application.
 ///
 /// `OsString` because the segment pattern is a real path: a non-UTF-8 `scratch_dir` must reach
 /// ffmpeg as the bytes it is.
-fn ffmpeg_args(cfg: &EncodeConfig, audio_url: &str, mic_url: Option<&str>) -> Vec<OsString> {
+fn ffmpeg_args(
+    cfg: &EncodeConfig,
+    audio_url: &str,
+    mic_url: Option<&str>,
+    app_url: Option<&str>,
+) -> Vec<OsString> {
     let mut args: Vec<OsString> = ["-hide_banner", "-loglevel", "error", "-nostdin"]
         .iter()
         .map(OsString::from)
@@ -515,43 +511,24 @@ fn ffmpeg_args(cfg: &EncodeConfig, audio_url: &str, mic_url: Option<&str>) -> Ve
     // `-nostdin` keeps ffmpeg from consuming our stdin for interactive commands, which would steal
     // raw video frames; `-loglevel error` is why a failure's reason is read from stderr by `drain_stderr`.
 
-    // The input index each one gets, in the order they are declared. The video is last, so the
-    // audio indices are 0 and 1 and the video's is whatever the audio left.
-    let mut next_input = 0u32;
-    let mut game_audio_input = None;
-    let mut mic_input = None;
-
-    // Input 0, the system/game audio: raw s16le PCM over loopback TCP (see the module comment).
-    // Declared only when `game_audio` is on, since a declared input would have to be mapped,
-    // tagged and ended.
+    // Keep declaration, mapping and tags in the same order. A two-track input may
+    // be game + microphone or game + application, so the count cannot name the tracks.
+    let mut inputs = Vec::with_capacity(3);
     if cfg.game_audio {
-        args.extend(
-            audio_input_args(
-                audio_url,
-                GAME_AUDIO_SAMPLE_RATE,
-                GAME_AUDIO_CHANNELS,
-                SampleFormat::S16Le,
-            )
-            .into_iter()
-            .map(OsString::from),
-        );
-        game_audio_input = Some(next_input);
-        next_input = next_input.saturating_add(1);
+        inputs.push((audio_url, MicAudioSpec::default(), GAME_AUDIO_TITLE));
     }
-
-    // Input 1, the microphone, declared and pumped by the same functions as input 0 so the second
-    // track cannot invent its own timing conventions; only the numbers come from `MicAudioSpec`.
-    if let Some(mic_url) = mic_url {
-        let spec = cfg
-            .mic_audio
-            .expect("a microphone URL is only ever passed when EncodeConfig::mic_audio is Some");
+    if let Some((url, spec)) = mic_url.zip(cfg.mic_audio) {
+        inputs.push((url, spec, MICROPHONE_TITLE));
+    }
+    if let Some(url) = app_url.filter(|_| cfg.app_audio) {
+        inputs.push((url, MicAudioSpec::default(), APPLICATION_TITLE));
+    }
+    for (url, spec, _) in &inputs {
         args.extend(
-            audio_input_args(mic_url, spec.sample_rate, spec.channels, spec.sample_format)
+            audio_input_args(url, spec.sample_rate, spec.channels, spec.sample_format)
                 .into_iter()
                 .map(OsString::from),
         );
-        mic_input = Some(next_input);
-        next_input = next_input.saturating_add(1);
     }
 
     // The video input, last: raw BGRA frames copied out of VRAM ([`video_input_args`], shared
@@ -565,7 +542,7 @@ fn ffmpeg_args(cfg: &EncodeConfig, audio_url: &str, mic_url: Option<&str>) -> Ve
         .into_iter()
         .map(OsString::from),
     );
-    let video_input = next_input;
+    let video_input = inputs.len();
 
     // What to do with the video input: scale, codec, bitrate and keyframe schedule, or a plain
     // copy for a stream that arrived encoded. Shared with the probe.
@@ -584,35 +561,24 @@ fn ffmpeg_args(cfg: &EncodeConfig, audio_url: &str, mic_url: Option<&str>) -> Ve
         args.push(format!("{}k", cfg.audio_bitrate_kbps).into());
     }
 
-    // The mapping, written out rather than left to ffmpeg's default selection.
-    //
-    // The order here is the order the output has always had — the video first, then the game
-    // audio, then the microphone — so the file is the same file it was, with the same tracks in
-    // the same places. What the mapping fixes is *which* track is which: the video is the input
-    // the video came from and the audio inputs are the ones the audio came from, and the audio
-    // tracks keep the positions they are named by (the game audio is the first audio stream, the
-    // microphone the second — `replayed_media::edit::audio_titles`).
+    // Video remains first in the output, including with an already encoded bitstream.
     args.push("-map".into());
     args.push(format!("{video_input}:v").into());
-    if let Some(index) = game_audio_input {
-        args.push("-map".into());
-        args.push(format!("{index}:a").into());
-    }
-    if let Some(index) = mic_input {
+    for index in 0..inputs.len() {
         args.push("-map".into());
         args.push(format!("{index}:a").into());
     }
 
-    // The tag strings come from `replayed-media`, which applies the same names again when it
-    // concatenates segments (`-c copy` does not carry per-stream metadata); two literals could drift
-    // and leave a track anonymous.
-    //
-    // Only the two-track path is tagged, as it always was: the single-track path has no tags, and
-    // the names are applied again when the segments are concatenated.
-    if mic_input.is_some() {
-        for (index, title) in replayed_media::edit::audio_titles(2).iter().enumerate() {
+    // Preserve the single-track file's original untagged layout. MP4 can lose the
+    // title on remux, so application-enabled files also carry explicit handler names.
+    if inputs.len() > 1 {
+        for (index, (_, _, title)) in inputs.iter().enumerate() {
             args.push(format!("-metadata:s:a:{index}").into());
             args.push(format!("title={title}").into());
+            if cfg.app_audio {
+                args.push(format!("-metadata:s:a:{index}").into());
+                args.push(format!("handler_name={title}").into());
+            }
         }
     }
 
@@ -706,18 +672,72 @@ fn escape_percent(text: &std::ffi::OsStr) -> OsString {
     }
 }
 
+/// A separate writer, clock origin and silence debt per input. A blocked application
+/// socket cannot delay the game or count dropped blocks against the microphone.
+struct AudioInput {
+    label: &'static str,
+    spec: MicAudioSpec,
+    port: u16,
+    tx: Option<SyncSender<AudioChunk>>,
+    writer: Option<WriterHandle>,
+    origin: AudioOrigin,
+    dropped: AtomicU64,
+    owed: usize,
+}
+
+impl AudioInput {
+    fn validate(&self, audio: &AudioBuffer) -> Result<()> {
+        if audio.format.sample_rate != self.spec.sample_rate
+            || audio.format.channels != self.spec.channels
+        {
+            bail!(
+                "{} block is {}Hz {}ch but the input was declared as {}Hz {}ch",
+                self.label,
+                audio.format.sample_rate,
+                audio.format.channels,
+                self.spec.sample_rate,
+                self.spec.channels
+            );
+        }
+        let bytes_per_frame = usize::from(self.spec.channels) * 2;
+        if audio.frames == 0 || audio.frames.checked_mul(bytes_per_frame) != Some(audio.data.len())
+        {
+            bail!(
+                "{} block does not contain the declared number of s16le frames",
+                self.label
+            );
+        }
+        Ok(())
+    }
+
+    fn enqueue(&mut self, chunks: Vec<Vec<u8>>) -> Result<()> {
+        let tx = self.tx.as_ref().context("encoder already finished")?;
+        for chunk in chunks {
+            enqueue_audio(tx, chunk, &self.dropped, &mut self.owed, self.label)?;
+        }
+        Ok(())
+    }
+
+    fn submit(&mut self, audio: AudioBuffer) -> Result<()> {
+        let chunks = self.origin.push(timed(audio));
+        self.enqueue(chunks)
+    }
+
+    fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
 pub struct FfmpegEncoder {
     child: Child,
     /// The child's stdout, when spawned with [`EncodeOutput::FragmentedStream`]. Taken by the first
     /// caller (`Encoder::take_output_stream`): a pipe has one reader, which should be the in-memory buffer.
     output_stream: Option<std::process::ChildStdout>,
     video_tx: Option<SyncSender<VideoChunk>>,
-    audio_tx: Option<SyncSender<AudioChunk>>,
-    /// The microphone's queue into its own pump thread; `None` without a second audio input.
-    mic_tx: Option<SyncSender<AudioChunk>>,
     video_writer: Option<WriterHandle>,
-    audio_writer: Option<WriterHandle>,
-    mic_writer: Option<WriterHandle>,
+    game_audio: Option<AudioInput>,
+    mic_audio: Option<AudioInput>,
+    app_audio: Option<AudioInput>,
     encoder_name: &'static str,
     /// The child's argument list, kept so a failure report can say what it was asked to do.
     ///
@@ -740,9 +760,6 @@ pub struct FfmpegEncoder {
     #[cfg(windows)]
     /// The hardware encoder, on its own thread (see [`crate::mft::MftFeed`]).
     mft: Option<crate::mft::MftFeed>,
-    /// The loopback port the microphone input was bound to (`Encoder::mic_port`); a fixed non-zero
-    /// identifier where the link is a Unix socket, which has none.
-    mic_port: Option<u16>,
     /// Tells the audio pumps the child has ended, so one still waiting for its connection stops.
     audio_abort: Arc<AtomicBool>,
     /// Why the first audio pump to stop stopped, recorded by that thread before its queue closes.
@@ -751,26 +768,9 @@ pub struct FfmpegEncoder {
     /// [`FfmpegEncoder::explain_dead_writer`]). A connect deadline leaves ffmpeg alive, so without
     /// it nothing would say what went wrong.
     writer_failure: Arc<OnceLock<String>>,
-    /// What the child was told the microphone input is (`-f/-ar/-ac`), so
-    /// [`Encoder::submit_mic_audio`] can refuse a block whose format disagrees with it.
-    mic_spec: Option<crate::MicAudioSpec>,
-    /// Whether this encoder has the game-audio input at all. `false` is video-only: no listener, no
-    /// `-c:a`, no writer thread, and [`Encoder::submit_audio`] refuses a block.
-    game_audio: bool,
-    /// Frames dropped because a queue was full. Atomic: written on the submitting thread, read through `&self`.
+    /// Frames dropped because the video queue was full.
     dropped_video: AtomicU64,
-    dropped_audio: AtomicU64,
-    /// Microphone blocks dropped, like [`FfmpegEncoder::dropped_audio`].
-    dropped_mic_audio: AtomicU64,
-    /// Bytes of game audio dropped and not yet replaced by silence (see [`enqueue_audio`]).
-    owed_audio: usize,
-    /// Bytes of microphone audio dropped and not yet replaced by silence.
-    owed_mic_audio: usize,
-    /// Where the game audio starts relative to the first video frame (see [`AudioOrigin`]).
-    game_origin: AudioOrigin,
-    /// Where the microphone starts relative to the first video frame.
-    mic_origin: AudioOrigin,
-    /// Whether the first video frame has been submitted, which releases both audio holds.
+    /// The first video frame releases all audio holds.
     video_started: bool,
     /// Text already read out of ffmpeg's stderr, which a pipe gives up only once (see
     /// [`FfmpegEncoder::drain_stderr`]); both the writer-failure report and [`Encoder::finish`] may want it.
@@ -793,40 +793,12 @@ impl FfmpegEncoder {
             return Ok(());
         }
         self.video_started = true;
-        let held = self.game_origin.held() + self.mic_origin.held();
-        let mut queued = Ok(());
-        if let Some(tx) = self.audio_tx.as_ref() {
-            queued = self
-                .game_origin
-                .open(origin)
-                .into_iter()
-                .try_for_each(|chunk| {
-                    enqueue_audio(
-                        tx,
-                        chunk,
-                        &self.dropped_audio,
-                        &mut self.owed_audio,
-                        "audio",
-                    )
-                });
-        }
-        if queued.is_ok() {
-            if let Some(tx) = self.mic_tx.as_ref() {
-                queued = self
-                    .mic_origin
-                    .open(origin)
-                    .into_iter()
-                    .try_for_each(|chunk| {
-                        enqueue_audio(
-                            tx,
-                            chunk,
-                            &self.dropped_mic_audio,
-                            &mut self.owed_mic_audio,
-                            MICROPHONE_LABEL,
-                        )
-                    });
-            }
-        }
+        let mut held = 0;
+        let queued = self.audio_inputs().try_for_each(|input| {
+            held += input.origin.held();
+            let chunks = input.origin.open(origin);
+            input.enqueue(chunks)
+        });
         if held > 0 {
             tracing::debug!(
                 held_blocks = held,
@@ -834,6 +806,44 @@ impl FfmpegEncoder {
             );
         }
         queued.map_err(|e| self.explain_dead_writer(e))
+    }
+
+    fn audio_inputs(&mut self) -> impl Iterator<Item = &mut AudioInput> {
+        [
+            &mut self.game_audio,
+            &mut self.mic_audio,
+            &mut self.app_audio,
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    fn start_input(
+        &self,
+        listener: AudioListener,
+        label: &'static str,
+        spec: MicAudioSpec,
+        ready: Option<mpsc::Sender<()>>,
+    ) -> Result<AudioInput> {
+        let (tx, rx) = mpsc::sync_channel(AUDIO_QUEUE_BLOCKS);
+        let port = listener.port();
+        let child_pid = self.child.id();
+        let abort = Arc::clone(&self.audio_abort);
+        let failure = Arc::clone(&self.writer_failure);
+        let writer = std::thread::Builder::new()
+            .name(format!("ffmpeg-{label}-in"))
+            .spawn(move || pump_audio(listener, rx, child_pid, label, &abort, &failure, ready))
+            .with_context(|| format!("spawning {label} writer thread"))?;
+        Ok(AudioInput {
+            label,
+            port,
+            spec,
+            tx: Some(tx),
+            writer: Some(writer),
+            origin: AudioOrigin::default(),
+            dropped: AtomicU64::new(0),
+            owed: 0,
+        })
     }
 
     pub fn spawn(bin: &FfmpegBinaries, cfg: &EncodeConfig) -> Result<Self> {
@@ -896,6 +906,9 @@ impl FfmpegEncoder {
                  it has to be at least 1, and a segment is normally a second or more"
             );
         }
+        if cfg.app_audio && !cfg.game_audio {
+            bail!("application audio requires game audio (EncodeConfig::game_audio was false)");
+        }
         std::fs::create_dir_all(&cfg.scratch_dir)
             .with_context(|| format!("creating {}", cfg.scratch_dir.display()))?;
 
@@ -939,7 +952,12 @@ impl FfmpegEncoder {
         };
         let mic_url = mic.as_ref().map(AudioListener::url);
 
-        let argv = ffmpeg_args(cfg, &audio_url, mic_url.as_deref());
+        let app = cfg
+            .app_audio
+            .then(|| AudioListener::bind(APPLICATION_LABEL))
+            .transpose()?;
+        let app_url = app.as_ref().map(AudioListener::url);
+        let argv = ffmpeg_args(cfg, &audio_url, mic_url.as_deref(), app_url.as_deref());
         let mut cmd = replayed_media::sidecar_command(&bin.ffmpeg);
         cmd
             // The whole argument list is built in [`ffmpeg_args`] so what a test asserts is what the child
@@ -965,14 +983,11 @@ impl FfmpegEncoder {
         // Video goes to the child's stdin; the audio listeners move into their threads, which accept
         // ffmpeg's connections. In `FragmentedStream` mode stdout is taken here for the caller that owns
         // the in-memory buffer; in `Segmented` mode `take()` yields `None`.
-        // The process the audio listeners admit: nobody else may be the audio input (see `pump_audio`).
-        let child_pid = child.id();
         // Set once the child has ended, so a pump still waiting for its connection stops waiting
         // instead of holding the shutdown up to the connect deadline.
         let audio_abort = Arc::new(AtomicBool::new(false));
         let writer_failure = Arc::new(OnceLock::new());
         let output_stream = child.stdout.take();
-        let video_in = child.stdin.take().context("child stdin unavailable")?;
 
         // ffmpeg's stderr is read from the moment the child starts, so a failure report never has
         // to wait for a thread to be spawned and scheduled before it can give the reason. The
@@ -997,75 +1012,16 @@ impl FfmpegEncoder {
                 video_tx.clone(),
             )
         });
-        let video_writer = std::thread::Builder::new()
-            .name("ffmpeg-video-in".into())
-            .spawn(move || pump_video(video_rx, video_in))
-            .context("spawning video writer thread")?;
-
-        // The game-audio queue and writer exist only when the input does. `pump_audio` accepts the
-        // child's connection under a deadline, so this thread's result is also how a declared input
-        // ffmpeg never opened is reported (the `audio_res` branch in `finish`).
-        let (audio_tx, audio_writer) = match game_audio_input {
-            Some(listener) => {
-                let (tx, rx) = mpsc::sync_channel::<AudioChunk>(AUDIO_QUEUE_BLOCKS);
-                let abort = Arc::clone(&audio_abort);
-                let failure = Arc::clone(&writer_failure);
-                let writer = std::thread::Builder::new()
-                    .name("ffmpeg-audio-in".into())
-                    .spawn(move || {
-                        pump_audio(
-                            listener,
-                            rx,
-                            child_pid,
-                            GAME_AUDIO_LABEL,
-                            &abort,
-                            &failure,
-                            Some(connected),
-                        )
-                    })
-                    .context("spawning audio writer thread")?;
-                (Some(tx), Some(writer))
-            }
-            None => (None, None),
-        };
-
-        // The microphone pump is a thread of its own: a single thread writing both audio inputs
-        // deadlocks as soon as either socket's buffer fills. It runs the same `pump_audio` (accept with
-        // deadline, blocking-mode fix, drop policy), so the tracks share timing conventions.
-        let (mic_tx, mic_writer, mic_port) = match mic {
-            Some(listener) => {
-                let (tx, rx) = mpsc::sync_channel::<AudioChunk>(AUDIO_QUEUE_BLOCKS);
-                let port = listener.port();
-                let abort = Arc::clone(&audio_abort);
-                let failure = Arc::clone(&writer_failure);
-                let writer = std::thread::Builder::new()
-                    .name("ffmpeg-mic-in".into())
-                    .spawn(move || {
-                        pump_audio(
-                            listener,
-                            rx,
-                            child_pid,
-                            MICROPHONE_LABEL,
-                            &abort,
-                            &failure,
-                            None,
-                        )
-                    })
-                    .context("spawning microphone writer thread")?;
-                (Some(tx), Some(writer), Some(port))
-            }
-            None => (None, None, None),
-        };
-
-        Ok(Self {
+        // Acquire the child in its Drop guard before starting the fallible writer threads.
+        // Failure to bind or launch any requested input fails the entire recording.
+        let mut encoder = Self {
             child,
             output_stream,
             video_tx: Some(video_tx),
-            audio_tx,
-            mic_tx,
-            video_writer: Some(video_writer),
-            audio_writer,
-            mic_writer,
+            video_writer: None,
+            game_audio: None,
+            mic_audio: None,
+            app_audio: None,
             encoder_name: cfg.encoder_name(),
             source_size: cfg.source_size,
             input_fps: cfg.fps,
@@ -1074,24 +1030,47 @@ impl FfmpegEncoder {
             // Opened on the first frame, on its own thread (see the field).
             #[cfg(windows)]
             mft,
-            mic_port,
             audio_abort,
             writer_failure,
-            mic_spec: cfg.mic_audio,
-            game_audio: cfg.game_audio,
             dropped_video: AtomicU64::new(0),
-            dropped_audio: AtomicU64::new(0),
-            dropped_mic_audio: AtomicU64::new(0),
-            owed_audio: 0,
-            owed_mic_audio: 0,
-            game_origin: AudioOrigin::default(),
-            mic_origin: AudioOrigin::default(),
             video_started: false,
             drained_stderr: None,
             // The reader has been running since the child was spawned.
             stderr_drain,
             argv,
-        })
+        };
+        let video_in = encoder
+            .child
+            .stdin
+            .take()
+            .context("child stdin unavailable")?;
+        encoder.video_writer = Some(
+            std::thread::Builder::new()
+                .name("ffmpeg-video-in".into())
+                .spawn(move || pump_video(video_rx, video_in))
+                .context("spawning video writer thread")?,
+        );
+        if let Some(listener) = game_audio_input {
+            encoder.game_audio = Some(encoder.start_input(
+                listener,
+                GAME_AUDIO_LABEL,
+                MicAudioSpec::default(),
+                Some(connected),
+            )?);
+        }
+        if let Some((listener, spec)) = mic.zip(cfg.mic_audio) {
+            encoder.mic_audio =
+                Some(encoder.start_input(listener, MICROPHONE_LABEL, spec, None)?);
+        }
+        if let Some(listener) = app {
+            encoder.app_audio = Some(encoder.start_input(
+                listener,
+                APPLICATION_LABEL,
+                MicAudioSpec::default(),
+                None,
+            )?);
+        }
+        Ok(encoder)
     }
 }
 
@@ -1151,8 +1130,7 @@ fn pump_video<W: Write>(rx: mpsc::Receiver<VideoChunk>, mut sink: W) -> std::io:
 /// its input.
 ///
 /// Dropping the stream at the end is ffmpeg's EOF on the input. `what` names the input in
-/// failures (`"audio"` or `"microphone"`); both run this same function, which is what makes the
-/// microphone share the game audio's clock discipline. `abort` is set when the child has ended.
+/// failures. Every input shares the same clock discipline. `abort` is set when the child ends.
 ///
 /// A failure is written to `failure` (if no pump has written one yet) *before* `rx` is dropped.
 /// Dropping `rx` is what a submit sees as the queue closing, so by then the reason is there for it
@@ -1238,65 +1216,26 @@ impl Encoder for FfmpegEncoder {
     /// Queue an audio block, or drop it if the queue is full; same reasoning as
     /// [`Encoder::submit_video`], counted in `Encoder::dropped_audio_blocks`.
     fn submit_audio(&mut self, audio: AudioBuffer) -> Result<()> {
-        // Refused, not dropped, when there is no audio input: feeding a track the recording lacks is a
-        // wiring mistake, not a full queue (same as `submit_mic_audio`).
-        refuse_audio_without_input(self.game_audio)?;
-        let Some(tx) = self.audio_tx.as_ref() else {
-            bail!("encoder already finished");
-        };
-        let chunks = self.game_origin.push(timed(audio));
-        let queued = chunks.into_iter().try_for_each(|chunk| {
-            enqueue_audio(
-                tx,
-                chunk,
-                &self.dropped_audio,
-                &mut self.owed_audio,
-                "audio",
-            )
-        });
-        queued.map_err(|e| self.explain_dead_writer(e))
+        let input = require_game_audio(self.game_audio.as_mut())?;
+        input.submit(audio).map_err(|e| self.explain_dead_writer(e))
     }
 
-    /// Queue a microphone block on the second input, or drop it if that queue is full; counted in
-    /// `Encoder::dropped_mic_audio_blocks`.
-    ///
-    /// The microphone's format is what the caller declared in `EncodeConfig::mic_audio` and what the
-    /// child was told (`-f/-ar/-ac`). A block whose own format disagrees is refused: its bytes
-    /// would be read as a different length and the track would sit on a wrong timeline for the
-    /// whole clip, undetectably (like a wrong-geometry frame, `Encoder::source_size`).
     fn submit_mic_audio(&mut self, audio: AudioBuffer) -> Result<()> {
-        let Some(tx) = self.mic_tx.as_ref() else {
-            bail!(
-                "this encoder was spawned without a microphone input \
-                 (EncodeConfig::mic_audio was None); the block was refused rather than \
-                 silently dropped"
-            );
-        };
-        let spec = self
-            .mic_spec
-            .expect("a microphone queue exists only when a microphone spec was configured");
-        if audio.format.sample_rate != spec.sample_rate || audio.format.channels != spec.channels {
-            bail!(
-                "microphone block is {}Hz {}ch but the input was declared as {}Hz {}ch \
-                 (EncodeConfig::mic_audio); accepting it would put the microphone track on \
-                 a timeline of the wrong length",
-                audio.format.sample_rate,
-                audio.format.channels,
-                spec.sample_rate,
-                spec.channels
-            );
-        }
-        let chunks = self.mic_origin.push(timed(audio));
-        let queued = chunks.into_iter().try_for_each(|chunk| {
-            enqueue_audio(
-                tx,
-                chunk,
-                &self.dropped_mic_audio,
-                &mut self.owed_mic_audio,
-                MICROPHONE_LABEL,
-            )
-        });
-        queued.map_err(|e| self.explain_dead_writer(e))
+        let input = self
+            .mic_audio
+            .as_mut()
+            .context("this encoder has no microphone input (EncodeConfig::mic_audio was None)")?;
+        input.validate(&audio)?;
+        input.submit(audio).map_err(|e| self.explain_dead_writer(e))
+    }
+
+    fn submit_app_audio(&mut self, audio: AudioBuffer) -> Result<()> {
+        let input = self
+            .app_audio
+            .as_mut()
+            .context("this encoder has no application input (EncodeConfig::app_audio is off)")?;
+        input.validate(&audio)?;
+        input.submit(audio).map_err(|e| self.explain_dead_writer(e))
     }
 
     fn finish(&mut self) -> Result<()> {
@@ -1326,8 +1265,9 @@ impl Encoder for FfmpegEncoder {
 
         // Dropping the senders ends each pump loop, closing the video pipe and audio sockets, which tells ffmpeg the inputs ended.
         self.video_tx.take();
-        self.audio_tx.take();
-        self.mic_tx.take();
+        for input in self.audio_inputs() {
+            input.tx.take();
+        }
 
         // The child is waited for first, and with a deadline. This order bounds the shutdown; getting
         // it wrong caused an eight-minute hang.
@@ -1347,8 +1287,10 @@ impl Encoder for FfmpegEncoder {
         // deadline, and abandoning it would leave a listener a later connection could reach. Its own
         // deadline bounds it, and the child's death above bounds the video writer.
         let video_res = join_writer(self.video_writer.take(), "video");
-        let audio_res = join_writer(self.audio_writer.take(), GAME_AUDIO_LABEL);
-        let mic_res = join_writer(self.mic_writer.take(), MICROPHONE_LABEL);
+        let audio_results: Vec<_> = self
+            .audio_inputs()
+            .map(|input| join_writer(input.writer.take(), input.label))
+            .collect();
 
         // A hardware encoder that gave up is the root cause of whatever ffmpeg then did with a video
         // input that stopped: the recording has no video from that point on, so it is reported as a
@@ -1361,11 +1303,11 @@ impl Encoder for FfmpegEncoder {
 
         // The connect deadline is the one failure that leaves ffmpeg alive but silent: it never opened
         // the input, so it never read video either, and waiting on it would block forever. Kill it and
-        // report the deadline with whatever it logged. Either audio input hitting it is handled the
+        // report the deadline with whatever it logged. Any audio input hitting it is handled the
         // same way; `pump_audio` puts the input's label in the message.
-        let deadline = [audio_res.as_ref().err(), mic_res.as_ref().err()]
-            .into_iter()
-            .flatten()
+        let deadline = audio_results
+            .iter()
+            .filter_map(|result| result.as_ref().err())
             .find(|err| is_connect_deadline(err));
         if let Some(err) = deadline {
             // Already waited for (and killed if it would not go): this reports rather than waits.
@@ -1434,8 +1376,9 @@ impl Encoder for FfmpegEncoder {
             }
         }
         video_res?;
-        audio_res?;
-        mic_res?;
+        for result in audio_results {
+            result?;
+        }
         Ok(())
     }
 
@@ -1466,15 +1409,19 @@ impl Encoder for FfmpegEncoder {
     }
 
     fn dropped_audio_blocks(&self) -> u64 {
-        self.dropped_audio.load(Ordering::Relaxed)
+        self.game_audio.as_ref().map_or(0, AudioInput::dropped)
     }
 
     fn dropped_mic_audio_blocks(&self) -> u64 {
-        self.dropped_mic_audio.load(Ordering::Relaxed)
+        self.mic_audio.as_ref().map_or(0, AudioInput::dropped)
+    }
+
+    fn dropped_app_audio_blocks(&self) -> u64 {
+        self.app_audio.as_ref().map_or(0, AudioInput::dropped)
     }
 
     fn mic_port(&self) -> Option<u16> {
-        self.mic_port
+        self.mic_audio.as_ref().map(|input| input.port)
     }
 
     fn take_output_stream(&mut self) -> Option<std::process::ChildStdout> {
@@ -1491,7 +1438,7 @@ impl Encoder for FfmpegEncoder {
 ///
 /// `std::process::Child`'s own `Drop` neither kills nor reaps the process. The child does end,
 /// because the writer thread's pipe closes when the encoder's queues go, but nothing ever waits
-/// for it: it lingers as a zombie on Unix and as an unowned process on Windows. The three writer
+/// for it: it lingers as a zombie on Unix and as an unowned process on Windows. The writer
 /// threads are detached too: they end on their own, but nothing joins them.
 ///
 /// So the child is killed and reaped here, and the writers are joined. The order is the same one
@@ -1504,10 +1451,8 @@ impl Encoder for FfmpegEncoder {
 /// video writer before shutting the hardware encoder down would wait for a thread that cannot
 /// end until the join returns.
 ///
-/// The join is bounded by the audio pump's own connect deadline ([`AUDIO_CONNECT_TIMEOUT`]): a
-/// child that died before dialling leaves that thread waiting for a connection that will never
-/// come, and waiting it out is the price of not leaving it detached. `finish()` pays the same
-/// wait on the same failure.
+/// Once the child has exited, signal every pending audio connection to stop waiting. In
+/// particular, the child may have opened game audio without reaching the other inputs.
 ///
 /// None of this can fail the caller: a `Drop` has nowhere to report an error, and what it fixes
 /// is a leak rather than a loss.
@@ -1524,8 +1469,9 @@ impl Drop for FfmpegEncoder {
         // The senders next: a pump loop ends when its channel closes, and the writer thread then
         // lets go of the child's stdin.
         self.video_tx.take();
-        self.audio_tx.take();
-        self.mic_tx.take();
+        for input in self.audio_inputs() {
+            input.tx.take();
+        }
 
         // The child, killed rather than waited for. `try_wait` reaps a child that has already
         // exited, so an encoder that was finished properly is not killed a second time; `wait`
@@ -1541,8 +1487,9 @@ impl Drop for FfmpegEncoder {
         // The writers last. `finish` has already taken them, so a finished encoder joins
         // nothing twice; an unfinished one joins the threads it would otherwise detach.
         let _ = join_writer(self.video_writer.take(), "video");
-        let _ = join_writer(self.audio_writer.take(), GAME_AUDIO_LABEL);
-        let _ = join_writer(self.mic_writer.take(), MICROPHONE_LABEL);
+        for input in self.audio_inputs() {
+            let _ = join_writer(input.writer.take(), input.label);
+        }
     }
 }
 
@@ -1768,13 +1715,10 @@ fn enqueue_audio(
 /// With `EncodeConfig::game_audio` false there is no audio input at all, so a block is a wiring
 /// mistake, not a full queue: refused and named rather than silently dropped (as
 /// [`Encoder::submit_mic_audio`] does for a block with no microphone input).
-fn refuse_audio_without_input(game_audio: bool) -> Result<()> {
-    if game_audio {
-        return Ok(());
-    }
-    bail!(
+fn require_game_audio(input: Option<&mut AudioInput>) -> Result<&mut AudioInput> {
+    input.context(
         "this encoder was spawned without a game-audio input (EncodeConfig::game_audio was \
-         false); the block was refused rather than silently dropped"
+         false); the block was refused rather than silently dropped",
     )
 }
 
@@ -2244,7 +2188,7 @@ mod tests {
         let mut cfg = args_cfg(30, 1000);
         cfg.video = VideoInput::EncodedBitstream;
 
-        let args = ffmpeg_args(&cfg, "tcp://127.0.0.1:1", None);
+        let args = ffmpeg_args(&cfg, "tcp://127.0.0.1:1", None, None);
         let text: Vec<String> = args
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
@@ -2301,7 +2245,7 @@ mod tests {
     fn the_bitstream_output_queues_packets_and_the_raw_path_does_not() {
         let mut cfg = args_cfg(60, 1000);
         cfg.video = VideoInput::EncodedBitstream;
-        let args = ffmpeg_args(&cfg, "tcp://127.0.0.1:1", None);
+        let args = ffmpeg_args(&cfg, "tcp://127.0.0.1:1", None, None);
         let text: Vec<String> = args
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
@@ -2326,7 +2270,7 @@ mod tests {
         );
 
         cfg.video = VideoInput::RawPixels;
-        let args = ffmpeg_args(&cfg, "tcp://127.0.0.1:1", None);
+        let args = ffmpeg_args(&cfg, "tcp://127.0.0.1:1", None, None);
         assert!(
             !args.iter().any(|a| a == "-thread_queue_size"),
             "a 240-packet queue of 4K raw frames would be gigabytes: {args:?}"
@@ -2425,7 +2369,7 @@ mod tests {
     fn the_audio_bitrate_in_the_argument_list_is_the_configurations() {
         let mut cfg = args_cfg(30, 1_000);
         cfg.audio_bitrate_kbps = 96;
-        let text = strings(&ffmpeg_args(&cfg, "tcp://127.0.0.1:41234", None));
+        let text = strings(&ffmpeg_args(&cfg, "tcp://127.0.0.1:41234", None, None));
         let at = text
             .iter()
             .position(|a| a == "-b:a")
@@ -2448,7 +2392,7 @@ mod tests {
         let mut cfg = args_cfg(30, 1_000);
         cfg.game_audio = false;
 
-        let text = strings(&ffmpeg_args(&cfg, "tcp://127.0.0.1:41234", None));
+        let text = strings(&ffmpeg_args(&cfg, "tcp://127.0.0.1:41234", None, None));
         assert!(
             !text.iter().any(|a| a.starts_with("tcp://")),
             "no audio input may be declared: {text:?}"
@@ -2475,8 +2419,9 @@ mod tests {
     /// disposition as [`Encoder::submit_mic_audio`] with no microphone.
     #[test]
     fn a_block_offered_to_an_encoder_without_the_game_audio_is_refused() {
-        let err = refuse_audio_without_input(false)
-            .expect_err("an encoder with no audio input cannot accept a block");
+        let err = require_game_audio(None)
+            .err()
+            .expect("an encoder with no audio input cannot accept a block");
         assert!(
             err.to_string().contains("game_audio"),
             "the refusal must name the configuration key: {err}"
@@ -2486,8 +2431,6 @@ mod tests {
                 .contains("refused rather than silently dropped"),
             "and say what it did with the block: {err}"
         );
-        // The other direction, so this cannot pass by refusing everything.
-        refuse_audio_without_input(true).expect("an encoder with the game audio accepts the block");
     }
 
     /// The child reaches the audio input before the video input blocks it — the behaviour the
@@ -2503,7 +2446,8 @@ mod tests {
     /// emulates it: it opens its inputs in the order it was given them, and the video input blocks
     /// until it has seen a keyframe — which never comes, because only raw pixels are on that pipe.
     /// So the stand-in reaches the audio input only if the audio input was declared first, and it
-    /// records having reached it.
+    /// records having reached it. It then stops opening inputs, to mimic FFmpeg reading game
+    /// audio before opening the microphone or application socket.
     ///
     /// Unix-only: the stand-in is a `#!/usr/bin/perl` script.
     #[cfg(unix)]
@@ -2531,6 +2475,7 @@ for my $arg (@ARGV) {{
     connect($s, sockaddr_un($path)) or die "connect: $!";
     push @open, $s;
     open(my $m, '>', '{marker}') or die; print $m $arg; close $m;
+    last;
   }} elsif ($arg eq 'pipe:0') {{
     # The video input's probe: it cannot be opened until a keyframe has been seen.
     while (<STDIN>) {{}}
@@ -2547,7 +2492,7 @@ sleep 30;
             ffmpeg: stub.clone(),
             ffprobe: stub,
         };
-        let cfg = EncodeConfig::for_tests_software(
+        let mut cfg = EncodeConfig::for_tests_software(
             crate::VideoCodec::H264,
             64,
             64,
@@ -2555,20 +2500,45 @@ sleep 30;
             dir.path().to_path_buf(),
             1_000,
         );
-        let encoder = FfmpegEncoder::spawn(&bin, &cfg).expect("spawn");
+        for (mic, app) in [(false, false), (true, false), (false, true), (true, true)] {
+            cfg.mic_audio = mic.then(MicAudioSpec::default);
+            cfg.app_audio = app;
+            let mut encoder = FfmpegEncoder::spawn(&bin, &cfg).expect("spawn");
 
-        // Nothing is fed to the child, so the video input would block for ever if it came
-        // first: the stand-in has to reach the audio input on its own.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !marker.exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
+            // Nothing is fed to the child, so the video input would block for ever if it came
+            // first: the stand-in has to reach the audio input on its own.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !marker.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                marker.exists(),
+                "the child never opened the audio input. It was asked to: {}",
+                encoder.argv_text()
+            );
+
+            let block = AudioBuffer {
+                data: vec![0; 4],
+                frames: 1,
+                pts: Duration::ZERO,
+                format: Default::default(),
+            };
+            encoder.start_audio_at(Duration::ZERO).unwrap();
+            encoder.submit_audio(block.clone()).unwrap();
+            if app {
+                // This socket was never opened, so there is no consumer for the queue.
+                for _ in 0..=AUDIO_QUEUE_BLOCKS {
+                    encoder.submit_app_audio(block.clone()).unwrap();
+                }
+                assert_eq!(encoder.dropped_app_audio_blocks(), 1);
+                assert_eq!(encoder.dropped_mic_audio_blocks(), 0);
+                assert_eq!(encoder.dropped_audio_blocks(), 0);
+            }
+            let started = Instant::now();
+            drop(encoder);
+            assert!(started.elapsed() < SHUTDOWN_BUDGET);
+            std::fs::remove_file(&marker).unwrap();
         }
-        assert!(
-            marker.exists(),
-            "the child must reach the audio input before the video input's probe blocks it: it \
-             never opened the audio input. It was asked to: {}",
-            encoder.argv_text()
-        );
     }
 
     /// The argument list as the os-string vector `Command::args` receives it. Every element is
@@ -2595,7 +2565,7 @@ sleep 30;
     fn the_argument_list_without_a_microphone_declares_the_audio_first_and_maps_it_explicitly() {
         let cfg = args_cfg(30, 1_000);
 
-        let got = strings(&ffmpeg_args(&cfg, "tcp://127.0.0.1:41234", None));
+        let got = strings(&ffmpeg_args(&cfg, "tcp://127.0.0.1:41234", None, None));
         let mut expected: Vec<String> = vec![
             "-hide_banner",
             "-loglevel",
@@ -2696,9 +2666,33 @@ sleep 30;
                     cfg.output = output;
                     for mic in [None, Some("mic")] {
                         cfg.mic_audio = mic.map(|_| crate::MicAudioSpec::default());
-                        let args = ffmpeg_args(&cfg, "game", mic);
-                        let first = args.windows(2).find(|pair| pair[0] == "-i").unwrap();
-                        assert_eq!(first[1], "game", "{args:?}");
+                        for app in [None, Some("app")] {
+                            cfg.app_audio = app.is_some();
+                            let args = strings(&ffmpeg_args(&cfg, "game", mic, app));
+                            let values = |flag: &str| {
+                                args.windows(2)
+                                    .filter(|pair| pair[0] == flag)
+                                    .map(|pair| pair[1].as_str())
+                                    .collect::<Vec<_>>()
+                            };
+                            let expected: Vec<_> = [Some("game"), mic, app, Some("pipe:0")]
+                                .into_iter()
+                                .flatten()
+                                .collect();
+                            assert_eq!(values("-i"), expected);
+                            let tracks = expected.len() - 1;
+                            let mut maps = vec![format!("{tracks}:v")];
+                            maps.extend((0..tracks).map(|i| format!("{i}:a")));
+                            assert_eq!(values("-map"), maps);
+                            if app.is_some() {
+                                assert_eq!(
+                                    values(&format!("-metadata:s:a:{}", tracks - 1)),
+                                    ["title=Application", "handler_name=Application"]
+                                );
+                            } else {
+                                assert!(!args.iter().any(|arg| arg.contains("Application")));
+                            }
+                        }
                     }
                 }
             }
@@ -2726,6 +2720,7 @@ sleep 30;
             &cfg,
             "tcp://127.0.0.1:41234",
             Some("tcp://127.0.0.1:43210"),
+            None,
         ));
 
         // The inputs, in the order they are declared.
@@ -2792,6 +2787,7 @@ sleep 30;
             &cfg,
             "tcp://127.0.0.1:41234",
             Some("tcp://127.0.0.1:43210"),
+            None,
         ));
         let mut expected: Vec<String> = vec![
             "-hide_banner",
@@ -3061,27 +3057,17 @@ sleep 30;
             child,
             output_stream: None,
             video_tx: None,
-            audio_tx: None,
-            mic_tx: None,
             video_writer: None,
-            audio_writer: None,
-            mic_writer: None,
+            game_audio: None,
+            mic_audio: None,
+            app_audio: None,
             encoder_name: "libx264",
             source_size: (320, 240),
             input_fps: 30,
             accepts_textures: false,
-            mic_port: None,
             audio_abort: Arc::new(AtomicBool::new(false)),
             writer_failure: failure,
-            mic_spec: None,
-            game_audio: false,
             dropped_video: AtomicU64::new(0),
-            dropped_audio: AtomicU64::new(0),
-            dropped_mic_audio: AtomicU64::new(0),
-            owed_audio: 0,
-            owed_mic_audio: 0,
-            game_origin: AudioOrigin::default(),
-            mic_origin: AudioOrigin::default(),
             video_started: false,
             drained_stderr: None,
             stderr_drain: None,
@@ -3115,28 +3101,17 @@ sleep 30;
             child,
             output_stream: None,
             video_tx: None,
-            audio_tx: None,
-            mic_tx: None,
             video_writer: None,
-            audio_writer: None,
-            mic_writer: None,
+            game_audio: None,
+            mic_audio: None,
+            app_audio: None,
             encoder_name: "h264_amf",
             source_size: (320, 240),
             input_fps: 30,
             accepts_textures: false,
-            mic_port: None,
             audio_abort: Arc::new(AtomicBool::new(false)),
             writer_failure: Arc::new(OnceLock::new()),
-            mic_spec: None,
-            // No audio input: `audio_tx`/`audio_writer` above are `None` to match.
-            game_audio: false,
             dropped_video: AtomicU64::new(0),
-            dropped_audio: AtomicU64::new(0),
-            dropped_mic_audio: AtomicU64::new(0),
-            owed_audio: 0,
-            owed_mic_audio: 0,
-            game_origin: AudioOrigin::default(),
-            mic_origin: AudioOrigin::default(),
             video_started: false,
             drained_stderr: None,
             // No report has asked for stderr yet, so no reader is in flight.

@@ -10,9 +10,8 @@
 //!
 //! # What these commands do not do
 //!
-//! No command here captures the screen, enumerates windows or synthesises input, and none
-//! re-encodes: `trim_clip` is [`replayed_media::edit::trim_lossless`], a stream copy
-//! (`-c copy`), and the UI says so.
+//! No command here synthesises input. Trims and sequences copy video. Only explicit
+//! export conversions re-encode video. Custom audio mixes are built from identified sources.
 
 use replayed_media::FfmpegBinaries;
 use replayed_store::Store;

@@ -10,6 +10,7 @@
  */
 
 import { mount, tick, unmount } from 'svelte';
+import { fromStore, writable } from 'svelte/store';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import SettingsPanel from './SettingsPanel.svelte';
@@ -30,7 +31,7 @@ function settings(overrides: Partial<SettingsDto> = {}): SettingsDto {
     output_size: '',
     mic_enabled: false,
     mic_device: '',
-    output_device: '',
+    output_device: '', application_audio: '',
     save_session: false,
     auto_record: false,
     clip_hotkey: 'Ctrl+F8',
@@ -63,12 +64,14 @@ describe('the automatic-recording section', () => {
   }
 
   async function mountPanel(value: SettingsDto, onApply = vi.fn()) {
+    const saved = writable(value);
+    const current = fromStore(saved);
     const target = document.createElement('div');
     document.body.appendChild(target);
     app = mount(SettingsPanel, {
       target,
       props: {
-        settings: value,
+        get settings() { return current.current; },
         recording: null,
         busy: false,
         onApply,
@@ -76,7 +79,7 @@ describe('the automatic-recording section', () => {
       },
     });
     await settle();
-    return { target, onApply };
+    return { target, onApply, refresh: saved.set };
   }
 
   function text(target: HTMLElement): string {
@@ -108,6 +111,167 @@ describe('the automatic-recording section', () => {
   function applyAutomatic(target: HTMLElement): HTMLButtonElement | null {
     return button(target, 'Apply automatic recording');
   }
+
+  function chooseMode(target: HTMLElement, game: WatchGame, value: string) {
+    const select = target.querySelector<HTMLSelectElement>('[aria-label="Capture mode for ' + game.name + '"]')!;
+    select.value = value;
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
+  it('keeps unsaved privacy and hotkey edits while applying another section', async () => {
+    const saved = settings({ application_audio: 'Discord.exe' });
+    const { target, onApply, refresh } = await mountPanel(saved);
+    const appAudio = field(target, 'Separate application audio')!;
+    const chord = field(target, 'Chord')!;
+    appAudio.value = '';
+    appAudio.dispatchEvent(new Event('input', { bubbles: true }));
+    chord.value = ' shift+ctrl+q ';
+    chord.dispatchEvent(new Event('input', { bubbles: true }));
+    chooseMode(target, CS2, 'manual');
+    await tick();
+    applyAutomatic(target)!.click();
+    const watch_games: WatchGame[] = [LEAGUE, { ...CS2, capture: { mode: 'manual', events: [] } }];
+    expect(onApply).toHaveBeenLastCalledWith({ watch_games });
+    refresh({ ...saved, watch_games });
+    await tick();
+    expect(appAudio.value).toBe('');
+    button(target, 'Apply capture')!.click();
+    expect(onApply).toHaveBeenLastCalledWith({ application_audio: '' });
+    refresh(settings({ watch_games }));
+    await tick();
+    expect(chord.value).toBe(' shift+ctrl+q ');
+    button(target, 'Apply hotkey')!.click();
+    expect(onApply).toHaveBeenLastCalledWith({ clip_hotkey: 'Ctrl+Shift+Q' });
+    refresh(settings({ watch_games, clip_hotkey: 'Ctrl+Shift+Q' }));
+    await tick();
+    expect(chord.value).toBe('Ctrl+Shift+Q');
+    applyAutomatic(target)!.click();
+    expect(onApply).toHaveBeenLastCalledWith({});
+  });
+
+  it('keeps edited highlight timings through capture and encoder refreshes with fresh objects', async () => {
+    const { target, onApply, refresh } = await mountPanel(settings());
+    chooseMode(target, CS2, 'highlights');
+    await tick();
+    const timing = '[aria-label="Seconds before kill for Counter-Strike 2"]';
+    const before = target.querySelector<HTMLInputElement>(timing)!;
+    before.value = '48';
+    before.dispatchEvent(new Event('input', { bubbles: true }));
+    const audio = field(target, 'Separate application audio')!;
+    audio.value = '  Chat.exe  ';
+    audio.dispatchEvent(new Event('input', { bubbles: true }));
+    await tick();
+    button(target, 'Apply capture')!.click();
+    expect(onApply).toHaveBeenLastCalledWith({ application_audio: 'Chat.exe' });
+    refresh(structuredClone(settings({ application_audio: 'Chat.exe' })));
+    await tick();
+    expect(audio.value).toBe('Chat.exe');
+    refresh(structuredClone(settings({ application_audio: 'Chat.exe', fps: 30 })));
+    await tick();
+    expect(target.querySelector<HTMLInputElement>(timing)?.value).toBe('48');
+    applyAutomatic(target)!.click();
+    const { watch_games }: SettingsUpdate = onApply.mock.lastCall![0];
+    expect(watch_games?.[1]?.capture?.events[0]).toEqual({ kind: 'kill', pre_seconds: 48, post_seconds: 5 });
+    refresh(settings({ application_audio: 'Chat.exe', fps: 30, watch_games: watch_games! }));
+    await tick();
+    applyAutomatic(target)!.click();
+    expect(onApply).toHaveBeenLastCalledWith({});
+    button(target, 'Apply capture')!.click();
+    expect(onApply).toHaveBeenLastCalledWith({});
+  });
+
+  it('keeps individual timings through a mode change without mutating saved settings', async () => {
+    const saved = settings({ auto_record: true });
+    const { target, onApply } = await mountPanel(saved);
+    chooseMode(target, CS2, 'highlights');
+    await tick();
+    const option = (name: string) => target.querySelector<HTMLInputElement>(
+      '[aria-label="' + name + ' for Counter-Strike 2"]',
+    )!;
+    expect(option('Save pentakill')).toBeNull();
+    for (const tag of ['kill', 'death', 'assist']) {
+      option('Save ' + tag).click();
+      await tick();
+    }
+    expect(applyAutomatic(target)!.disabled).toBe(true);
+    option('Save bomb planted').click();
+    await tick();
+    for (const [side, value] of [['before', '17'], ['after', '0']] as const) {
+      const input = option('Seconds ' + side + ' bomb planted');
+      input.value = value;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await tick();
+    }
+    chooseMode(target, CS2, 'full_match');
+    await tick();
+    expect(option('Save kill')).toBeNull();
+    chooseMode(target, CS2, 'highlights');
+    await tick();
+    expect(option('Seconds before bomb planted').value).toBe('17');
+    expect(saved.watch_games[1]?.capture).toBeUndefined();
+    applyAutomatic(target)!.click();
+    expect(onApply).toHaveBeenCalledWith({ watch_games: [LEAGUE, { ...CS2,
+      capture: { mode: 'highlights', events: [{ kind: 'bomb_planted', pre_seconds: 17, post_seconds: 0 }] },
+    }] });
+  });
+
+  it('offers only match-wide Rocket League events and opts into goals first', async () => {
+    const rocket = { ...CS2, exe: 'ROCKETleague.exe', name: 'Rocket League' };
+    const { target, onApply } = await mountPanel(settings({ watch_games: [rocket] }));
+    expect(text(target)).not.toContain('49123');
+    chooseMode(target, rocket, 'highlights');
+    await tick();
+    expect(text(target)).toContain('both teams');
+    expect(text(target)).toContain('49123');
+    const save = (label: string) => target.querySelector<HTMLInputElement>(
+      '[aria-label="Save ' + label + ' for Rocket League"]',
+    );
+    expect(save('goal')?.checked).toBe(true);
+    expect(save('kill')).toBeNull();
+    expect(save('crossbar hit')?.checked).toBe(false);
+    applyAutomatic(target)!.click();
+    expect(onApply).toHaveBeenCalledWith({ watch_games: [{ ...rocket,
+      capture: { mode: 'highlights', events: [{ kind: 'goal', pre_seconds: 30, post_seconds: 5 }] },
+    }] });
+  });
+
+  it('only offers modes the signal can drive and rejects invalid windows', async () => {
+    const other = { ...CS2, exe: 'Other.exe', name: 'Other' };
+    const { target, onApply } = await mountPanel(settings({ watch_games: [other, LEAGUE] }));
+    const select = target.querySelector<HTMLSelectElement>('[aria-label="Capture mode for Other"]')!;
+    expect([...select.options].map((o) => o.value)).toEqual(['default', 'manual', 'full_session']);
+    chooseMode(target, LEAGUE, 'highlights');
+    await tick();
+    expect(target.querySelector('[aria-label="Save pentakill for League of Legends"]')).not.toBeNull();
+    const before = target.querySelector<HTMLInputElement>('[aria-label="Seconds before kill for League of Legends"]')!;
+    for (const value of ['', '0', '121', '1.5']) {
+      before.value = value;
+      before.dispatchEvent(new Event('input', { bubbles: true }));
+      await tick();
+      expect(applyAutomatic(target)!.disabled).toBe(true);
+    }
+    chooseMode(target, LEAGUE, 'default');
+    await tick();
+    expect(applyAutomatic(target)!.disabled).toBe(false);
+    applyAutomatic(target)!.click();
+    expect(onApply).toHaveBeenCalledWith({});
+  });
+
+  it('opts into a separate process explicitly, refusing paths in the executable field', async () => {
+    const { target, onApply } = await mountPanel(settings());
+    const input = field(target, 'Separate application audio')!;
+    const set = async (value: string) => {
+      input.value = value;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await tick();
+    };
+    await set('C:\\Program Files\\Discord.exe');
+    expect(button(target, 'Apply capture')!.disabled).toBe(true);
+    await set('Discord.exe');
+    expect(text(target)).toContain('Missing sources are silent');
+    button(target, 'Apply capture')!.click();
+    expect(onApply).toHaveBeenCalledWith({ application_audio: 'Discord.exe' });
+  });
 
   it('lists every watched game with its executable', async () => {
     const { target } = await mountPanel(settings());

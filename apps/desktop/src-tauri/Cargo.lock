@@ -3292,6 +3292,7 @@ dependencies = [
  "anyhow",
  "libc",
  "replayed-capture",
+ "replayed-loopback",
  "replayed-media",
  "tracing",
  "windows 0.62.2",
@@ -3304,11 +3305,19 @@ dependencies = [
  "anyhow",
  "getrandom 0.4.4",
  "native-tls",
+ "replayed-loopback",
  "serde",
  "serde_json",
  "subtle",
  "thiserror 2.0.21",
  "tracing",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "replayed-loopback"
+version = "0.3.0-rc.1"
+dependencies = [
  "windows 0.62.2",
 ]
 

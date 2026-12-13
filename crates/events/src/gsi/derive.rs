@@ -48,7 +48,8 @@ use crate::{EventKind, GameEvent, Source};
 use serde_json::{json, Map, Value};
 
 /// Which game a document came from. The payloads overlap, and the derivation differs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Game {
     /// Counter-Strike 2 / CS:GO (`provider.appid` 730).
     Cs2,
@@ -180,17 +181,27 @@ fn bomb_state(snapshot: &GsiSnapshot) -> String {
     }
 }
 
-/// The state machine.
+/// One game's state machine. A listener serving multiple games keeps one per app.
 #[derive(Debug, Default)]
 pub struct Tracker {
     in_game: bool,
     baseline: Baseline,
+    /// Assigned locally. A process exit invalidates events still in the driver's queue.
+    pub(super) generation: u64,
     /// How many documents have been folded in; only makes tests explicit about attach versus
     /// steady state.
     observed: u64,
 }
 
 impl Tracker {
+    /// A confirmed process exit can interrupt a match before the final POST.
+    pub(super) fn reset(&mut self) {
+        *self = Self {
+            generation: self.generation + 1,
+            ..Self::default()
+        };
+    }
+
     /// Observe one POST body and return what it implies.
     ///
     /// A document that cannot be attributed to a game (no provider, an unknown app id) yields
@@ -210,9 +221,14 @@ impl Tracker {
         }
 
         let mut out = Vec::new();
-        out.extend(scoreboard_events(&self.baseline, snapshot, game));
+        out.extend(scoreboard_events(
+            &self.baseline,
+            snapshot,
+            game,
+            self.generation,
+        ));
         if game == Game::Cs2 {
-            out.extend(round_events(&self.baseline, snapshot));
+            out.extend(round_events(&self.baseline, snapshot, self.generation));
         }
         self.baseline = Baseline::of(snapshot, game);
         out
@@ -234,7 +250,7 @@ impl Tracker {
         vec![GameEvent::new(
             Source::Gsi,
             EventKind::GameStart,
-            game_event_json(game, "GameStart")
+            game_event_json(game, "GameStart", self.generation)
                 .with("map", json!(snapshot.map.name))
                 .with("mode", json!(snapshot.map.mode))
                 .with("phase", json!(map_phase(snapshot, game)))
@@ -252,7 +268,7 @@ impl Tracker {
         vec![GameEvent::new(
             Source::Gsi,
             EventKind::GameEnd,
-            game_event_json(game, "GameEnd")
+            game_event_json(game, "GameEnd", self.generation)
                 .with("map", json!(previous.map))
                 .with("final_state", json!(map_phase(snapshot, game)))
                 .with("final_scoreboard", json!(previous.scoreboard_json()))
@@ -287,7 +303,12 @@ fn map_phase(snapshot: &GsiSnapshot, game: Game) -> String {
 }
 
 /// Kill / death / assist, from the scoreboard deltas.
-fn scoreboard_events(baseline: &Baseline, snapshot: &GsiSnapshot, game: Game) -> Vec<GameEvent> {
+fn scoreboard_events(
+    baseline: &Baseline,
+    snapshot: &GsiSnapshot,
+    game: Game,
+    generation: u64,
+) -> Vec<GameEvent> {
     let Some(player) = snapshot.player.first() else {
         return Vec::new();
     };
@@ -325,7 +346,7 @@ fn scoreboard_events(baseline: &Baseline, snapshot: &GsiSnapshot, game: Game) ->
         out.push(GameEvent::new(
             Source::Gsi,
             kind,
-            game_event_json(game, kind.as_tag())
+            game_event_json(game, kind.as_tag(), generation)
                 .with("delta", json!(current - previous))
                 .with("total", json!(current))
                 .with("stat", json!(label))
@@ -338,7 +359,7 @@ fn scoreboard_events(baseline: &Baseline, snapshot: &GsiSnapshot, game: Game) ->
 }
 
 /// Round start and round end (Counter-Strike only; Dota 2 has no round state).
-fn round_events(baseline: &Baseline, snapshot: &GsiSnapshot) -> Vec<GameEvent> {
+fn round_events(baseline: &Baseline, snapshot: &GsiSnapshot, generation: u64) -> Vec<GameEvent> {
     let mut out = Vec::new();
     if snapshot.map.round > baseline.round {
         out.push(GameEvent::new(
@@ -348,6 +369,7 @@ fn round_events(baseline: &Baseline, snapshot: &GsiSnapshot) -> Vec<GameEvent> {
                 "source": "gsi",
                 "game": "cs2",
                 "event": "round_start",
+                "generation": generation,
                 "round": snapshot.map.round,
                 "score": { "ct": snapshot.map.team_ct.score, "t": snapshot.map.team_t.score },
             }),
@@ -361,6 +383,7 @@ fn round_events(baseline: &Baseline, snapshot: &GsiSnapshot) -> Vec<GameEvent> {
                 "source": "gsi",
                 "game": "cs2",
                 "event": "round_end",
+                "generation": generation,
                 "round": snapshot.map.round,
                 "win_team": snapshot.round.win_team.clone(),
                 "score": { "ct": snapshot.map.team_ct.score, "t": snapshot.map.team_t.score },
@@ -381,6 +404,7 @@ fn round_events(baseline: &Baseline, snapshot: &GsiSnapshot) -> Vec<GameEvent> {
                     "source": "gsi",
                     "game": "cs2",
                     "event": "bomb_planted",
+                    "generation": generation,
                     "round": snapshot.map.round,
                     "bomb_state": bomb,
                     "countdown": snapshot.bomb.countdown.clone(),
@@ -394,6 +418,7 @@ fn round_events(baseline: &Baseline, snapshot: &GsiSnapshot) -> Vec<GameEvent> {
                     "source": "gsi",
                     "game": "cs2",
                     "event": "bomb_defused",
+                    "generation": generation,
                     "round": snapshot.map.round,
                     "bomb_state": bomb,
                     "player": snapshot.bomb.player.clone(),
@@ -421,8 +446,10 @@ impl Envelope {
     }
 }
 
-fn game_event_json(game: Game, event: &str) -> Envelope {
-    Envelope(json!({ "source": "gsi", "game": game.as_str(), "event": event }))
+fn game_event_json(game: Game, event: &str, generation: u64) -> Envelope {
+    Envelope(
+        json!({ "source": "gsi", "game": game.as_str(), "event": event, "generation": generation }),
+    )
 }
 
 impl Baseline {

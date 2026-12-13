@@ -33,6 +33,9 @@ pub struct ClipDto {
     pub game: Option<String>,
     /// User tags, normalized (lower-case) and sorted.
     pub tags: Vec<String>,
+    /// Present in the library listing. The same file can belong to multiple collections.
+    pub collections: Vec<String>,
+    pub trashed_at_ms: Option<i64>,
 }
 
 impl From<&Clip> for ClipDto {
@@ -50,6 +53,8 @@ impl From<&Clip> for ClipDto {
             title: clip.title.clone(),
             game: clip.game.clone(),
             tags: clip.tags.clone(),
+            collections: Vec::new(),
+            trashed_at_ms: None,
         }
     }
 }
@@ -316,6 +321,7 @@ mod tests {
             keys,
             [
                 "codec",
+                "collections",
                 "created_at_ms",
                 "duration_ms",
                 "favourite",
@@ -326,7 +332,8 @@ mod tests {
                 "size_bytes",
                 "started_at_ms",
                 "tags",
-                "title"
+                "title",
+                "trashed_at_ms"
             ]
         );
 

@@ -99,6 +99,29 @@ pub fn game_audio_backend(
     }
 }
 
+/// Capture only the selected process tree, as stereo 48 kHz s16le.
+///
+/// Unlike [`game_audio_backend`], this never falls back to the speakers. Gaps while the
+/// process is absent or unavailable are timed silence. Unsupported hosts fail up front.
+pub fn isolated_audio_backend(find: GameFinder) -> Result<Box<dyn AudioBackend>> {
+    #[cfg(windows)]
+    {
+        Ok(Box::new(crate::wasapi::WasapiLoopback::isolated(find)?))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = find;
+        anyhow::bail!("isolated application audio needs Windows process loopback")
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+#[test]
+fn isolated_capture_has_no_synthetic_fallback() {
+    let result = isolated_audio_backend(Box::new(|| panic!("no finder on unsupported hosts")));
+    assert!(matches!(result, Err(e) if e.to_string().contains("Windows")));
+}
+
 /// `CoInitializeEx(COINIT_MULTITHREADED)` for the calling thread, shared by both Windows backends.
 ///
 /// Returns whether this call took a reference on the apartment, i.e. when the caller owes a

@@ -36,6 +36,8 @@ export interface ClipView {
   displayName: string;
   game: string | null;
   tags: string[];
+  collections: string[];
+  trashedAtMs: number | null;
 }
 
 /**
@@ -90,6 +92,8 @@ export function toClipView(clip: ClipDto, assetUrl: (path: string) => string): C
     displayName: clip.title ?? basename(clip.path),
     game: clip.game,
     tags: clip.tags,
+    collections: clip.collections ?? [],
+    trashedAtMs: clip.trashed_at_ms ?? null,
   };
 }
 
@@ -213,6 +217,7 @@ export function describePrune(outcome: PruneOutcome): string {
  * wire names are the enum's `as_str` values, and `export_clip` refuses anything else.
  */
 export const EXPORT_PRESETS = [
+  { value: 'original', label: 'Original resolution' },
   { value: 'discord', label: 'Discord (720p, small)' },
   { value: 'vertical', label: 'Vertical 9:16 (1080×1920)' },
   { value: 'gif', label: 'GIF (480px, 15fps)' },

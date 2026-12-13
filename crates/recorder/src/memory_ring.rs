@@ -156,6 +156,7 @@ pub struct RingSetup {
     pub post_ms: u64,
     /// The encoder that actually ran, for the clip's metadata.
     pub encoder: String,
+    pub application: bool,
     /// Also write the stream to this file as it arrives (a saved session); `None` for a buffer alone.
     pub session_part: Option<PathBuf>,
 }
@@ -171,6 +172,7 @@ pub struct MemoryRing {
     pre_ms: u64,
     post_ms: u64,
     encoder: String,
+    application: bool,
     /// The session file's writer thread, while a session is being saved and it has not been joined.
     sink_writer: Option<JoinHandle<()>>,
     /// Why the session file stopped growing early.
@@ -192,6 +194,7 @@ impl MemoryRing {
             pre_ms,
             post_ms,
             encoder,
+            application,
             session_part,
         } = setup;
         std::fs::create_dir_all(&clips_dir)
@@ -233,6 +236,7 @@ impl MemoryRing {
             pre_ms,
             post_ms,
             encoder,
+            application,
             sink_writer,
             sink_failure,
         })
@@ -410,6 +414,7 @@ impl MemoryRing {
         Ok(crate::ClipSource::Stream {
             bytes,
             audio_tracks,
+            application: self.application,
             duration_ms,
             // The ring's own origin, so the position is on the same timeline as a session's.
             start_ms: self.origin_ms().saturating_add(window_start_ms),

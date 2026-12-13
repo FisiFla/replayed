@@ -1,0 +1,10 @@
+[
+  {"Event":"ReplayCreated","Data":{"MatchGuid":"history","FileName":"SyntheticReplay","Date":"2026-01-01 12:00:00"}},
+  {"Event":"MatchCreated","Data":{"MatchGuid":"history"}},
+  {"Event":"MatchInitialized","Data":{"MatchGuid":"history"}},
+  {"Event":"UpdateState","Data":{"MatchGuid":"history","Game":{"bReplay":true,"bHasWinner":false,"Frame":45}}},
+  {"Event":"GoalReplayEnd","Data":{"MatchGuid":"history"}},
+  {"Event":"GoalScored","Data":{"MatchGuid":"history","GoalSpeed":1243,"GoalTime":42}},
+  {"Event":"MatchEnded","Data":{"MatchGuid":"history","WinnerTeamNum":0}},
+  {"Event":"MatchDestroyed","Data":{"MatchGuid":"history"}}
+]

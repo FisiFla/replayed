@@ -28,7 +28,6 @@
 //! the Unix socket has no network presence at all (`crates/events/tests/no_egress.rs`).
 
 use std::io::{self, Write};
-use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -173,69 +172,11 @@ fn describe_refusals(count: u64, last: &str) -> String {
     }
 }
 
-/// One row of the system's TCP table, reduced to what the owner lookup compares.
-///
-/// Ports are host order here; the table stores them in network order in the low 16 bits of a
-/// 32-bit field ([`rows_from_table`] converts).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(windows), allow(dead_code))]
-struct TcpRow {
-    local: SocketAddrV4,
-    remote: SocketAddrV4,
-    owning_pid: u32,
-}
-
-/// The rows of a `MIB_TCPTABLE_OWNER_PID` laid out as `u32`s: the entry count, then six `u32`s
-/// per row (`dwState`, `dwLocalAddr`, `dwLocalPort`, `dwRemoteAddr`, `dwRemotePort`,
-/// `dwOwningPid`). Parsed from words rather than through a pointer cast, so the layout is a test
-/// away from being checked on any host.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn rows_from_table(words: &[u32]) -> Vec<TcpRow> {
-    let Some((&count, rest)) = words.split_first() else {
-        return Vec::new();
-    };
-    rest.as_chunks::<6>()
-        .0
-        .iter()
-        .take(count as usize)
-        // MIB_TCP_STATE_ESTAB. A stale connection must not authenticate a peer.
-        .filter(|row| row[0] == 5)
-        .map(|row| TcpRow {
-            local: SocketAddrV4::new(
-                Ipv4Addr::from(row[1].to_ne_bytes()),
-                u16::from_be(row[2] as u16),
-            ),
-            remote: SocketAddrV4::new(
-                Ipv4Addr::from(row[3].to_ne_bytes()),
-                u16::from_be(row[4] as u16),
-            ),
-            owning_pid: row[5],
-        })
-        .collect()
-}
-
-/// The process that owns the client end of a loopback connection.
-///
-/// Match both IP addresses and both ports. Other connections can share a pair
-/// of ports, and the same connection also has a row in the opposite direction.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn client_owner(rows: &[TcpRow], client: SocketAddrV4, listener_port: u16) -> Option<u32> {
-    let listener = SocketAddrV4::new(Ipv4Addr::LOCALHOST, listener_port);
-    rows.iter()
-        .find(|row| row.local == client && row.remote == listener)
-        .map(|row| row.owning_pid)
-}
-
 #[cfg(windows)]
 mod imp {
-    use super::{client_owner, rows_from_table, AudioStream, Poll};
+    use super::{AudioStream, Poll};
     use std::io;
-    use std::net::{SocketAddr, TcpListener};
-    use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
-    use windows::Win32::NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, TCP_TABLE_OWNER_PID_ALL,
-    };
-    use windows::Win32::Networking::WinSock::AF_INET;
+    use std::net::TcpListener;
 
     pub(super) type Stream = std::net::TcpStream;
 
@@ -276,7 +217,7 @@ mod imp {
             if !peer.ip().is_loopback() {
                 return Ok(Poll::Refused(format!("non-loopback peer {peer}")));
             }
-            match owner_of_client(peer, self.port) {
+            match replayed_loopback::owner(peer, self.port) {
                 Ok(pid) if pid == expected_pid => {}
                 Ok(pid) => {
                     return Ok(Poll::Refused(format!(
@@ -309,60 +250,6 @@ mod imp {
             })?;
             Ok(Poll::Accepted(AudioStream(stream)))
         }
-    }
-
-    /// The owner of the client end of the connection that came from `client`.
-    ///
-    /// The row for a connection that was accepted a moment ago is there, but the table is a
-    /// snapshot, so a miss is retried briefly before it is called a failure.
-    fn owner_of_client(client: SocketAddr, listener_port: u16) -> io::Result<u32> {
-        let SocketAddr::V4(client) = client else {
-            return Err(io::Error::other("expected an IPv4 peer"));
-        };
-        for attempt in 0..5 {
-            if let Some(pid) = client_owner(&tcp_rows()?, client, listener_port) {
-                return Ok(pid);
-            }
-            if attempt < 4 {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "the TCP table has no row for it",
-        ))
-    }
-
-    /// The IPv4 TCP table with owning process ids.
-    fn tcp_rows() -> io::Result<Vec<super::TcpRow>> {
-        // Words, not bytes: the table is `u32`s and this gives the buffer their alignment.
-        let mut words: Vec<u32> = vec![0; 1024];
-        for _ in 0..8 {
-            let mut size = (words.len() * 4) as u32;
-            // SAFETY: the pointer is to `size` writable bytes of a buffer this function owns, and
-            // `size` is the capacity it is told; on `ERROR_INSUFFICIENT_BUFFER` it reports the size
-            // needed, which the next round allocates.
-            let status = unsafe {
-                GetExtendedTcpTable(
-                    Some(words.as_mut_ptr().cast()),
-                    &mut size,
-                    false,
-                    u32::from(AF_INET.0),
-                    TCP_TABLE_OWNER_PID_ALL,
-                    0,
-                )
-            };
-            if status == NO_ERROR.0 {
-                return Ok(rows_from_table(&words));
-            }
-            if status == ERROR_INSUFFICIENT_BUFFER.0 {
-                // A little slack: connections come and go between the two calls.
-                words = vec![0; (size as usize).div_ceil(4) + 64];
-                continue;
-            }
-            return Err(io::Error::from_raw_os_error(status as i32));
-        }
-        Err(io::Error::other("the TCP table kept growing between reads"))
     }
 }
 
@@ -578,74 +465,6 @@ mod imp {
 mod tests {
     use super::*;
 
-    fn words(rows: &[[u32; 6]]) -> Vec<u32> {
-        let mut table = vec![rows.len() as u32];
-        for row in rows {
-            table.extend_from_slice(row);
-        }
-        table
-    }
-
-    /// The table stores ports in network order in the low half of a word, and the owner is the
-    /// sixth word. Getting either wrong would match the wrong connection, so the layout is
-    /// pinned here against a hand-built table rather than only against a live machine.
-    #[test]
-    fn the_tcp_table_is_read_with_ports_in_network_order() {
-        // 0x5000 is port 80 as the table stores it (big-endian in the low 16 bits).
-        let table = words(&[[5, 0x0100_007f, 0x5000, 0x0100_007f, 0x3412, 4242]]);
-        assert_eq!(
-            rows_from_table(&table),
-            vec![TcpRow {
-                local: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 80),
-                remote: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0x1234),
-                owning_pid: 4242
-            }]
-        );
-        // TIME_WAIT no longer identifies a live peer.
-        assert!(rows_from_table(&words(&[[11, 0, 0x5000, 0, 0x3412, 7]])).is_empty());
-        // An entry count larger than the words present is not read past the end.
-        let mut short = words(&[[5, 0, 0x5000, 0, 0x3412, 7]]);
-        short[0] = 9;
-        assert_eq!(rows_from_table(&short).len(), 1);
-        assert!(rows_from_table(&[]).is_empty());
-    }
-
-    /// The dialer is the row whose local port is the connecting port and whose remote port is the
-    /// listener's. The accepted socket's own row (the two ports swapped) is the same connection
-    /// seen from the listener's side and belongs to *this* process, and matching it would
-    /// authenticate everyone.
-    #[test]
-    fn the_client_end_is_told_from_the_accepted_end_and_from_strangers() {
-        let client = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40000);
-        let listener = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5000);
-        let other_ip = Ipv4Addr::new(127, 0, 0, 2);
-        let rows = [
-            TcpRow {
-                local: listener,
-                remote: client,
-                owning_pid: 1,
-            },
-            TcpRow {
-                local: SocketAddrV4::new(other_ip, 40000),
-                remote: listener,
-                owning_pid: 2,
-            },
-            TcpRow {
-                local: client,
-                remote: SocketAddrV4::new(other_ip, 5000),
-                owning_pid: 3,
-            },
-            TcpRow {
-                local: client,
-                remote: listener,
-                owning_pid: 99,
-            },
-        ];
-        assert_eq!(client_owner(&rows, client, 5000), Some(99));
-        assert_eq!(client_owner(&rows, client, 5001), None);
-        assert_eq!(client_owner(&rows[..3], client, 5000), None);
-    }
-
     #[cfg(unix)]
     #[test]
     fn an_expired_deadline_applies_even_with_a_peer_waiting() {
@@ -701,12 +520,23 @@ mod tests {
             &AtomicBool::new(false),
             "audio",
         );
+        // Look up this same live connection from the dialer's side. Its peer
+        // must be this process, distinct from the child verified above.
+        #[cfg(windows)]
+        let server_owner = stream.as_ref().ok().map(|socket| {
+            replayed_loopback::owner(socket.0.local_addr()?, socket.0.peer_addr()?.port())
+        });
         let _ = child.kill();
         let _ = child.wait();
         assert!(
             stream.is_ok(),
             "the child that was expected must be accepted: {:?}",
             stream.err()
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            server_owner.expect("connected").expect("server owner"),
+            std::process::id()
         );
     }
 

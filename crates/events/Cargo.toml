@@ -37,6 +37,7 @@ rand_core.workspace = true
 rsa.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+replayed-loopback = { path = "../loopback" }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     # `CreateToolhelp32Snapshot` + `Process32FirstW`/`Process32NextW`: the process-name

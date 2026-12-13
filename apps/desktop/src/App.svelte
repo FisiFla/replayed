@@ -13,6 +13,8 @@
   import ClipDetail from './lib/components/ClipDetail.svelte';
   import ClipFilterBar from './lib/components/ClipFilterBar.svelte';
   import ClipList from './lib/components/ClipList.svelte';
+  import LibrarySelection from './lib/components/LibrarySelection.svelte';
+  import SequenceEditor from './lib/components/SequenceEditor.svelte';
   import HealthPanel from './lib/components/HealthPanel.svelte';
   import Icon from './lib/components/Icon.svelte';
   import NavRail from './lib/components/NavRail.svelte';
@@ -65,6 +67,8 @@
   import type { SessionView } from './lib/sessions';
   import type {
     AppStatus,
+    ExportAudioMix,
+    SequenceCut,
     GsiGame,
     AudioDevices,
     GsiTarget,
@@ -148,12 +152,30 @@
    */
   let sessionSeq = 0;
 
-  /** Clip ids ticked for combining, in the order they were ticked. */
+  /** The order selected is also the initial edit order. */
   let combineIds = $state<number[]>([]);
 
   /** Search text, game and tag filters over the library list. */
   let filter = $state<ClipFilter>(NO_FILTER);
-  const visibleClips = $derived(filterClips(clips, filter));
+  let libraryScope = $state('all');
+  let editing = $state(false);
+  const items = $derived(clips.filter((clip) => clip.trashedAtMs === null));
+  const byId = $derived(new Map(items.map((item) => [item.id, item])));
+  const picked = $derived(combineIds.flatMap((id) => byId.get(id) ?? []));
+  const deletedClips = $derived(clips.filter((clip) => clip.trashedAtMs !== null)
+    .sort((a, b) => b.trashedAtMs! - a.trashedAtMs!));
+  const collections = $derived([...new Set(items.flatMap((item) => item.collections))].sort());
+  const scopedClips = $derived.by(() => {
+    switch (libraryScope) {
+      case 'all': return items;
+      case 'deleted': return deletedClips;
+      case 'favourites': return items.filter((item) => item.favourite);
+      case 'screenshots': return items.filter((item) => item.isScreenshot);
+      case 'clips': return items.filter((item) => !item.isScreenshot);
+      default: return items.filter((item) => item.collections.includes(libraryScope.slice('collection:'.length)));
+    }
+  });
+  const visibleClips = $derived(filterClips(scopedClips, filter));
 
   const selectedId = $derived(view.kind === 'clip' ? view.id : null);
   const selectedSessionId = $derived(view.kind === 'session' ? view.id : null);
@@ -174,7 +196,10 @@
       if (token !== refreshSeq) return;
       clips = toClipViews(rows, source.assetUrl);
       // A ticked clip that was deleted here or by a retention pass cannot be combined.
-      combineIds = combineIds.filter((id) => clips.some((clip) => clip.id === id));
+      combineIds = combineIds.filter((id) => byId.has(id));
+      if (libraryScope.startsWith('collection:') && !collections.includes(libraryScope.slice('collection:'.length))) {
+        chooseScope('all');
+      }
       // A clip removed by the storage policy leaves its cached thumbnail behind; the map is
       // pruned against the clips that are still listed, so it cannot grow without bound.
       thumbnails = pruneThumbnails(thumbnails, clips.map((clip) => clip.id));
@@ -384,7 +409,7 @@
       recording = await source.startRecording();
       notice = recording.running
         ? 'Recording started. Press Save clip to keep a highlight.'
-        : 'Watching for a game. Recording starts when a watched game opens.';
+        : 'Watching for a game or match to start.';
       // The start inserted the session row; the list should show it as it is now.
       await refresh();
     } catch (err) {
@@ -522,7 +547,43 @@
     }
   }
 
-  /** Tick or untick a clip for combining. */
+  function chooseScope(scope: string) {
+    libraryScope = scope;
+    filter = NO_FILTER;
+    combineIds = [];
+  }
+
+  const setTrashed = (id: number, trashed: boolean) => runClipAction(
+    () => source.setClipTrashed(id, trashed),
+    trashed ? 'Moved to Recently deleted. Restore it from the Library view menu.' : 'Restored to the library.',
+  );
+
+  function updateCollection(name: string, add: boolean) {
+    const ids = [...combineIds];
+    return runClipAction(async () => {
+      await source.updateCollection(ids, name, add);
+      combineIds = [];
+    }, (add ? 'Added to ' : 'Removed from ') + name + '.');
+  }
+
+  async function assembleSequence(cuts: SequenceCut[]) {
+    busy = true;
+    try {
+      const written = await source.assembleSequence(cuts);
+      editing = false;
+      combineIds = [];
+      await refresh();
+      view = openClip(written.id);
+      notice = 'Saved a new sequence. The originals are unchanged.';
+      void loadThumbnails();
+    } catch (err) {
+      error = errorMessage(err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  /** Tick or untick an item for organizing or editing. */
   function toggleCombine(id: number) {
     combineIds = combineIds.includes(id)
       ? combineIds.filter((other) => other !== id)
@@ -557,7 +618,7 @@
    * the new clip is opened, which is the only thing the user has to see.
    */
   async function combineClips() {
-    if (combineIds.length < 2) return;
+    if (combineIds.length < 2 || picked.some((item) => item.isScreenshot)) return;
     busy = true;
     try {
       const written = await source.combineClips(combineIds);
@@ -573,16 +634,10 @@
     }
   }
 
-  /**
-   * Re-encode a clip with an export preset.
-   *
-   * Holds the controls for as long as it takes: an export is the one media action here that is
-   * not a stream copy, so it runs for real time on a long clip.
-   */
-  async function exportClip(id: number, preset: string) {
+  async function exportClip(id: number, preset: string, audio?: ExportAudioMix) {
     busy = true;
     try {
-      const outcome = await source.exportClip(id, preset);
+      const outcome = await source.exportClip(id, preset, audio);
       notice = describeExport(outcome);
     } catch (err) {
       error = errorMessage(err);
@@ -689,6 +744,22 @@
     }
   }
 
+  async function extractHighlights(index: number | null, kinds: string[], before: number, after: number) {
+    const session = selectedSession;
+    if (session === null || busy) return;
+    busy = true;
+    try {
+      const written = await source.extractHighlights(session.id, index, kinds, before, after);
+      notice = `Saved highlight reel #${written.id} in the library.`;
+      await refresh();
+      void loadThumbnails();
+    } catch (err) {
+      error = errorMessage(err);
+    } finally {
+      busy = false;
+    }
+  }
+
   async function extractMatch(index: number) {
     const session = selectedSession;
     if (session === null) return;
@@ -738,13 +809,14 @@
 
   /** Esc / Alt+Left leave a clip page, unless the key belongs to a field or a menu. */
   function onKeydown(event: KeyboardEvent) {
-    if (event.defaultPrevented || !canGoBack(view)) return;
+    if (event.defaultPrevented || (!editing && !canGoBack(view))) return;
     const escape = event.key === 'Escape';
     const altLeft = event.key === 'ArrowLeft' && event.altKey;
     if (!escape && !altLeft) return;
     const target = event.target;
     if (target instanceof HTMLElement && target.closest('input, textarea, select, [contenteditable]')) return;
     event.preventDefault();
+    if (editing) { if (!busy) editing = false; return; }
     view = back(view);
   }
 
@@ -778,12 +850,13 @@
   <NavRail
     active={railOf(view)}
     healthAttention={healthBadge(health)}
-    onNavigate={(rail: RailView) => (view = navigate(view, rail))}
+    onNavigate={(rail: RailView) => { editing = false; view = navigate(view, rail); }}
   />
 
   <div class="content">
     <RecorderBar
       status={recording}
+      autoRecordEnabled={settings?.auto_record ?? false}
       {app}
       busy={recordingBusy}
       onStart={startRecording}
@@ -796,54 +869,56 @@
     <main class="view">
       {#if view.kind === 'library'}
         <section class="library" data-region="library">
-          <div class="view-head">
-            <h2>Library</h2>
-            {#if combineIds.length > 0}
-              <span class="combine" data-region="combine-bar">
-                <button
-                  type="button"
-                  class="primary"
-                  disabled={busy || combineIds.length < 2}
-                  onclick={combineClips}
-                >
-                  Combine {combineIds.length} {combineIds.length === 1 ? 'clip' : 'clips'}
-                </button>
-                <button type="button" class="ghost" onclick={() => (combineIds = [])}>
-                  Clear
-                </button>
-                {#if combineIds.length === 1}
-                  <span class="muted">tick one more to combine</span>
-                {/if}
-              </span>
-            {/if}
-            <span class="muted">
-              {isFiltering(filter) ? `${visibleClips.length} of ${clips.length}` : clips.length} indexed
-            </span>
-          </div>
-          <ClipFilterBar
-            {filter}
-            games={gameOptions(clips)}
-            tags={tagOptions(clips)}
-            onChange={(next) => (filter = next)}
-          />
-          <div class="grid" data-region="clip-grid">
-            <ClipList
-              clips={visibleClips}
-              filtering={isFiltering(filter)}
-              {thumbnails}
-              {selectedId}
-              onSelect={(id) => (view = openClip(id))}
-              onFavourite={toggleFavourite}
-              onDelete={(id) => deleteClip(id, clipName(id))}
-              onCopy={(id) =>
-                osAction(() => source.copyClipToClipboard(id), 'Clip file copied to the clipboard.')}
-              onReveal={(id) => osAction(() => source.revealClip(id), null)}
-              onDragOut={(id) => osAction(() => source.dragClipOut(id), null)}
-              {combineIds}
-              onToggleCombine={toggleCombine}
-              hotkey={app?.hotkey.chord ?? null}
+          {#if editing}
+            <SequenceEditor clips={picked} {busy} onSave={assembleSequence} onCancel={() => (editing = false)} />
+          {:else}
+            <div class="view-head">
+              <h2>Library</h2>
+              <span class="muted">{visibleClips.length} {visibleClips.length === 1 ? 'item' : 'items'}</span>
+            </div>
+            <ClipFilterBar
+              {filter}
+              games={gameOptions(scopedClips)}
+              tags={tagOptions(scopedClips)}
+              {collections}
+              scope={libraryScope}
+              deleted={deletedClips.length}
+              onScope={chooseScope}
+              onChange={(next) => (filter = next)}
             />
-          </div>
+            {#if libraryScope === 'deleted'}
+              <p class="library-note muted">
+                Files stay on disk until you delete them permanently or storage cleanup removes them.
+                Favourites remain protected from cleanup.
+              </p>
+            {:else if picked.length}
+              <LibrarySelection selected={picked} {collections} {busy} onCombine={combineClips}
+                onEdit={() => (editing = true)} onClear={() => (combineIds = [])}
+                onCollection={updateCollection} />
+            {/if}
+            <div class="grid" data-region="clip-grid">
+              {#key libraryScope}
+                <ClipList
+                  clips={visibleClips}
+                  filtering={isFiltering(filter) || libraryScope !== 'all' || deletedClips.length > 0}
+                  {thumbnails}
+                  {selectedId}
+                  {busy}
+                  onSelect={(id) => (view = openClip(id))}
+                  onFavourite={toggleFavourite}
+                  onDelete={(id) => libraryScope === 'deleted' ? deleteClip(id, clipName(id)) : setTrashed(id, true)}
+                  onRestore={(id) => setTrashed(id, false)}
+                  onCopy={(id) =>
+                    osAction(() => source.copyClipToClipboard(id), 'Clip file copied to the clipboard.')}
+                  onReveal={(id) => osAction(() => source.revealClip(id), null)}
+                  onDragOut={(id) => osAction(() => source.dragClipOut(id), null)}
+                  {combineIds}
+                  onToggleCombine={toggleCombine}
+                  hotkey={app?.hotkey.chord ?? null}
+                />
+              {/key}
+            </div>
+          {/if}
         </section>
       {:else if view.kind === 'clip'}
         <section class="page" data-region="clip-page">
@@ -865,7 +940,8 @@
                 onCopy={() =>
                   osAction(() => source.copyClipToClipboard(clip.id), 'Clip file copied to the clipboard.')}
                 onReveal={() => osAction(() => source.revealClip(clip.id), null)}
-                onExport={(preset) => exportClip(clip.id, preset)}
+                onAudioLayout={(id) => source.clipAudioLayout(id)}
+                onExport={(preset, audio) => exportClip(clip.id, preset, audio)}
               />
             {/key}
           {/if}
@@ -894,6 +970,7 @@
                   events={sessionEvents}
                   matches={sessionMatches}
                   onExtractMatch={extractMatch}
+                  onExtractHighlights={extractHighlights}
                   {busy}
                   onExtract={extractClip}
                   onFavourite={(favourite) => toggleSessionFavourite(session.id, favourite)}
@@ -957,6 +1034,10 @@
 </div>
 
 <style>
+  .library-note {
+    padding: 0 var(--s-5) var(--s-3);
+    font: var(--t-small);
+  }
   .back {
     display: inline-flex;
     align-items: center;

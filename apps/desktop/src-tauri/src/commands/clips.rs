@@ -1,8 +1,11 @@
 //! Clip commands: list, metadata, trim, thumbnail, delete, and the path helpers they share.
 
+pub mod sequence;
+
 use super::*;
 use replayed_media::edit::{thumbnail as ffmpeg_thumbnail, trim_lossless};
 use replayed_media::export::ExportPreset;
+pub use replayed_media::export::{ClipAudioLayout, ExportAudioMix};
 use replayed_media::probe::MediaInfo;
 use replayed_store::cleanup::{plan_cleanup, CleanupPolicy};
 use replayed_store::{Clip, NewClip, Store};
@@ -81,7 +84,24 @@ pub fn list_clips(deps: &Deps<'_>) -> Result<Vec<ClipDto>, CommandError> {
         );
     }
 
-    Ok(clips.iter().map(ClipDto::from).collect())
+    let mut groups: std::collections::HashMap<_, _> = deps
+        .store
+        .clip_organization()
+        .map_err(|e| CommandError::store("reading collections and recently deleted clips", e))?
+        .into_iter()
+        .map(|row| (row.id, row))
+        .collect();
+    Ok(clips
+        .iter()
+        .map(|clip| {
+            let mut dto = ClipDto::from(clip);
+            if let Some(row) = groups.remove(&clip.id) {
+                dto.trashed_at_ms = row.trashed_at_ms;
+                dto.collections = row.collections;
+            }
+            dto
+        })
+        .collect())
 }
 
 /// The storage panel: usage, the configured cap and age limit, and the policy's verdict.
@@ -251,7 +271,7 @@ pub fn trim_clip(
     }
 
     require_clip_source(&clip, deps.paths)?;
-    let dst = free_output_path(trim_output_path(&clip.path, start_ms, end_ms))?;
+    let dst = free_output_path(deps.store, trim_output_path(&clip.path, start_ms, end_ms))?;
     if let Some(dir) = dst.parent() {
         std::fs::create_dir_all(dir)
             .map_err(|e| CommandError::io("creating the clips directory", dir, e))?;
@@ -447,7 +467,29 @@ pub fn thumbnail(deps: &Deps<'_>, id: i64, at_ms: u64) -> Result<ThumbnailRef, C
     })
 }
 
-/// Delete a clip: the row first, then the file.
+/// Move a clip in or out of Recently deleted without moving the underlying file.
+/// Existing age and size limits continue to see the file in either state.
+pub fn set_clip_trashed(deps: &Deps<'_>, id: i64, trashed: bool) -> Result<(), CommandError> {
+    deps.store
+        .set_clip_trashed(id, trashed)
+        .map_err(|e| CommandError::store("updating Recently deleted", e))
+}
+
+pub fn update_collection(
+    deps: &Deps<'_>,
+    ids: &[i64],
+    name: &str,
+    add: bool,
+) -> Result<(), CommandError> {
+    deps.store.update_collection(ids, name, add).map_err(|e| {
+        CommandError::new(
+            ErrorCode::InvalidInput,
+            format!("Could not update the collection. {e:#}"),
+        )
+    })
+}
+
+/// Permanently delete a trashed clip, the row first and then the file.
 ///
 /// The order is the safety property: deleting the row first means the index never names a file
 /// that is gone, the failure a user cannot recover from because the file is the only copy. The
@@ -462,10 +504,21 @@ pub fn delete_clip(deps: &Deps<'_>, id: i64) -> Result<DeleteOutcome, CommandErr
     // back here is one a committed row delete removed.
     let path = deps
         .store
-        .delete_clip_returning_path(id)
+        .delete_trashed_clip_returning_path(id)
         .map_err(|e| CommandError::store("deleting the clip's row", e))?;
 
     let Some(path) = path else {
+        if deps
+            .store
+            .get_clip(id)
+            .map_err(|e| CommandError::store("checking the restored clip", e))?
+            .is_some()
+        {
+            return Err(CommandError::new(
+                ErrorCode::InvalidInput,
+                "This clip is not in Recently deleted. Refresh the library before deleting it.",
+            ));
+        }
         return Ok(DeleteOutcome {
             id,
             row_deleted: false,
@@ -555,6 +608,7 @@ pub fn save_screenshot(
     }
     let bins = deps.binaries()?;
     let dst = free_output_path(
+        deps.store,
         deps.paths
             .clips_dir
             .join(format!("screenshot-{}.png", now_ms())),
@@ -659,6 +713,7 @@ pub fn combine_clips(deps: &Deps<'_>, ids: &[i64]) -> Result<ClipDto, CommandErr
     let paths: Vec<std::path::PathBuf> = clips.iter().map(|clip| clip.path.clone()).collect();
     let bins = deps.binaries()?;
     let dst = free_output_path(
+        deps.store,
         deps.paths
             .clips_dir
             .join(format!("combine-{}.mp4", now_ms())),
@@ -706,13 +761,21 @@ pub fn combine_clips(deps: &Deps<'_>, ids: &[i64]) -> Result<ClipDto, CommandErr
     Ok(inherit_metadata(deps, new, game.as_deref(), &tags))
 }
 
-/// Re-encode clip `id` with `preset` into a new file beside it, and report where it went.
-///
-/// The one operation in this module that decodes and encodes on purpose — an export changes the
-/// pixels (a smaller frame, a vertical frame, a GIF), which no stream copy can do. The original is
-/// never modified and the export is **not** indexed: it is an artefact meant to be uploaded, and
-/// indexing it would put a derived copy of the footage under the storage policy's cap.
-pub fn export_clip(deps: &Deps<'_>, id: i64, preset: &str) -> Result<ExportOutcome, CommandError> {
+/// Probe only a validated library clip. The export independently checks its current tracks.
+pub fn clip_audio_layout(deps: &Deps<'_>, id: i64) -> Result<ClipAudioLayout, CommandError> {
+    let path = clip_file(deps, id)?;
+    replayed_media::export::clip_audio_layout(deps.binaries()?, &path)
+        .map_err(|e| CommandError::media(&format!("reading audio tracks for clip #{id}"), e))
+}
+
+/// Write an unindexed copy beside the clip. Original keeps the video packets. The resized
+/// presets and GIF encode new frames. No preset modifies the clip in the library.
+pub fn export_clip(
+    deps: &Deps<'_>,
+    id: i64,
+    preset: &str,
+    audio: Option<ExportAudioMix>,
+) -> Result<ExportOutcome, CommandError> {
     let preset = ExportPreset::parse(preset).ok_or_else(|| {
         CommandError::new(
             ErrorCode::InvalidInput,
@@ -726,6 +789,11 @@ pub fn export_clip(deps: &Deps<'_>, id: i64, preset: &str) -> Result<ExportOutco
             ),
         )
     })?;
+    if let Some(levels) = audio {
+        levels
+            .validate(preset)
+            .map_err(|e| CommandError::new(ErrorCode::InvalidInput, e.to_string()))?;
+    }
     let clip = find_clip(deps.store, id)?;
     if !clip.path.is_file() {
         return Err(CommandError::new(
@@ -749,13 +817,19 @@ pub fn export_clip(deps: &Deps<'_>, id: i64, preset: &str) -> Result<ExportOutco
             .clips_dir
             .join(format!("{stem}-{}.{}", preset.as_str(), preset.extension()));
     let bins = deps.binaries()?;
-    let dst = free_output_path(candidate)?;
-    replayed_media::export::export(bins, &clip.path, &dst, preset, clip.duration_ms).map_err(
-        |e| {
-            discard_partial(&dst);
-            CommandError::media(&format!("exporting clip #{id} as {}", preset.as_str()), e)
-        },
-    )?;
+    let dst = free_output_path(deps.store, candidate)?;
+    replayed_media::export::export_with_audio(
+        bins,
+        &clip.path,
+        &dst,
+        preset,
+        clip.duration_ms,
+        audio,
+    )
+    .map_err(|e| {
+        discard_partial(&dst);
+        CommandError::media(&format!("exporting clip #{id} as {}", preset.as_str()), e)
+    })?;
 
     // Sized and probed from the file that was written: a re-encode may land a few frames either
     // side of the source's length, and reporting the source's would be a guess.
@@ -894,8 +968,8 @@ pub fn trim_output_path(src: &Path, start_ms: u64, end_ms: u64) -> PathBuf {
     src.with_file_name(format!("{stem}.trim-{start_ms}-{end_ms}.{ext}"))
 }
 
-/// The first name derived from `candidate` that no file on disk already holds, **claimed** by
-/// creating it empty.
+/// The first name derived from `candidate` that neither the index nor a file on disk
+/// already holds, **claimed** by creating it empty.
 ///
 /// Bounded, and reaching the bound is an error rather than an overwrite: clobbering a previous
 /// trim would destroy a file the index may name.
@@ -907,12 +981,23 @@ pub fn trim_output_path(src: &Path, start_ms: u64, end_ms: u64) -> PathBuf {
 /// it at once, and ffmpeg's `-y` would let the second destroy the first. `create_new` is atomic,
 /// so the loser steps to the next name. A command that does not go on to write the file has to
 /// give the claim back (see [`discard_partial`]).
-pub(super) fn free_output_path(candidate: PathBuf) -> Result<PathBuf, CommandError> {
+pub(super) fn free_output_path(store: &Store, candidate: PathBuf) -> Result<PathBuf, CommandError> {
+    // Missing files still belong to their rows, including those in Recently deleted.
+    // Never let an old delete or retention decision take a new edit. Fold case even
+    // on case-sensitive hosts so the same library is safe to reopen on Windows.
+    let reserved: std::collections::HashSet<_> = store
+        .reserved_file_paths()
+        .map_err(|e| CommandError::store("checking reserved media paths", e))?
+        .into_iter()
+        .map(|path| PathBuf::from(path.to_lowercase()))
+        .collect();
+    let available =
+        |path: &Path| !reserved.contains(Path::new(&path.to_string_lossy().to_lowercase()));
     if let Some(dir) = candidate.parent() {
         std::fs::create_dir_all(dir)
             .map_err(|e| CommandError::io("creating the clips directory", dir, e))?;
     }
-    if claim(&candidate)? {
+    if available(&candidate) && claim(&candidate)? {
         return Ok(candidate);
     }
     let stem = candidate
@@ -926,7 +1011,7 @@ pub(super) fn free_output_path(candidate: PathBuf) -> Result<PathBuf, CommandErr
 
     for n in 2..1000u32 {
         let next = candidate.with_file_name(format!("{stem}-{n}.{ext}"));
-        if claim(&next)? {
+        if available(&next) && claim(&next)? {
             return Ok(next);
         }
     }
@@ -1377,7 +1462,8 @@ mod tests {
                 trim_clip(&deps, id, 0, 500).unwrap_err(),
                 thumbnail(&deps, id, 0).unwrap_err(),
                 combine_clips(&deps, &[good, id]).unwrap_err(),
-                export_clip(&deps, id, "gif").unwrap_err(),
+                clip_audio_layout(&deps, id).unwrap_err(),
+                export_clip(&deps, id, "gif", None).unwrap_err(),
             ] {
                 assert_eq!(error.code, ErrorCode::InvalidInput, "{error}");
             }
@@ -1680,7 +1766,7 @@ mod tests {
         let (id, source_path) = f.add_real_clip("clip.mp4", 1);
         let rows_before = f.store.list_clips().unwrap().len();
 
-        let outcome = export_clip(&f.deps(), id, "discord").expect("export");
+        let outcome = export_clip(&f.deps(), id, "discord", None).expect("export");
 
         assert_eq!(outcome.preset, "discord");
         let path = PathBuf::from(&outcome.path);
@@ -1705,11 +1791,43 @@ mod tests {
     }
 
     #[test]
+    fn original_export_checks_the_actual_audio_before_writing_and_keeps_the_source() {
+        let f = Fixture::new();
+        let (id, src) = f.add_real_clip("silent.mp4", 1);
+        let deps = f.deps();
+        assert_eq!(clip_audio_layout(&deps, id).unwrap(), ClipAudioLayout::None);
+        assert_eq!(
+            clip_audio_layout(&deps, id + 1).unwrap_err().code,
+            ErrorCode::ClipNotFound
+        );
+        let levels = |game, mic| {
+            Some(ExportAudioMix {
+                game,
+                mic,
+                application: None,
+            })
+        };
+        let err = export_clip(&deps, id, "original", levels(0, 101)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(export_clip(&deps, id, "original", levels(0, 100)).is_err());
+        assert_eq!(std::fs::read_dir(&f.paths.clips_dir).unwrap().count(), 1);
+
+        let outcome = export_clip(&deps, id, "original", levels(0, 0)).unwrap();
+        let dst = Path::new(&outcome.path);
+        assert_eq!(dst, f.paths.clips_dir.join("silent-original.mp4"));
+        assert_eq!(
+            stream_md5(&f.bins, &src, 0, None),
+            stream_md5(&f.bins, dst, 0, None)
+        );
+        assert_eq!(f.store.list_clips().unwrap().len(), 1);
+    }
+
+    #[test]
     fn the_gif_export_writes_a_gif() {
         let f = Fixture::new();
         let (id, _) = f.add_real_clip("clip.mp4", 1);
 
-        let outcome = export_clip(&f.deps(), id, "gif").expect("export a gif");
+        let outcome = export_clip(&f.deps(), id, "gif", None).expect("export a gif");
 
         assert_eq!(outcome.preset, "gif");
         assert!(outcome.path.ends_with(".gif"), "{}", outcome.path);
@@ -1722,9 +1840,9 @@ mod tests {
         let f = Fixture::new();
         let (id, source_path) = f.add_real_clip("clip.mp4", 1);
 
-        let err = export_clip(&f.deps(), id, "ultrawide").unwrap_err();
+        let err = export_clip(&f.deps(), id, "ultrawide", None).unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidInput);
-        for preset in ["discord", "vertical", "gif"] {
+        for preset in ["original", "discord", "vertical", "gif"] {
             assert!(err.message.contains(preset), "{}", err.message);
         }
         // Nothing was written: the refusal happens before ffmpeg is spawned.
@@ -1743,7 +1861,7 @@ mod tests {
         let id = f.add_row("gone.mp4", 1_000, 1_000, 1_000);
         std::fs::remove_file(f.paths.clips_dir.join("gone.mp4")).unwrap();
 
-        let err = export_clip(&f.deps(), id, "discord").unwrap_err();
+        let err = export_clip(&f.deps(), id, "discord", None).unwrap_err();
         assert_eq!(err.code, ErrorCode::Io);
         assert!(err.message.contains("not on disk"), "{}", err.message);
     }
@@ -2045,8 +2163,8 @@ mod tests {
         let f = Fixture::new();
         let candidate = f.paths.clips_dir.join("combine-1.mp4");
 
-        let first = free_output_path(candidate.clone()).unwrap();
-        let second = free_output_path(candidate.clone()).unwrap();
+        let first = free_output_path(&f.store, candidate.clone()).unwrap();
+        let second = free_output_path(&f.store, candidate.clone()).unwrap();
 
         assert_eq!(first, candidate);
         assert_ne!(
@@ -2057,6 +2175,24 @@ mod tests {
             first.is_file() && second.is_file(),
             "both names are claimed on disk"
         );
+    }
+
+    #[test]
+    fn missing_files_still_reserve_their_names_even_in_trash() {
+        let f = Fixture::new();
+        let root = &f.paths.clips_dir;
+        let candidate = root.join("highlights-5.mp4");
+        let trashed = f.add_row("highlights-5.mp4", 0, 1000, 1);
+        f.store.set_clip_trashed(trashed, true).unwrap();
+        f.add_row("HIGHLIGHTS-5-2.mp4", 0, 1000, 1);
+        std::fs::remove_file(&candidate).unwrap();
+        std::fs::remove_file(root.join("HIGHLIGHTS-5-2.mp4")).unwrap();
+
+        let saved = free_output_path(&f.store, candidate).unwrap();
+        std::fs::write(&saved, b"new reel").unwrap();
+        delete_clip(&f.deps(), trashed).unwrap();
+        assert!(saved.exists(), "deleting an older reel removed the new one");
+        assert_eq!(saved, root.join("highlights-5-3.mp4"));
     }
 
     #[test]
@@ -2169,11 +2305,31 @@ mod tests {
     // -- delete_clip ---------------------------------------------------------------------
 
     #[test]
+    fn a_restored_clip_is_safe_from_a_stale_delete_and_keeps_its_collections() {
+        let f = Fixture::new();
+        let (id, path) = f.add_real_clip("restore.mp4", 2);
+        let deps = f.deps();
+        let before = std::fs::read(&path).unwrap();
+        update_collection(&deps, &[id], "Finals", true).unwrap();
+        set_clip_trashed(&deps, id, true).unwrap();
+        assert!(list_clips(&deps).unwrap()[0].trashed_at_ms.is_some());
+        assert_eq!(storage_stats(&deps).unwrap().clip_count, 1);
+        assert!(update_collection(&deps, &[id], "Should fail", true).is_err());
+        set_clip_trashed(&deps, id, false).unwrap();
+        assert!(delete_clip(&deps, id).is_err());
+        let restored = &list_clips(&deps).unwrap()[0];
+        assert_eq!(restored.trashed_at_ms, None);
+        assert_eq!(restored.collections, ["Finals"]);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
     fn delete_removes_the_row_and_then_the_file() {
         let f = Fixture::new();
         let (id, path) = f.add_real_clip("gone.mp4", 2);
         let size_bytes = std::fs::metadata(&path).unwrap().len();
 
+        set_clip_trashed(&f.deps(), id, true).unwrap();
         let outcome = delete_clip(&f.deps(), id).unwrap();
 
         assert!(outcome.row_deleted);
@@ -2207,6 +2363,7 @@ mod tests {
             })
             .unwrap();
 
+        set_clip_trashed(&f.deps(), id, true).unwrap();
         let outcome = delete_clip(&f.deps(), id).unwrap();
 
         let expected = not_a_file.to_string_lossy().into_owned();
@@ -2235,6 +2392,7 @@ mod tests {
         // left the index alone), which is what the missing-file guards elsewhere are for.
         std::fs::remove_file(f.paths.clips_dir.join("missing.mp4")).unwrap();
 
+        set_clip_trashed(&f.deps(), id, true).unwrap();
         let outcome = delete_clip(&f.deps(), id).unwrap();
 
         assert!(outcome.row_deleted);
@@ -2263,6 +2421,7 @@ mod tests {
             })
             .unwrap();
 
+        set_clip_trashed(&f.deps(), id, true).unwrap();
         let outcome = delete_clip(&f.deps(), id).unwrap();
 
         assert!(outcome.row_deleted);
@@ -2306,6 +2465,7 @@ mod tests {
             })
             .unwrap();
 
+        set_clip_trashed(&f.deps(), id, true).unwrap();
         let outcome = delete_clip(&f.deps(), id).unwrap();
 
         assert!(!outcome.file_removed);
@@ -2346,6 +2506,7 @@ mod tests {
             .join(thumbnail_file_name(id + 100, 0, 1_000));
         std::fs::write(&neighbour, b"another clip's frame").unwrap();
 
+        set_clip_trashed(&f.deps(), id, true).unwrap();
         let outcome = delete_clip(&f.deps(), id).unwrap();
 
         assert_eq!(outcome.thumbnails_removed, 1);
@@ -2386,13 +2547,13 @@ mod tests {
         let candidate = f.paths.clips_dir.join("taken.trim-0-1000.mp4");
         std::fs::write(&candidate, b"a previous trim").unwrap();
 
-        let chosen = free_output_path(candidate.clone()).unwrap();
+        let chosen = free_output_path(&f.store, candidate.clone()).unwrap();
         assert_eq!(chosen, f.paths.clips_dir.join("taken.trim-0-1000-2.mp4"));
 
         // With that one taken too, the next number is used — never an overwrite.
         std::fs::write(&chosen, b"and another").unwrap();
         assert_eq!(
-            free_output_path(candidate.clone()).unwrap(),
+            free_output_path(&f.store, candidate.clone()).unwrap(),
             f.paths.clips_dir.join("taken.trim-0-1000-3.mp4")
         );
         assert_eq!(

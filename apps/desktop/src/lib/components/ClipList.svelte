@@ -13,6 +13,7 @@
   import { gridIndex } from '../nav';
   import type { NavKey } from '../nav';
   import Icon from './Icon.svelte';
+  import { formatDateTime } from '../time';
 
   interface Props {
     clips: ClipView[];
@@ -22,6 +23,8 @@
     onSelect: (id: number) => void;
     onFavourite: (id: number, favourite: boolean) => void;
     onDelete: (id: number) => void;
+    onRestore?: (id: number) => void;
+    busy?: boolean;
     onCopy: (id: number) => void;
     onReveal: (id: number) => void;
     /** The pointer dragged a row: hand the clip's file to a native drag. */
@@ -43,6 +46,8 @@
     onSelect,
     onFavourite,
     onDelete,
+    onRestore,
+    busy = false,
     onCopy,
     onReveal,
     onDragOut,
@@ -172,6 +177,7 @@
   <ul bind:this={list}>
     {#each clips as clip, index (clip.id)}
       {@const thumbnail = thumbnails[clip.id]}
+      {@const deleted = clip.trashedAtMs !== null}
       <li class:selected={clip.id === selectedId} class:menu-open={menuFor === clip.id}>
         <button
           class="row"
@@ -211,10 +217,15 @@
           <span class="meta">
             <span class="name">{clip.displayName}</span>
             <span class="sub muted">
-              {#if clip.game}{clip.game} · {/if}{clip.sizeLabel} · {clip.createdAtLabel}
+              {#if clip.trashedAtMs !== null}
+                Removed {formatDateTime(clip.trashedAtMs)} · {clip.sizeLabel}
+              {:else}
+                {#if clip.game}{clip.game} · {/if}{clip.sizeLabel} · {clip.createdAtLabel}
+              {/if}
             </span>
-            {#if clip.tags.length > 0}
+            {#if clip.tags.length > 0 || clip.collections.length > 0}
               <span class="tags">
+                {#each clip.collections as name (name)}<span class="tag collection">{name}</span>{/each}
                 {#each clip.tags as tag (tag)}<span class="tag">#{tag}</span>{/each}
               </span>
             {/if}
@@ -222,13 +233,16 @@
         </button>
 
         <div class="actions">
-          {#if !clip.isScreenshot}
+          {#if deleted && onRestore}
+            <button type="button" class="restore" disabled={busy} onclick={() => onRestore?.(clip.id)}>Restore</button>
+          {:else}
             <input
               class="pick"
               type="checkbox"
               checked={combineIds.includes(clip.id)}
-              aria-label={`Select ${clip.displayName} to combine`}
-              title="Select to combine with another clip"
+              aria-label={'Select ' + clip.displayName + (clip.isScreenshot ? ' for a collection' : ' to edit or organize')}
+              title={clip.isScreenshot ? 'Select for a collection' : 'Select to edit, combine or add to a collection'}
+              disabled={busy || (combineIds.length >= 500 && !combineIds.includes(clip.id))}
               onchange={() => onToggleCombine(clip.id)}
             />
           {/if}
@@ -262,13 +276,14 @@
                     role="menuitem"
                     class="danger"
                     type="button"
-                    title="The index row is deleted first, then the file"
+                    title="Permanently remove this item and its file"
+                    disabled={busy}
                     onclick={() => {
                       onDelete(clip.id);
                       closeMenu();
                     }}
                   >
-                    <Icon name="trash-2" size={15} /> Delete clip
+                    <Icon name="trash-2" size={15} /> Delete permanently
                   </button>
                   <button role="menuitem" type="button" onclick={() => (confirming = false)}>Cancel</button>
                 {:else}
@@ -300,10 +315,17 @@
                     role="menuitem"
                     class="danger"
                     type="button"
-                    title="Delete this clip"
-                    onclick={() => (confirming = true)}
+                    title={deleted ? 'Delete the file permanently' : 'Move to Recently deleted'}
+                    disabled={busy}
+                    onclick={() => {
+                      if (deleted) confirming = true;
+                      else {
+                        onDelete(clip.id);
+                        closeMenu();
+                      }
+                    }}
                   >
-                    <Icon name="trash-2" size={15} /> Delete
+                    <Icon name="trash-2" size={15} /> {deleted ? 'Delete from disk…' : 'Move to Recently deleted'}
                   </button>
                 {/if}
               </div>
@@ -543,6 +565,19 @@
     opacity: 1;
   }
 
+  .actions button.restore {
+    opacity: 1;
+    width: auto;
+    font: var(--t-small);
+  }
+  .collection {
+    color: var(--accent);
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .actions button:hover:not(:disabled) {
     background: rgb(12 13 18 / 0.95);
     border-color: var(--border-strong);
@@ -561,7 +596,7 @@
   }
 
   @media (hover: none) {
-    .actions button {
+    .actions button, .actions .pick {
       opacity: 1;
     }
   }

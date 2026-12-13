@@ -165,7 +165,7 @@ describe('the clip grid', () => {
     expect(checklist!.textContent).toContain('not active');
   });
 
-  it('shows a screenshot as its own picture, with no combine tick and no duration', async () => {
+  it('shows a screenshot as its own picture, with collection selection only and no duration', async () => {
     const shot = toClipView(
       {
         id: 9,
@@ -204,8 +204,9 @@ describe('the clip grid', () => {
     const image = target.querySelector<HTMLImageElement>('.frame img');
     expect(image?.getAttribute('src')).toBe('asset:///c/screenshot-1.png');
     expect(target.textContent).toContain('PNG');
-    // A still image has no stream to copy, so it cannot be ticked for a combine.
-    expect(target.querySelector('input.pick')).toBeNull();
+    const select = target.querySelector<HTMLInputElement>('input.pick');
+    expect(select?.getAttribute('aria-label')).toContain('for a collection');
+    expect(select?.getAttribute('aria-label')).not.toContain('combine');
   });
 
   it('ticks the clips the window selected for combining, and only those', async () => {

@@ -1,10 +1,9 @@
-//! The two edits that are not stream copies: combining clips losslessly, and the labelled
-//! re-encodes (export presets).
+//! Lossless clip combination and export presets.
 //!
 //! Combining is in the same file as the exports on purpose: they are the pair a user meets on the
 //! same panel, and the difference between them is the point. `combine` produces the originals'
-//! own packets and must refuse anything it cannot do that to; an `export` re-encodes and may
-//! change the frame entirely.
+//! own packets. Original-resolution export also copies video, while resizing and GIF
+//! conversion require a new encode.
 
 // An integration test is a crate of its own, so the crate root's `cfg_attr(test, ...)`
 // exemption does not reach it: the same rule, stated here.
@@ -135,6 +134,28 @@ fn combining_one_clip_is_refused_rather_than_duplicating_it() {
     let err = edit::combine_lossless(&bin, &[one], &out).unwrap_err();
     assert!(format!("{err:#}").contains("at least two"), "{err:#}");
     assert!(!out.exists());
+}
+
+#[test]
+fn discord_constrains_height_for_a_non_widescreen_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = ffmpeg();
+    let src = clip(dir.path(), "window.mp4", 1, 1200, 900);
+    let dst = dir.path().join("small.mp4");
+    export::export(&bin, &src, &dst, ExportPreset::Discord, 1_000).unwrap();
+    let video = MediaInfo::probe(&bin, &dst).unwrap().video.unwrap();
+    assert_eq!((video.width, video.height), (960, 720));
+}
+
+#[test]
+fn vertical_accepts_a_window_narrower_than_nine_by_sixteen() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = ffmpeg();
+    let src = clip(dir.path(), "portrait.mp4", 1, 360, 800);
+    let dst = dir.path().join("vertical.mp4");
+    export::export(&bin, &src, &dst, ExportPreset::Vertical, 1_000).unwrap();
+    let video = MediaInfo::probe(&bin, &dst).unwrap().video.unwrap();
+    assert_eq!((video.width, video.height), (1080, 1920));
 }
 
 #[test]

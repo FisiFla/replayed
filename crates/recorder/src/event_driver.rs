@@ -6,7 +6,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -15,7 +15,10 @@ use anyhow::{Context, Result};
 use replayed_events::gsi::integration::{game_path, integration_cfg_for, CS2_APP_ID, DOTA2_APP_ID};
 use replayed_events::gsi::{self, GsiConfig, GsiGameBinding, GsiListener};
 use replayed_events::lol::{self, LolConfig, LolHandle};
-use replayed_events::{EventKind, GameEvent};
+use replayed_events::process::{
+    validate_watch_list, CaptureMode, GamesSection, Integration, WatchedGame,
+};
+use replayed_events::{rocket_league, EventKind, GameEvent};
 use serde::Deserialize;
 
 use crate::{ClipReason, ClipWindow, RecordedClip, Recorder};
@@ -94,6 +97,36 @@ fn default_gsi_port() -> u16 {
 }
 
 impl EventsSection {
+    /// Validate overrides before either front-end arms a watcher. A disabled source
+    /// cannot produce highlights or tell the recorder when a GSI match starts.
+    pub fn validate_profiles(&self, games: &GamesSection) -> Result<()> {
+        validate_watch_list(&games.watch)?;
+        if !games.auto_record {
+            return Ok(());
+        }
+        require_sources(games, self.lol_poll_enabled, self.gsi_port != 0)?;
+        if !self.mute_clips.is_empty()
+            && games
+                .watch
+                .iter()
+                .any(|g| g.capture_mode() == Some(CaptureMode::Highlights))
+        {
+            let policy = Policy::new(self, 0)?;
+            for game in &games.watch {
+                if let Some(profile) = &game.capture {
+                    for rule in &profile.events {
+                        if EventKind::from_tag(&rule.kind)
+                            .is_some_and(|kind| policy.muted_kind(kind))
+                        {
+                            anyhow::bail!("{} is muted in events.mute_clips. Deselect it for {} or edit the mute list.", rule.kind, game.name);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Refuse a GSI port that cannot be bound as written.
     ///
     /// `0` disables the listener. Anything else must be a real, non-privileged port: the default sits
@@ -122,6 +155,24 @@ impl EventsSection {
     }
 }
 
+/// Check both the requested configuration and the sources that actually started.
+/// Match boundaries and metadata come from the corresponding event feed.
+fn require_sources(games: &GamesSection, lol: bool, gsi: bool) -> Result<()> {
+    if !games.auto_record {
+        return Ok(());
+    }
+    for game in &games.watch {
+        match (Integration::of(game), game.capture_mode()) {
+            (Some(Integration::League), Some(CaptureMode::Highlights | CaptureMode::FullMatch)) if !lol =>
+                anyhow::bail!("{} needs League event polling for this mode. Check events.lol_poll_enabled.", game.name),
+            (Some(Integration::Cs2 | Integration::Dota2), Some(CaptureMode::Highlights | CaptureMode::FullMatch)) if !gsi =>
+                anyhow::bail!("{} requires a running game state listener. Check events.gsi_port and whether it is already in use.", game.name),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// What the driver does with events: how bursts coalesce, and which highlights stay markers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
@@ -145,9 +196,20 @@ impl Policy {
     /// Whether this event takes a clip: a highlight that is not muted. Muting `objective` mutes every
     /// objective sub-kind; muting a sub-kind mutes only that one.
     pub fn clips(&self, event: &GameEvent) -> bool {
-        event.is_highlight()
-            && !self.muted.contains(&event.kind)
-            && !(event.kind.is_objective() && self.muted.contains(&EventKind::Objective))
+        event.is_highlight() && !self.muted_kind(event.kind)
+    }
+
+    fn muted_kind(&self, kind: EventKind) -> bool {
+        self.muted.contains(&kind)
+            || (kind.is_objective() && self.muted.contains(&EventKind::Objective))
+            || (kind == EventKind::FirstTurret && self.muted.contains(&EventKind::Turret))
+            || (matches!(
+                kind,
+                EventKind::DoubleKill
+                    | EventKind::TripleKill
+                    | EventKind::QuadraKill
+                    | EventKind::PentaKill
+            ) && self.muted.contains(&EventKind::Multikill))
     }
 
     /// The clip length for an event from `source`: the game's own, else the buffer's.
@@ -155,7 +217,9 @@ impl Policy {
         match source {
             replayed_events::Source::Lol => self.lol,
             replayed_events::Source::Gsi => self.gsi,
-            replayed_events::Source::Manual => ClipWindow::default(),
+            replayed_events::Source::Manual | replayed_events::Source::RocketLeague => {
+                ClipWindow::default()
+            }
         }
     }
 }
@@ -314,6 +378,13 @@ pub struct SourceReport {
 /// that fails). A failure is a warning naming the setting, never a reason to refuse to record;
 /// the hotkey is the fallback.
 pub fn start_event_sources(app_dir: &Path, events: &EventsSection) -> EventSources {
+    start_sources(app_dir, events).0
+}
+
+fn start_sources(
+    app_dir: &Path,
+    events: &EventsSection,
+) -> (EventSources, replayed_events::EventSink) {
     let (sink, events_rx) = mpsc::channel::<GameEvent>();
 
     let mut reports = Vec::new();
@@ -411,12 +482,15 @@ pub fn start_event_sources(app_dir: &Path, events: &EventsSection) -> EventSourc
         }
     };
 
-    EventSources {
-        events: events_rx,
-        _lol: lol,
-        _gsi: gsi,
-        reports,
-    }
+    (
+        EventSources {
+            events: events_rx,
+            _lol: lol,
+            _gsi: gsi,
+            reports,
+        },
+        sink,
+    )
 }
 
 /// The name of the file both games read, and the one this crate writes into its own data
@@ -628,10 +702,20 @@ pub fn act_on_event_at(
     timed: TimedEvent,
     window: ClipWindow,
 ) -> Result<Option<RecordedClip>> {
+    act_on_event_for(recorder, None, timed, window)
+}
+
+fn act_on_event_for(
+    recorder: &Recorder,
+    watched: Option<&Arc<WatchedGame>>,
+    timed: TimedEvent,
+    window: ClipWindow,
+) -> Result<Option<RecordedClip>> {
     if timed.event.is_highlight() {
         let described = format!("{} {}", timed.event.source, timed.event.kind);
         recorder
-            .clip_now_in_at(
+            .clip_for(
+                watched,
                 ClipReason::GameEvent(timed.event),
                 window,
                 Some(timed.at_ms),
@@ -644,13 +728,85 @@ pub fn act_on_event_at(
     } else {
         let described = format!("{} {}", timed.event.source, timed.event.kind);
         recorder
-            .note_event_at(timed.event, Some(timed.at_ms))
+            .note_for(watched, timed.event, Some(timed.at_ms))
             .map(|id| {
                 tracing::info!("recorded the {described} marker as event #{id}");
                 None
             })
             .with_context(|| format!("recording a {described} marker"))
     }
+}
+
+/// Explicit profiles narrow the global policy. Events from another game must
+/// never be attached to a profiled recording, even when both sources are live.
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Ignore,
+    Marker,
+    Clip(ClipWindow),
+}
+
+fn action(watched: Option<&WatchedGame>, policy: &Policy, event: &GameEvent) -> Action {
+    // This opt-in feed must never contribute to a different game's inherited policy.
+    if event.source == replayed_events::Source::RocketLeague
+        && !watched.is_some_and(wants_rocket_league)
+    {
+        return Action::Ignore;
+    }
+    if let Some(game) = watched {
+        let source = Integration::of(game);
+        if game.capture_mode() == Some(CaptureMode::Manual)
+            || source.is_none()
+            || source != Integration::source_of(event)
+        {
+            return Action::Ignore;
+        }
+    }
+    if let Some(profile) = watched.and_then(|g| g.capture.as_ref()) {
+        if policy.clips(event) {
+            if let Some(rule) = profile
+                .events
+                .iter()
+                .find(|r| r.kind == event.kind.as_tag())
+            {
+                return Action::Clip(ClipWindow::new(rule.pre_seconds, rule.post_seconds));
+            }
+        }
+        return Action::Marker;
+    }
+    if policy.clips(event) {
+        Action::Clip(policy.window_for(event.source))
+    } else {
+        Action::Marker
+    }
+}
+
+fn current_game(recorder: &Recorder) -> Option<Arc<WatchedGame>> {
+    recorder
+        .commands
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .and_then(|recording| recording.watched.clone())
+}
+
+fn same_recording(a: &Option<Arc<WatchedGame>>, b: &Option<Arc<WatchedGame>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// A full-match boundary goes to the supervisor before the running check:
+/// the first match starts while the recorder is still armed in the lobby.
+fn route_boundary(recorder: &Recorder, event: &GameEvent) -> bool {
+    recorder
+        .status
+        .matches
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .boundary(event)
 }
 
 /// How long a burst of highlights may grow before it becomes one clip.
@@ -695,11 +851,17 @@ impl Coalesce {
 /// stamped (see [`stamp_on_receipt`] for the caller that has only a bare channel).
 fn gather_burst(
     first: TimedEvent,
-    next: &dyn Fn(Duration) -> Result<TimedEvent, RecvTimeoutError>,
+    mut next: impl FnMut(Duration) -> Result<TimedEvent, RecvTimeoutError>,
     policy: &Policy,
+    game: Option<&WatchedGame>,
     stop: &AtomicBool,
 ) -> Vec<TimedEvent> {
-    let c = policy.coalesce;
+    let mut c = policy.coalesce;
+    if game.is_some_and(|g| g.capture.is_some()) {
+        // The global window can outlast a one-second per-event pre-roll.
+        c.max = c.max.min(Duration::from_millis(500));
+        c.quiet = c.quiet.min(Duration::from_millis(250));
+    }
     let started = std::time::Instant::now();
     let mut last_highlight = started;
     let mut burst = vec![first];
@@ -713,7 +875,7 @@ fn gather_burst(
         }
         match next(wait.min(DRIVER_POLL)) {
             Ok(timed) => {
-                if policy.clips(&timed.event) {
+                if matches!(action(game, policy, &timed.event), Action::Clip(_)) {
                     last_highlight = std::time::Instant::now();
                 }
                 burst.push(timed);
@@ -728,8 +890,8 @@ fn gather_burst(
 /// An event source for [`gather_burst`] over a bare channel: each event is stamped with the media
 /// position at the moment it is *received here*.
 ///
-/// Right for a caller that reads the channel as events arrive (the CLI's loop). The driver, which can be
-/// busy cutting a clip while events queue, stamps them as they arrive instead (see [`drive`]).
+/// For a caller that reads the channel as events arrive. The driver, which can be
+/// busy coalescing or indexing a burst, stamps them as they arrive instead (see [`drive`]).
 fn stamp_on_receipt<'a>(
     rx: &'a Receiver<GameEvent>,
     media_now: &'a dyn Fn() -> u64,
@@ -768,33 +930,100 @@ pub fn act_on_burst_until(
         event: first,
         at_ms: recorder.media_now_ms(),
     };
+    if route_boundary(recorder, &first.event) || !recorder.is_running() {
+        return Ok(None);
+    }
     let media_now = || recorder.media_now_ms();
-    let next = stamp_on_receipt(rx, &media_now);
-    act_on_timed_burst(recorder, first, &next, policy, stop)
+    let recv = stamp_on_receipt(rx, &media_now);
+    let next = |wait| {
+        let timed = recv(wait)?;
+        if route_boundary(recorder, &timed.event) {
+            return Err(RecvTimeoutError::Timeout);
+        }
+        Ok(timed)
+    };
+    let game = current_game(recorder);
+    if recorder.is_armed() && game.is_none() {
+        return Ok(None);
+    }
+    submit_burst(recorder, &game, first, next, policy, stop, false)?
+        .map(|answer| recorder.await_clip(answer))
+        .transpose()
 }
 
+type ClipAnswer = Receiver<Result<RecordedClip>>;
+
+// Each pending splice can pin ring fragments and start another ffmpeg process.
+// Bound automatic work independently of the player's hotkey and Save clip.
+pub(super) const MAX_AUTO_CLIPS: usize = 8;
+
 /// [`act_on_burst_until`] for events that were stamped when they arrived.
-fn act_on_timed_burst(
+fn submit_burst(
     recorder: &Recorder,
+    watched: &Option<Arc<WatchedGame>>,
     first: TimedEvent,
-    next: &dyn Fn(Duration) -> Result<TimedEvent, RecvTimeoutError>,
+    next: impl FnMut(Duration) -> Result<TimedEvent, RecvTimeoutError>,
     policy: &Policy,
     stop: &AtomicBool,
-) -> Result<Option<RecordedClip>> {
-    if !policy.clips(&first.event) {
-        // A marker, or a highlight the player muted: recorded on the timeline, no footage.
-        return recorder
-            .note_event_at(first.event, Some(first.at_ms))
-            .map(|_| None)
-            .context("recording a game-event marker");
+    at_capacity: bool,
+) -> Result<Option<ClipAnswer>> {
+    let game = watched.as_deref();
+    let mut window = match action(game, policy, &first.event) {
+        Action::Ignore => return Ok(None),
+        Action::Marker => {
+            return recorder
+                .note_for(watched.as_ref(), first.event, Some(first.at_ms))
+                .map(|_| None)
+                .context("recording a game-event marker")
+        }
+        Action::Clip(window) => window,
+    };
+    let mut burst = gather_burst(first, next, policy, game, stop).into_iter();
+    if !same_recording(watched, &current_game(recorder)) {
+        return Ok(None);
     }
-    let mut burst = gather_burst(first, next, policy, stop).into_iter();
     let head = burst.next().expect("a burst always holds its first event");
-    let window = policy.window_for(head.event.source);
-    let result = act_on_event_at(recorder, head, window);
+    // Simultaneous events (e.g. a kill and a pentakill) share one cut. Honour
+    // the longest requested lead and tail among the selected event kinds.
+    if game.is_some_and(|g| g.capture.is_some()) {
+        for rest in burst.as_slice() {
+            if let Action::Clip(also) = action(game, policy, &rest.event) {
+                window.pre_seconds = window.pre_seconds.max(also.pre_seconds);
+                window.post_seconds = window.post_seconds.max(also.post_seconds);
+            }
+        }
+    }
+    let result = if at_capacity {
+        recorder
+            .status
+            .missed_highlights
+            .fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(kind = %head.event.kind, "automatic clips at capacity, saving the marker only");
+        recorder
+            .note_for(watched.as_ref(), head.event, Some(head.at_ms))
+            .map(|_| None)
+    } else {
+        recorder
+            .request_clip_for(
+                watched.as_ref(),
+                ClipReason::GameEvent(head.event),
+                window,
+                Some(head.at_ms),
+            )
+            .map(Some)
+    };
+    if !at_capacity && result.is_err() {
+        recorder
+            .status
+            .missed_highlights
+            .fetch_add(1, Ordering::Relaxed);
+    }
     for rest in burst {
-        // Marker-only: the clip above already covers these moments.
-        if let Err(err) = recorder.note_event_at(rest.event, Some(rest.at_ms)) {
+        if action(game, policy, &rest.event) == Action::Ignore {
+            continue;
+        }
+        // The burst needs only one clip, but every moment needs a marker.
+        if let Err(err) = recorder.note_for(watched.as_ref(), rest.event, Some(rest.at_ms)) {
             tracing::warn!("a burst event could not be recorded as a marker: {err:#}");
         }
     }
@@ -808,10 +1037,19 @@ pub type ClipHook = Box<dyn Fn(&RecordedClip) + Send + 'static>;
 /// The thread that turns derived events into clips while a recording runs. Dropping it stops the
 /// thread and then the sources.
 pub struct EventDriver {
+    rocket: Option<rocket_league::Handle>,
     reports: Vec<SourceReport>,
     gsi_bindings: Vec<GsiBinding>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+}
+
+fn wants_rocket_league(game: &WatchedGame) -> bool {
+    Integration::of(game) == Some(Integration::RocketLeague)
+        && matches!(
+            game.capture_mode(),
+            Some(CaptureMode::FullMatch | CaptureMode::Highlights | CaptureMode::FullSession)
+        )
 }
 
 impl EventDriver {
@@ -820,10 +1058,26 @@ impl EventDriver {
         recorder: Arc<Recorder>,
         app_dir: &Path,
         events: &EventsSection,
+        games: &GamesSection,
         policy: Policy,
         on_clip: ClipHook,
     ) -> Result<Self> {
-        let sources = start_event_sources(app_dir, events);
+        let (sources, sink) = start_sources(app_dir, events);
+        let rocket = if games.auto_record && games.watch.iter().any(wants_rocket_league) {
+            Some(
+                rocket_league::spawn(sink)
+                    .context("starting the Rocket League Stats API reader")?,
+            )
+        } else {
+            None
+        };
+        require_sources(games, sources._lol.is_some(), sources._gsi.is_some())?;
+        recorder
+            .status
+            .matches
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .reset = sources._gsi.as_ref().map(|g| g.listener().reset_handle());
         let reports = sources.reports.clone();
         // Taken before the sources move onto the driver thread: the shell that installs the
         // game's `.cfg` needs the port the listener bound and the token it accepts.
@@ -835,6 +1089,7 @@ impl EventDriver {
             .spawn(move || drive(&recorder, sources, &flag, &policy, &on_clip))
             .context("spawning the game-event thread")?;
         Ok(Self {
+            rocket,
             reports,
             gsi_bindings,
             stop,
@@ -844,9 +1099,24 @@ impl EventDriver {
 }
 
 impl EventDriver {
-    /// How each source came out of startup, for the health page.
-    pub fn reports(&self) -> &[SourceReport] {
-        &self.reports
+    /// Source status for the health page. Rocket League can start after the driver.
+    pub fn reports(&self) -> Vec<SourceReport> {
+        let mut reports = self.reports.clone();
+        if let Some(reader) = &self.rocket {
+            let (state, detail) = match reader.state() {
+                rocket_league::State::Waiting => (SourceState::Running, "Waiting for RocketLeague.exe"),
+                rocket_league::State::Unavailable => (SourceState::Failed, "Waiting for the local Stats API on port 49123. Check TAStatsAPI.ini and restart Rocket League."),
+                rocket_league::State::Connected => (SourceState::Running, "Reading the local Stats API on port 49123"),
+            };
+            reports.push(SourceReport {
+                source: "Rocket League",
+                state,
+                detail: detail.into(),
+                gsi_port: None,
+                gsi_games: Vec::new(),
+            });
+        }
+        reports
     }
 
     /// The games the GSI listener serves, with the live port and the token in force.
@@ -877,11 +1147,9 @@ pub(crate) fn drive(
     policy: &Policy,
     on_clip: &ClipHook,
 ) {
-    // The events are stamped on a thread of their own, as they arrive. This thread is held for the whole
-    // of a clip (the post-roll wait and the splice), and an event stamped only when it got back to the
-    // channel carried the end of that wait as its moment: the marker and the chapter named a second
-    // seconds after the play, and the clip it started could miss it.
-    let (stamped_tx, stamped) = mpsc::channel::<TimedEvent>();
+    // Stamp on receipt. Burst coalescing, index writes and notifications may
+    // block the driver, but match boundaries must still reach the supervisor.
+    let (stamped_tx, stamped) = mpsc::channel();
     std::thread::scope(|scope| {
         let EventSources {
             events,
@@ -893,8 +1161,18 @@ pub(crate) fn drive(
             while !stop.load(Ordering::Acquire) {
                 match events.recv_timeout(DRIVER_POLL) {
                     Ok(event) => {
+                        if route_boundary(recorder, &event) || !recorder.is_running() {
+                            continue;
+                        }
+                        let game = current_game(recorder);
+                        if recorder.is_armed() && game.is_none() {
+                            continue;
+                        }
                         let at_ms = recorder.media_now_ms();
-                        if stamped_tx.send(TimedEvent { event, at_ms }).is_err() {
+                        if stamped_tx
+                            .send((TimedEvent { event, at_ms }, game))
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -905,19 +1183,60 @@ pub(crate) fn drive(
         });
         // The handles stay here, alive for the loop below: dropping them stops the sources.
         let _keep = (_lol, _gsi, reports);
-        let next = |wait: Duration| stamped.recv_timeout(wait);
-        while !stop.load(Ordering::Acquire) {
-            match stamped.recv_timeout(DRIVER_POLL) {
-                Ok(first) => {
-                    // Nothing is recording (armed for a game, or stopped): an event then is a state, not a failure.
-                    if !recorder.is_running() {
-                        tracing::info!(
-                            "a game event arrived while nothing is being recorded; ignored"
-                        );
+        let mut pending = None;
+        let mut clips: Vec<ClipAnswer> = Vec::new();
+        loop {
+            clips.retain(|answer| {
+                match answer.try_recv() {
+                    Ok(Ok(clip)) => {
+                        on_clip(&clip);
+                        return false;
+                    }
+                    Ok(Err(err)) => tracing::warn!("saving an automatic clip failed: {err:#}"),
+                    Err(TryRecvError::Empty) => return true,
+                    Err(TryRecvError::Disconnected) => {
+                        tracing::warn!("the recorder stopped before saving an automatic clip")
+                    }
+                }
+                recorder
+                    .status
+                    .missed_highlights
+                    .fetch_add(1, Ordering::Relaxed);
+                false
+            });
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            match pending
+                .take()
+                .map(Ok)
+                .unwrap_or_else(|| stamped.recv_timeout(DRIVER_POLL))
+            {
+                Ok((first, game)) => {
+                    if !recorder.is_running() || !same_recording(&game, &current_game(recorder)) {
                         continue;
                     }
-                    match act_on_timed_burst(recorder, first, &next, policy, stop) {
-                        Ok(Some(clip)) => on_clip(&clip),
+                    // If the game changed during the quiet period, leave the first
+                    // event of the new recording for the next burst.
+                    let next = |wait| {
+                        let (timed, source) = stamped.recv_timeout(wait)?;
+                        if same_recording(&game, &source) {
+                            Ok(timed)
+                        } else {
+                            pending = Some((timed, source));
+                            Err(RecvTimeoutError::Disconnected)
+                        }
+                    };
+                    match submit_burst(
+                        recorder,
+                        &game,
+                        first,
+                        next,
+                        policy,
+                        stop,
+                        clips.len() >= MAX_AUTO_CLIPS,
+                    ) {
+                        Ok(Some(answer)) => clips.push(answer),
                         Ok(None) => {}
                         Err(err) => {
                             tracing::warn!("the game event could not be acted on: {err:#}")
@@ -1000,6 +1319,153 @@ mod tests {
     }
 
     #[test]
+    fn an_inherited_policy_never_takes_another_games_markers_or_clips() {
+        let games = GamesSection::default();
+        let policy = quick();
+        let kill = kill();
+        let cs = GameEvent::new(
+            replayed_events::Source::Gsi,
+            EventKind::GameStart,
+            serde_json::json!({"game": "cs2"}),
+        );
+        for g in &games.watch {
+            match Integration::of(g) {
+                Some(Integration::League) => {
+                    assert!(matches!(action(Some(g), &policy, &kill), Action::Clip(_)))
+                }
+                _ => assert_eq!(action(Some(g), &policy, &kill), Action::Ignore, "{g}"),
+            }
+            if Integration::of(g) == Some(Integration::Cs2) {
+                assert_eq!(action(Some(g), &policy, &cs), Action::Marker);
+            } else {
+                assert_eq!(action(Some(g), &policy, &cs), Action::Ignore);
+            }
+        }
+        assert!(matches!(action(None, &policy, &kill), Action::Clip(_)));
+    }
+
+    #[test]
+    fn profiles_require_their_source_and_an_unmuted_rule() {
+        use replayed_events::process::{CaptureProfile, HighlightRule};
+        let mut games = GamesSection {
+            auto_record: true,
+            ..Default::default()
+        };
+        let mut events = EventsSection::default();
+        games.watch[0].capture = Some(CaptureProfile {
+            mode: CaptureMode::Highlights,
+            events: vec![HighlightRule {
+                kind: "penta_kill".into(),
+                pre_seconds: 10,
+                post_seconds: 0,
+            }],
+        });
+        for mute in ["objective", "multikill", "penta_kill"] {
+            events.mute_clips = vec![mute.into()];
+            assert!(events
+                .validate_profiles(&games)
+                .unwrap_err()
+                .to_string()
+                .contains("penta_kill"));
+        }
+        events.mute_clips = vec!["turret".into()];
+        assert!(Policy::new(&events, 30)
+            .unwrap()
+            .muted_kind(EventKind::FirstTurret));
+        events.validate_profiles(&games).unwrap();
+        events.lol_poll_enabled = false;
+        assert!(events.validate_profiles(&games).is_err());
+        games.watch[0].capture = Some(CaptureProfile {
+            mode: CaptureMode::FullMatch,
+            events: vec![],
+        });
+        assert!(events.validate_profiles(&games).is_err());
+        games.watch[0].capture = None;
+        games.watch[1].capture = Some(CaptureProfile {
+            mode: CaptureMode::FullMatch,
+            events: vec![],
+        });
+        events.gsi_port = 0;
+        assert!(events.validate_profiles(&games).is_err());
+        games.auto_record = false;
+        events.validate_profiles(&games).unwrap();
+    }
+
+    #[test]
+    fn rocket_league_requires_a_profile_and_never_targets_another_game() {
+        use replayed_events::process::{CaptureProfile, HighlightRule};
+        use replayed_events::Source;
+        let mut game = WatchedGame::by_process("Renamed", "RocketLeague.exe");
+        let goal = GameEvent::bare(Source::RocketLeague, EventKind::Goal);
+        let policy = quick();
+        assert!(!wants_rocket_league(&game));
+        assert_eq!(action(None, &policy, &goal), Action::Ignore);
+        assert_eq!(action(Some(&game), &policy, &goal), Action::Ignore);
+        game.capture = Some(CaptureProfile {
+            mode: CaptureMode::Manual,
+            events: vec![],
+        });
+        assert!(!wants_rocket_league(&game));
+        game.capture = Some(CaptureProfile {
+            mode: CaptureMode::Highlights,
+            events: vec![
+                HighlightRule {
+                    kind: "goal".into(),
+                    pre_seconds: 12,
+                    post_seconds: 6,
+                },
+                HighlightRule {
+                    kind: "game_end".into(),
+                    pre_seconds: 5,
+                    post_seconds: 0,
+                },
+            ],
+        });
+        assert!(wants_rocket_league(&game));
+        assert_eq!(
+            action(Some(&game), &policy, &goal),
+            Action::Clip(ClipWindow::new(12, 6))
+        );
+        assert_eq!(action(Some(&game), &policy, &kill()), Action::Ignore);
+        let interruption = GameEvent::new(
+            Source::RocketLeague,
+            EventKind::GameEnd,
+            serde_json::json!({"game": "rocket_league", "interrupted": true}),
+        );
+        assert_eq!(action(Some(&game), &policy, &interruption), Action::Marker);
+        game.exe = "dota2.exe".into();
+        assert!(!wants_rocket_league(&game));
+        assert_eq!(action(Some(&game), &policy, &goal), Action::Ignore);
+        assert!(validate_watch_list(&[game]).is_err());
+    }
+
+    #[test]
+    fn a_busy_gsi_port_cannot_leave_match_mode_silently_unarmed() {
+        use replayed_events::process::CaptureProfile;
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let events = EventsSection {
+            gsi_port: busy.local_addr().unwrap().port(),
+            lol_poll_enabled: false,
+            ..Default::default()
+        };
+        let mut games = GamesSection {
+            auto_record: true,
+            ..Default::default()
+        };
+        games.watch[1].capture = Some(CaptureProfile {
+            mode: CaptureMode::FullMatch,
+            events: vec![],
+        });
+        events.validate_profiles(&games).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let sources = start_event_sources(dir.path(), &events);
+        assert!(sources._gsi.is_none());
+        let error =
+            require_sources(&games, sources._lol.is_some(), sources._gsi.is_some()).unwrap_err();
+        assert!(error.to_string().contains("Counter-Strike 2"));
+    }
+
+    #[test]
     fn per_game_clip_lengths_parse_and_reach_the_policy() {
         let events: EventsSection = toml::from_str(
             "lol_poll_enabled = true\ngsi_port = 0\n[lol]\npre_seconds = 25\npost_seconds = 8\n[gsi]\npre_seconds = 6\n",
@@ -1031,8 +1497,9 @@ mod tests {
         }
         let burst = gather_burst(
             timed(kill(), 0),
-            &stamp_on_receipt(&rx, &|| 0),
+            stamp_on_receipt(&rx, &|| 0),
             &quick(),
+            None,
             &AtomicBool::new(false),
         );
         assert_eq!(
@@ -1052,8 +1519,9 @@ mod tests {
         assert_eq!(
             gather_burst(
                 timed(kill(), 0),
-                &stamp_on_receipt(&rx, &|| 0),
+                stamp_on_receipt(&rx, &|| 0),
                 &policy,
+                None,
                 &AtomicBool::new(false)
             )
             .len(),
@@ -1080,8 +1548,9 @@ mod tests {
         let started = std::time::Instant::now();
         let burst = gather_burst(
             timed(kill(), 0),
-            &stamp_on_receipt(&rx, &|| 0),
+            stamp_on_receipt(&rx, &|| 0),
             &policy,
+            None,
             &stop,
         );
         assert_eq!(burst.len(), 1, "the burst so far is kept");
@@ -1105,8 +1574,9 @@ mod tests {
         });
         let burst = gather_burst(
             timed(kill(), 0),
-            &stamp_on_receipt(&rx, &|| 0),
+            stamp_on_receipt(&rx, &|| 0),
             &quick(),
+            None,
             &AtomicBool::new(false),
         );
         assert!(

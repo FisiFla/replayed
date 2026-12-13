@@ -1,6 +1,6 @@
 # Release checklist
 
-Tick every box on the release candidate; attach the filled copy to the GitHub Release.
+Tick every box on the release candidate and attach the filled copy to the GitHub Release.
 
 ## Automated (must be green on the tagged commit)
 - [ ] CI: macOS tests, Windows tests, supply-chain (cargo-deny, npm audit, gitleaks, API guard)
@@ -30,6 +30,51 @@ Tick every box on the release candidate; attach the filled copy to the GitHub Re
 - [ ] Validate game events only on an approved test setup. On the Vanguard host keep protected games closed during capture tests. Use physical input only and never mutate the League client.
 - [ ] Anti-cheat run-alongside check recorded in docs/anti-cheat.md
 
+## Recording and editing on Windows
+
+Use disposable data, physical hotkeys and an approved test environment. Keep protected
+games closed on the Vanguard host. Test the feeds with fixtures there. Live verification
+requires a separate authorized setup.
+
+- [ ] Arm the watcher with an older configuration. Verify default behavior, then set the
+  four profiles and restart watching. Confirm Manual never creates a session file. Check
+  that an unsupported game offers only Manual and Full session besides Use default.
+- [ ] Test a menu, two consecutive matches, a missed end and process exit. Compare file
+  boundaries, marker offsets and K/D/A with the source. Confirm unrelated games' events
+  never appear in a profiled recording. Test a disabled feed and a busy GSI port.
+- [ ] On the authorized setup, verify the Rocket League TCP feed, stats settings, owner
+  lookup, goal replay suppression, interrupted connection and reconnect. Verify that a
+  listener owned by another process is refused.
+- [ ] Choose a short event inside another's long post-roll. Check both clip openings and
+  chapters. Exercise a burst of simultaneous milestones and the missed-highlight notice.
+- [ ] Use distinct sounds for the game, selected app and unrelated desktop source. Test
+  app launch, exit and restart, a missing process, microphone removal and unsupported
+  process loopback. With application isolation on, listen for desktop leakage in each
+  original track, saved mix, session, recovered session, reel and export.
+- [ ] In WebView2, scrub a long recording, build a reel and edit repeated cuts out of
+  order. Verify chapter positions and inspect packets around the keyframe lead-in.
+  Verify H.264 and HEVC with the shipped media binaries. Check Original, Discord,
+  Vertical and GIF. Confirm muted sources are absent and no hidden audio tracks remain.
+- [ ] Exercise collections, move to Recently deleted, restart, restore, then permanently
+  delete a disposable clip. Confirm favourites survive a cleanup preview and that other
+  items in Recently deleted remain subject to normal cleanup.
+
 ## Housekeeping
 - [ ] CHANGELOG has a `## [X.Y.Z]` section, and the version agrees in all six places (`python3 -I scripts/check-release-version.py --tag vX.Y.Z`)
 - [ ] docs match reality (README status, verification ledger)
+
+## Rollback of a test library
+
+1. Before testing, close the app and CLI, including the tray process. Preserve the full
+   data directory, your `config.toml`, any custom media roots and the older installer.
+   Start the candidate on a copy. The first open upgrades the database to schema 8.
+   An existing populated v7 file gets a `replayed.db.v7.bak` snapshot. The application
+   keeps the two newest database backups. This snapshot covers the index alone.
+2. Before a rollback, quit both programs again. Preserve the upgraded database, its
+   `-wal` and `-shm` files if present, the v2 configuration and all new media together
+   in a separate location. Older builds cannot read schema 8 or config version 2.
+3. Restore the complete pre-test copy in an isolated directory. If using the v7 snapshot,
+   copy it as `replayed.db` alongside the saved v1 config and corresponding media.
+   Never combine it with the newer SQLite side files. Check paths point to test media
+   before starting the older app. Verify clip counts, favourites and playback.
+   Newer recordings and organization changes are absent from this older index.

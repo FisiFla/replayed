@@ -59,16 +59,15 @@ use config::Config;
 #[cfg(feature = "test-encoders")]
 use replayed_capture::stub::StubConfig;
 use replayed_events::hotkey;
+use replayed_events::process::{CaptureMode, GamesSection};
 use replayed_media::FfmpegBinaries;
-use replayed_recorder::event_driver::{
-    act_on_burst_until, start_event_sources, EventSources, Policy,
-};
+use replayed_recorder::event_driver::{EventDriver, Policy};
 #[cfg(feature = "test-encoders")]
 use replayed_recorder::STUB_CAPTURE_SIZE;
 use replayed_recorder::{Recorder, RecorderConfig, RecorderOptions, RecordingMode, Sources};
 use shutdown::Shutdown;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// How long the hotkey wait blocks before the loop looks at the recorder again.
@@ -418,7 +417,7 @@ pub fn run_buffer_with_shutdown(opts: BufferOptions, shutdown: &Shutdown) -> Res
             mode,
             save_session: recorder.save_session,
             mic,
-            games,
+            games: games.clone(),
             game: None,
         },
     )?;
@@ -455,32 +454,21 @@ pub fn run_buffer_with_shutdown(opts: BufferOptions, shutdown: &Shutdown) -> Res
         );
     }
 
-    // The game-event sources. Started after the recorder (a source cannot ask for a clip before
-    // there is anything to clip) and before the hotkey, so an early event is not lost to a wait
-    // already running.
-    //
-    // Self-test mode does not start them: it takes exactly one clip, and a source asking for one
-    // of its own would break that (and would bind a port or poll a game on a run meant to touch
-    // nothing but its own capture).
-    let sources = match opts.self_test_clip_after {
-        Some(_) => {
-            tracing::info!(
-                "self-test mode: the game-event sources are not started (the run takes \
-                 exactly one clip)"
-            );
-            let (_sink, events) = mpsc::channel();
-            EventSources {
-                events,
-                _lol: None,
-                _gsi: None,
-                reports: Vec::new(),
-            }
-        }
-        None => start_event_sources(&data_dir, &events),
-    };
-
-    // The hotkey listener was installed above, in both modes: it is part of the shipping startup path,
-    // and self-test mode must not be a different program. Self-test just never reads it.
+    // Handle matches independently of hotkey post-roll. Even a long manual
+    // clip must not keep recording the lobby.
+    let recorder = Arc::new(recorder);
+    let _events = event_policy(&games, opts.self_test_clip_after.is_some(), policy)
+        .map(|policy| {
+            EventDriver::spawn(
+                Arc::clone(&recorder),
+                &data_dir,
+                &events,
+                &games,
+                policy,
+                Box::new(|_| {}),
+            )
+        })
+        .transpose()?;
 
     // The verification-only trigger (`--self-test-clip-after`): an in-process call to the same
     // media-time trigger the hotkey drives, never synthesised input.
@@ -519,25 +507,6 @@ pub fn run_buffer_with_shutdown(opts: BufferOptions, shutdown: &Shutdown) -> Res
             }
         } else {
             std::thread::sleep(HOTKEY_POLL);
-        }
-
-        // Anything the integrations derived, one at a time. A highlight is a clip through the call the
-        // hotkey just made; a marker is recorded and takes no footage. `try_recv` rather than `recv`,
-        // so a quiet game cannot make the hotkey wait.
-        // Return to the hotkey and shutdown checks between bursts, even under a
-        // continuous stream of markers. Stop coalescing when shutdown is requested.
-        if !shutdown.is_requested() {
-            if let Ok(event) = sources.events.try_recv() {
-                if let Err(err) = act_on_burst_until(
-                    &recorder,
-                    event,
-                    &sources.events,
-                    &policy,
-                    shutdown.request_flag(),
-                ) {
-                    note_failure(&recorder, "the game event could not be acted on", &err);
-                }
-            }
         }
 
         if !recorder.is_running() && !recorder.is_armed() {
@@ -593,6 +562,23 @@ fn note_failure(recorder: &Recorder, what: &str, err: &anyhow::Error) {
         FailureKind::Transient => tracing::warn!("{what}: {err:#}; still recording"),
         FailureKind::EngineStopped => tracing::warn!("{what}: {err:#}"),
     }
+}
+
+/// A full match cannot start on process presence alone. Keep its event
+/// sources alive during diagnostics, without creating any extra clips.
+fn event_policy(games: &GamesSection, self_test: bool, mut policy: Policy) -> Option<Policy> {
+    if self_test {
+        if !games.auto_record
+            || !games
+                .watch
+                .iter()
+                .any(|g| g.capture_mode() == Some(CaptureMode::FullMatch))
+        {
+            return None;
+        }
+        policy.muted = replayed_events::EventKind::ALL.to_vec();
+    }
+    Some(policy)
 }
 
 /// The verification-only self-test trigger: wait for a full window, take one clip, stop.
@@ -971,6 +957,31 @@ mod tests {
         assert_eq!(classify_failure(true, true), FailureKind::Transient);
         // Neither: the engine has stopped, which the loop's own check turns into the exit.
         assert_eq!(classify_failure(false, false), FailureKind::EngineStopped);
+    }
+
+    #[test]
+    fn diagnostics_only_need_event_sources_to_start_full_matches() {
+        use replayed_events::process::{CaptureProfile, WatchedGame};
+        use replayed_events::EventKind;
+        let policy = Policy::new(&Default::default(), 30).unwrap();
+        let mut games = GamesSection {
+            auto_record: true,
+            watch: vec![WatchedGame::by_process("CS2", "cs2.exe")],
+            ..Default::default()
+        };
+        assert_eq!(event_policy(&games, true, policy.clone()), None);
+        games.watch[0].capture = Some(CaptureProfile {
+            mode: CaptureMode::FullMatch,
+            events: vec![],
+        });
+        let diagnostic = event_policy(&games, true, policy.clone()).unwrap();
+        assert_eq!(diagnostic.muted, EventKind::ALL);
+        assert_eq!(
+            event_policy(&games, false, policy.clone()),
+            Some(policy.clone())
+        );
+        games.auto_record = false;
+        assert_eq!(event_policy(&games, true, policy), None);
     }
 
     #[test]
