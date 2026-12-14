@@ -264,6 +264,16 @@ fn run_the_self_test(sources: Sources) {
     assert_eq!(audio.codec, "aac");
     assert_eq!(audio.sample_rate, 48_000);
     assert_eq!(audio.channels, 2);
+    if sources == Sources::Synthetic {
+        // At 10 fps the software encoder used to shift the picture by two
+        // frames in a saved replay, despite nearly equal track durations.
+        let v = video.start_ms.expect("video start in the saved MP4");
+        let a = audio.start_ms.expect("audio start in the saved MP4");
+        assert!(
+            v.abs_diff(a) <= 100,
+            "streams start more than one 10 fps frame apart: video {v} ms, audio {a} ms"
+        );
+    }
 
     // The lines produced by the hotkey's own trigger path: the `hotkey pressed:` line (media time,
     // wall time, drift) and the `wrote` line. The self-test line beside them says what triggered

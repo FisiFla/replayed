@@ -641,8 +641,9 @@ jobs:
           $env:REPLAYED_TEST_SIDECARS = Join-Path $exes[0].Directory.FullName 'binaries'
           & cargo test --locked -p replayed-media --test export_audio --test montage
           if ($LASTEXITCODE -ne 0) { throw "the installed media tools failed the export checks" }
-          & cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --lib commands::import::tests
-          if ($LASTEXITCODE -ne 0) { throw "the installed media tools failed the local MP4 import checks" }
+          & cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --lib '--' `
+            commands::import::tests commands::clips:: commands::sessions:: commands::staging:: commands::reconnect::
+          if ($LASTEXITCODE -ne 0) { throw "the installed media tools failed the desktop media checks" }
           & bash scripts/check-forbidden-apis.sh --binary $exes[0].FullName
           if ($LASTEXITCODE -ne 0) {
             throw "the executable the installer ships names a forbidden Windows API (docs/anti-cheat.md)"

@@ -46,14 +46,11 @@ impl ClipSplicer {
         // Before anything is written: every segment must share one stream layout, or the concatenation
         // drops or truncates a track without ffmpeg reporting it. The returned layout also lets the
         // concat re-name the audio tracks, since `-c copy` carries no per-stream metadata.
-        let audio = edit::check_concat_layout(bin, &files)?.audio_layout()?;
-
-        let list = out.with_extension("concat.txt");
-        let total_bytes = edit::write_concat_list(&files, &list)?;
-        // The list is removed whether the copy succeeded or not.
-        let concat = edit::concat_clip_sized(bin, &list, out, total_bytes, audio);
-        let _ = std::fs::remove_file(&list);
-        concat?;
+        let checked = edit::check_recording_segments(bin, &files)?;
+        let audio = checked.layout.audio_layout()?;
+        checked.with_concat_list(out, |list, bytes| {
+            edit::concat_clip_sized(bin, list, out, bytes, audio)
+        })?;
 
         let info = probe_or_remove(bin, out)?;
         log_drift(out, &info);

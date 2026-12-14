@@ -236,10 +236,61 @@ fn peek_box(buf: &[u8]) -> Result<Option<(String, usize)>> {
         }
         n => n as usize,
     };
-    if size < 8 {
+    let header_size = if small == 1 { 16 } else { 8 };
+    if size < header_size {
         bail!("a `{kind}` box declares a size of {size}, which cannot hold its own header");
     }
     Ok(Some((kind, size)))
+}
+
+/// Return the byte length through the last complete fragment only if a
+/// recorder MP4 was interrupted. Plain MP4 and other containers go to the
+/// normal probe. Seek over the payload, even for a multi-hour recording.
+pub(crate) fn interrupted_prefix(file: &mut std::fs::File) -> Result<Option<u64>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let len = file.metadata()?.len();
+    let mut pos = 0;
+    let mut complete = 0;
+    let mut expected = "ftyp";
+    while pos < len {
+        let mut header = [0; 16];
+        let n = (len - pos).min(header.len() as u64) as usize;
+        file.seek(SeekFrom::Start(pos))?;
+        file.read_exact(&mut header[..n])?;
+        // Only recognise the recorder's ftyp, moov, (moof, mdat)*, mfra? sequence.
+        if matches!(expected, "ftyp" | "moov") && (n < 8 || &header[4..8] != expected.as_bytes()) {
+            return Ok(None);
+        }
+        let Some((kind, size)) = peek_box(&header[..n])? else {
+            return Ok(Some(complete));
+        };
+        if expected == "moof" && kind != "moof" && complete == 0 {
+            return Ok(None); // ordinary fast-start MP4
+        }
+        let trailer = expected == "moof" && complete > 0 && kind == "mfra";
+        if kind != expected && !trailer {
+            bail!("unexpected {kind} box while recovering {expected} at byte {pos}");
+        }
+        if size as u64 > len - pos {
+            return Ok(Some(complete));
+        }
+        pos += size as u64;
+        if trailer {
+            anyhow::ensure!(pos == len, "unexpected data after the recording trailer");
+            return Ok(None);
+        }
+        expected = match expected {
+            "ftyp" => "moov",
+            "moof" => "mdat",
+            "mdat" => {
+                complete = pos;
+                "moof"
+            }
+            _ => "moof",
+        };
+    }
+    Ok((complete != len).then_some(complete))
 }
 
 /// The boxes directly inside `buf[from..to]`, in order.
@@ -754,6 +805,38 @@ mod tests {
             "and the same header, however the bytes arrived"
         );
         assert_eq!(drip.pending_bytes(), 0, "and nothing left over");
+    }
+
+    #[test]
+    fn recovery_never_publishes_an_incomplete_fragment() {
+        use std::io::Write;
+        let data = stream(3);
+        let mut splitter = FragmentSplitter::new();
+        let fragments = splitter.push(&data).unwrap();
+        assert!(fragments.len() >= 2);
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&data).unwrap();
+        assert_eq!(interrupted_prefix(&mut file).unwrap(), None);
+        let mut start = splitter.header().unwrap().len();
+        let mut cases = vec![];
+        for (i, fragment) in fragments.iter().enumerate() {
+            let end = start + fragment.bytes.len();
+            let prefix = if i == 0 { 0 } else { start as u64 };
+            for cut in [start + 2, start + 8, end - 1] {
+                cases.push((cut, Some(prefix)));
+            }
+            cases.push((end, None));
+            start = end;
+        }
+        // Shorten the same file from the end back toward its header.
+        for (len, expected) in cases.into_iter().rev() {
+            file.set_len(len as u64).unwrap();
+            assert_eq!(
+                interrupted_prefix(&mut file).unwrap(),
+                expected,
+                "cut at {len}"
+            );
+        }
     }
 
     #[test]

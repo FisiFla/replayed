@@ -4388,13 +4388,13 @@ for the previous CLI display recordings.
 
 | Check | Result and coverage |
 |---|---|
-| Rust on macOS, Apple silicon | 1,192 workspace tests and 462 desktop tests passed. The one ignored archive test ran separately, downloaded the Windows pair and verified the reviewed pin. |
-| Rust on Windows 11 | 1,188 workspace tests passed over SSH, plus 449 desktop tests. Four live capture tests and the network archive test were ignored. The two generated CLI cases also passed in the interactive session. The real-source CLI case stayed off. |
+| Rust on macOS, Apple silicon | 1,197 workspace tests and 462 desktop tests passed. The one ignored archive test ran separately, downloaded the Windows pair and verified the reviewed pin. |
+| Rust on Windows 11 | 1,193 workspace tests passed over SSH, plus 449 desktop tests. Four live capture tests and the network archive test were ignored. The two generated CLI cases also passed in the interactive session. The real-source CLI case stayed off. |
 | Frontend | Svelte type checking, 583 tests and the production build passed. A clean Node 22 install produced the same seven production files, byte for byte, as Node 26. Chromium ran 341 checks across 39 screenshots, including the 940 × 600 minimum window. The screenshots use generated media and simulated IPC. |
-| Synthetic CLI on macOS | A 30-second software-encoder run passed 17 checks. Thirteen hardware or host-specific checks were unavailable. The 8-second clip measured 61 ms A/V drift against a 100 ms limit. The regular release CLI was rebuilt without test features. |
+| Synthetic CLI on macOS | A 30-second software-encoder run passed 17 checks. Thirteen hardware or host-specific checks were unavailable. The 8-second clip measured 61 ms absolute A/V drift initially and 3 ms after the software encoder change, against a 100 ms limit. The regular release CLI was rebuilt without test features. |
 | macOS test bundle | Built a 0.3.0-rc.1 arm64 app with updater signing disabled. All ten files matched the update archive. The Mac media tools matched the build inputs and both Windows tools matched the pinned archive. This is a packaging check only. |
-| Windows installer | Unpacked the unsigned 372.06 MiB NSIS installer. Its app matched the release binary, with no forbidden imports among 493 entries. Both media tools matched the pinned archive. Windows verified the embedded WebView2 installer’s Microsoft signature. The package was never installed. |
-| Windows media tests repeated with the packaged tools | All 138 passed. Eight export, five montage and six import cases used the extracted tools. Another 119 clip, session, staging and reconnect cases ran with byte-identical copies available in the checkout and the extracted tools first on the path. |
+| Windows installer for [133cd59](https://github.com/FisiFla/replayed/commit/133cd59f147c6f3e203e0c2c87e323922a16323d) | Unpacked the unsigned 372.06 MiB NSIS installer. Its app matched the release binary, with no forbidden imports among 493 entries. Both media tools matched the pinned archive. Windows verified the embedded WebView2 installer’s Microsoft signature. The package was never installed. |
+| Windows media tests repeated with the packaged tools | With system media tools removed from the test process’s search path, all 138 passed in PowerShell. These include eight export, five montage and 125 desktop cases for import, clips, sessions, staging and reconnect. |
 | Tooling | Formatting and strict Clippy for the desktop and workspace passed, including production and test encoder configurations. The vendored Tao dependency still emitted warnings on macOS. API guards, actionlint, version checks, 49 Python tests, both cargo-deny checks and both npm audits passed. The existing test-only RSA exception is unchanged. |
 
 An initial Windows run over SSH could not register shortcuts. Running the two
@@ -4402,6 +4402,83 @@ generated CLI tests in the logged-in session fixed the test environment.
 They register a shortcut and trigger internally. They do not prove that the
 physical keys work. A separate game detection test originally assumed no
 watched game was running. It now uses the test process and distinct fake names.
+
+The first [GitHub installer job](https://github.com/FisiFla/replayed/actions/runs/49282267485/job/151627866396)
+failed all six import tests. The desktop fixture tried to locate a system FFmpeg
+before using the extracted binaries. Having FFmpeg installed locally hid this.
+The same six failures reproduced on Windows with a restricted search path.
+Tests now resolve the explicit directory first. A missing pair failed as expected
+even with a working system installation. Both Windows packaging workflows now
+run the expanded checks against the extracted pair.
+
+### Software encoder timing
+
+A synthetic Windows CLI test overlapped the workspace suite and hit the five-second
+FFmpeg shutdown timeout after saving its clip. Four unchanged isolated retries
+passed. The cause of the timeout is unconfirmed. The deadline is unchanged.
+
+Separate measurements showed a repeatable issue in the 10 fps software test.
+The saved picture started 187 ms after the audio on macOS, with a 200 ms
+difference at the end on both hosts. The test now compares the start times too,
+with a maximum difference of one frame. Using low latency for libx264 avoids
+reordering frames and waiting for future frames. Scene detection initially
+closed a two-second segment after just 221 ms. The software encoder now follows
+scheduled keyframes. This change only affects the opt-in development encoder.
+Three reruns of both Windows CLI cases passed alongside the workspace tests.
+Each clip measured 13 ms of absolute end offset. These results do not prove
+that a heavily loaded host cannot hit the timeout again.
+
+With shorter encoder latency, the pacing test could start its timer partway
+through a fragment that it then counted in full. That reported three seconds of
+media in just 2.25 seconds. Starting and stopping at observed fragment boundaries
+gave 2.85–3.07 seconds in four repeats. The three-second media window and the
+permitted clock ratio of 0.75–1.25 are unchanged.
+
+One additional Mac verification run overlapped compilation and the workspace
+tests. The clip codec matched, but the time from trigger to file was 4.147 s
+for an 8.003 s clip including post-roll, so the harness marked its speed check
+inconclusive. That run passed 16 checks, skipped 14 and failed none. In the
+isolated final run, the same check passed at 2.963 s with 3 ms of absolute
+A/V drift. The thresholds are unchanged.
+
+### Session boundaries and recovery
+
+One Windows run stopped on a new keyframe after the final audio packet.
+The last MP4 omitted both audio tracks, and the layout check correctly refused
+to join it. Six isolated Windows and four Mac retries passed without changes.
+A generated 41-frame recording reproduced the failure consistently. Session
+segments with audio now keep the declared tracks even when a segment contains
+no more audio samples. The test verifies both tracks and all 41 decoded frames.
+Four more Windows session tests after the change saved files that decoded
+fully with both 48 kHz stereo tracks.
+
+Another fixture measured 60.644 seconds of video from 60.1 seconds of input.
+The default join counted the end of each overlapping AAC packet twice.
+Recorder segments now use the measured video boundary when the excess fits
+one AAC packet. Independent clip imports keep their original timing. A Windows
+fixture with 61 files retained 601 frames over 60.100 seconds, stereo game and
+application tracks at 48 kHz, and a mono microphone track at 44.1 kHz.
+A full decode passed on macOS and with the pinned Windows media tools.
+
+Cutting a file inside an audio packet reproduced a successful remux that could
+fail during playback. Recovery now copies through the last complete fragment
+of a torn final file. It leaves the original in place on failure. In 15 cases
+using the Windows fixture, eight retained a complete prefix, four retained the
+preceding file because no fragment in the last one was complete, and three
+ended cleanly. All 15 decoded with all three audio tracks on both systems.
+Putting a torn file before a good one blocked the join in all 12 damaged cases.
+These are simulated interruptions. Power failure and a full disk remain untested.
+
+One Mac workspace run refused a restart immediately after a clean stop.
+Six unchanged isolated retries passed. Keeping a duplicate of the lock handle
+open reproduced the refusal, although the original incident did not identify
+the other handle. The last recorder owner now explicitly unlocks the file.
+The duplicate-handle test passed and a new recorder remained protected when
+the duplicate closed. Six further isolated stop and restart tests passed.
+
+A Mac documentation check overlapped a rebuild that replaced its encoder
+library. Rust reported the compiled library missing. The final workspace
+and documentation checks passed on unchanged source.
 
 ### Process audio and desktop playback
 
@@ -4421,6 +4498,16 @@ the worker exits. The smoke check passed and removed the profile. WebView2
 logged a window class unregister warning (1412) at shutdown.
 
 ### Frame rate and GPU pressure
+
+With the reviewed Windows tools and generated inputs, NVENC produced 13
+segments each of H.264 and HEVC at 640 × 360. Both joined recordings decoded
+361 frames over 12.033 seconds and retained separate game, microphone and
+application tracks. With the default frame reordering, a one-frame final segment
+shifted the last game and application audio packets by 96 ms and the microphone
+packets by 88 ms. Disabling B-frames removed all three jumps on both codecs.
+The generated audio lasted 12.000 seconds, one frame less than the video.
+The change is limited to the FFmpeg NVENC path for disk segments with audio.
+The hardware texture handover and replay buffer settings are unchanged.
 
 The Windows hardware check used an NVIDIA RTX 3090 and generated 3840 × 2160
 textures. It exercises the hardware encoder, segment output and reader recovery.
@@ -4453,6 +4540,16 @@ the loss. Omitting that seek preserved the opening and closing sounds.
 Separate cut decoders prevent muted audio bleeding across a join. Tests also
 cover a one-millisecond last cut, unequal video sizes, multi-track volume,
 cancelled renders and modified source files.
+
+A 64-cut portrait project exposed a chapter bug on both systems. When a title
+ended in a backslash, FFmpeg treated the following line as part of the title.
+The rendered project failed verification and a speed change could add a newline.
+The writer now terminates such titles before the line break. The export and
+montage regression cases failed before the fix and passed afterward.
+The full project then decoded on both systems with all 64 titles and timestamps,
+334 frames and 11.133333 seconds each of video and audio. It included one-millisecond
+cuts, multiple source sizes, muted cuts, mixed audio and Unicode titles.
+Windows used the media tools extracted from the installer.
 
 An earlier Mac session extraction returned empty probe output once. A test
 reproduced a timed-out pipe returning an empty success. The reader now reports

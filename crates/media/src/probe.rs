@@ -156,12 +156,16 @@ impl StreamLayout {
 
     /// Parse the `streams` array of `ffprobe -show_streams -print_format json`.
     pub fn from_ffprobe_json(json: &str) -> Result<Self> {
+        Ok(Self::parse_segment(json)?.layout)
+    }
+
+    fn parse_segment(json: &str) -> Result<SegmentProbe> {
         #[derive(Deserialize)]
         struct RawLayout {
             streams: Vec<RawStream>,
         }
         let raw: RawLayout = serde_json::from_str(json).context("parsing ffprobe json")?;
-        Ok(Self {
+        let layout = Self {
             audio: AudioLayout::from_tags(
                 raw.streams
                     .iter()
@@ -185,8 +189,62 @@ impl StreamLayout {
                     channels: s.channels.unwrap_or(0),
                 })
                 .collect(),
+        };
+        Ok(SegmentProbe {
+            layout,
+            duration: recording_duration(&raw.streams),
         })
     }
+}
+
+// The same probe validates track roles and times each recorder segment.
+// Keep timing out of StreamLayout equality, since segment lengths can differ.
+pub(crate) struct SegmentProbe {
+    pub layout: StreamLayout,
+    pub duration: Option<Duration>,
+}
+
+// AAC frames span 1024 samples. A packet straddling a cut belongs to the
+// preceding file, but the next picture still starts on the video boundary.
+// Using the longest track as each file's duration adds these overlaps back
+// into the timeline. Only override a known, zero-based recording where
+// every overhang fits one AAC packet. Leave other media to the demuxer.
+fn recording_duration(streams: &[RawStream]) -> Option<Duration> {
+    let time =
+        |value: &Option<String>| Duration::try_from_secs_f64(value.as_deref()?.parse().ok()?).ok();
+    let mut video = streams.iter().filter(|s| s.codec_type == "video");
+    let picture = video.next()?;
+    let start = time(&picture.start_time)?;
+    let length = time(&picture.duration)?;
+    if video.next().is_some() || length.is_zero() {
+        return None;
+    }
+    let cut = start.checked_add(length)?;
+    let mut origin = start;
+    let mut overlap = false;
+    for stream in streams {
+        if stream.codec_type == "video" {
+            continue;
+        }
+        if stream.codec_type != "audio" || stream.codec_name != "aac" {
+            return None;
+        }
+        let rate: std::num::NonZeroU32 = stream.sample_rate.as_deref()?.parse().ok()?;
+        let audio_start = time(&stream.start_time)?;
+        let audio_length = time(&stream.duration)?;
+        if audio_start >= cut || audio_length.is_zero() {
+            return None;
+        }
+        origin = origin.min(audio_start);
+        let end = audio_start.checked_add(audio_length)?;
+        // ffprobe rounds start times and durations to whole microseconds.
+        let packet_us = 1_024_000_000u64.div_ceil(u64::from(rate.get()));
+        if end.saturating_sub(cut) > Duration::from_micros(packet_us + 2) {
+            return None;
+        }
+        overlap |= end > cut;
+    }
+    (origin.is_zero() && overlap).then_some(cut)
 }
 
 /// The first video packet a seek to each requested time will actually copy.
@@ -291,6 +349,13 @@ pub fn probe_layout(
     bin: &FfmpegBinaries,
     path: &Path,
 ) -> Result<std::result::Result<StreamLayout, String>> {
+    Ok(probe_segment(bin, path)?.map(|s| s.layout))
+}
+
+pub(crate) fn probe_segment(
+    bin: &FfmpegBinaries,
+    path: &Path,
+) -> Result<std::result::Result<SegmentProbe, String>> {
     let mut cmd = crate::sidecar_command(&bin.ffprobe);
     cmd.args([
         "-v",
@@ -310,9 +375,9 @@ pub fn probe_layout(
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
-    Ok(Ok(StreamLayout::from_ffprobe_json(
-        &String::from_utf8_lossy(&out.stdout),
-    )
+    Ok(Ok(StreamLayout::parse_segment(&String::from_utf8_lossy(
+        &out.stdout,
+    ))
     .with_context(|| {
         format!("reading the stream layout of {}", path.display())
     })?))
@@ -662,6 +727,31 @@ fn seconds_to_ms_i64_opt(seconds: Option<&str>) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_single_aac_packet_can_extend_a_recording_boundary() {
+        let duration = |start: &str, length: &str, rate: &str| {
+            let data = serde_json::json!({"streams": [
+                {"codec_type":"video","codec_name":"h264","start_time":"0.021387","duration":"2.0"},
+                {"codec_type":"audio","codec_name":"aac","start_time":"0","duration":"2.026667","sample_rate":"48000"},
+                {"codec_type":"audio","codec_name":"aac","start_time":start,"duration":length,"sample_rate":rate}
+            ]});
+            StreamLayout::parse_segment(&data.to_string())
+                .unwrap()
+                .duration
+        };
+        // Include the initial video offset to preserve AAC priming time.
+        assert_eq!(
+            duration("0", "2.044", "44100"),
+            Some(Duration::from_micros(2_021_387))
+        );
+        assert_eq!(duration("0", "2.044", "48000"), None);
+        assert_eq!(duration("0", "2.2", "48000"), None);
+        assert_eq!(duration("0", "N/A", "48000"), None);
+        assert_eq!(duration("0", "2.01", "0"), None);
+        assert_eq!(duration("-0.001", "2.03", "48000"), None);
+        assert_eq!(duration("2.022", "0.001", "48000"), None);
+    }
 
     #[test]
     fn concat_needs_known_matching_audio_clocks_even_with_the_same_sample_rate() {

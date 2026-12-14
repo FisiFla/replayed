@@ -519,7 +519,8 @@ fn speed_scales_only_main_chapters_even_with_an_inset() {
         1_000,
     )
     .unwrap();
-    let title = "Part #2 = [CHAPTER]; goal";
+    // A final backslash must survive both the metadata file and the retimed pipe.
+    let title = "Part #2 = [CHAPTER]; goal\\";
     for (speed, offset) in [(100, None), (50, Some(1_500)), (200, Some(375))] {
         let dst = dir.path().join(format!("chapters-{speed}.mp4"));
         if speed == 50 {

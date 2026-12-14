@@ -40,8 +40,7 @@ pub const LOCK_FILE_NAME: &str = "recorder.lock";
 /// Exclusive ownership of a data directory's recorder; released on drop.
 #[derive(Debug)]
 pub struct DataDirLock {
-    /// Held open: closing the handle is what releases the lock.
-    _file: File,
+    file: File,
     path: PathBuf,
 }
 
@@ -62,7 +61,7 @@ impl DataDirLock {
             .open(&path)
             .with_context(|| format!("opening the recorder lock {}", path.display()))?;
         match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file, path }),
+            Ok(()) => Ok(Self { file, path }),
             Err(TryLockError::WouldBlock) => bail!(
                 "another replayed process is already recording with the data directory {}: only one \
                  recorder may use it at a time, because a second one would take the first one's \
@@ -81,6 +80,19 @@ impl DataDirLock {
     }
 }
 
+impl Drop for DataDirLock {
+    fn drop(&mut self) {
+        // Closing the handle alone can leave a lock alive while a concurrent
+        // child launch holds a duplicate. Only the last recorder owner gets here.
+        if let Err(error) = self.file.unlock() {
+            tracing::warn!(
+                "could not release {} before closing it: {error}",
+                self.path.display()
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,8 +103,14 @@ mod tests {
         let first = DataDirLock::acquire(dir.path()).expect("the first holder gets it");
         let err = DataDirLock::acquire(dir.path()).expect_err("a second one must not");
         assert!(format!("{err:#}").contains("already recording"), "{err:#}");
+        // A concurrent process launch can briefly inherit a duplicate of
+        // the descriptor. That duplicate is not an owner of the recorder.
+        let duplicate = first.file.try_clone().unwrap();
         drop(first);
-        DataDirLock::acquire(dir.path()).expect("free again once the holder is gone");
+        let next = DataDirLock::acquire(dir.path()).expect("free again once the holder is gone");
+        drop(duplicate);
+        DataDirLock::acquire(dir.path()).expect_err("the new holder still owns the directory");
+        drop(next);
     }
 
     #[test]

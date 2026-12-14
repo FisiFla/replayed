@@ -171,7 +171,8 @@ fn mixed_sizes_rates_and_layouts_obey_framing_edges_volume_and_chapters() {
         Part {
             start_ms: 200,
             end_ms: 809,
-            title: "Quiet".into(),
+            // The chapter after a trailing backslash must stay distinct.
+            title: "Quiet \\\\".into(),
             ..portrait
         },
         Part {

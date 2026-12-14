@@ -393,7 +393,7 @@ pub fn sync_output(path: &Path) -> Result<()> {
 /// `segments` must be in sequence order and complete; the caller flushes the encoder first and
 /// takes the list from [`segments_on_disk`] (or [`SessionRing::scan_all`]).
 ///
-/// Shares the splicer's lossless path (`check_concat_layout`, `write_concat_list`,
+/// Shares the splicer's lossless path (`check_recording_segments`, `with_concat_list`,
 /// `concat_lossless_sized` in `replayed_media::edit`) so a fix to `-map 0` (microphone tracks)
 /// or to the size-scaled timeout lands in both callers. What this adds for a session: a partial
 /// output is deleted rather than left occupying the space its retry needs, and a session with a
@@ -414,27 +414,27 @@ pub fn finalise(
     // Refused before anything is written: a segment whose layout differs from the first would make
     // `-map 0` silently drop or truncate a track. The layout also says how many audio tracks to
     // re-name, since a `-c copy` concat loses the encoder's per-stream names.
-    let layout = edit::check_concat_layout(bin, &files)?;
+    let checked = edit::check_recording_segments(bin, &files)?;
 
     write_session(
         bin,
         out,
         encoder,
-        &layout,
+        &checked.layout,
         microphone,
         application,
         |audio| {
-            let list = out.with_extension("concat.txt");
-            let total_bytes = edit::write_concat_list(&files, &list)?;
-            let concat = edit::concat_lossless_sized(bin, &list, out, total_bytes, audio);
-            let _ = std::fs::remove_file(&list);
-            concat.with_context(|| {
-                format!(
-                    "concatenating {} segment(s) into {}",
-                    segments.len(),
-                    out.display()
-                )
-            })
+            checked
+                .with_concat_list(out, |list, bytes| {
+                    edit::concat_lossless_sized(bin, list, out, bytes, audio)
+                })
+                .with_context(|| {
+                    format!(
+                        "concatenating {} segment(s) into {}",
+                        segments.len(),
+                        out.display()
+                    )
+                })
         },
     )
 }
@@ -720,7 +720,9 @@ pub fn recover_sessions(
 fn recovery_output(dir: &Path) -> PathBuf {
     let preferred = session_file_for_dir(dir);
     let free = |p: &Path| matches!(p.symlink_metadata(), Err(err) if err.kind() == std::io::ErrorKind::NotFound);
-    let available = |p: &Path| free(p) && free(&p.with_extension("concat.txt"));
+    let available = |p: &Path| {
+        free(p) && free(&p.with_extension("concat.txt")) && free(&p.with_extension("recover.tmp"))
+    };
     if available(&preferred) {
         return preferred;
     }
@@ -757,7 +759,7 @@ fn recover_session_row(
     report: &mut Recovery,
 ) {
     let dir = PathBuf::from(&row.scratch_dir);
-    let segments = match segments_on_disk(&dir, segment_ms) {
+    let mut segments = match segments_on_disk(&dir, segment_ms) {
         Ok(segments) => segments,
         Err(err) => {
             tracing::warn!(
@@ -774,7 +776,18 @@ fn recover_session_row(
     let part = dir.join(crate::memory_ring::SESSION_PART);
     if segments.is_empty() {
         let out = recovery_output(&dir);
-        match finalise_part(bin, &part, &out, encoder, false, false) {
+        let recover_part = || -> Result<_> {
+            if !part.try_exists()? {
+                return Ok(None);
+            }
+            let input = edit::RecoveryInput::open(&part, &out)?
+                .context("recording stopped before the first complete fragment")?;
+            if input.path() != part {
+                tracing::warn!("recovering only complete fragments from {}", part.display());
+            }
+            finalise_part(bin, input.path(), &out, encoder, false, false)
+        };
+        match recover_part() {
             Ok(meta) => {
                 let (path, size, duration) = match &meta {
                     Some(m) => (
@@ -822,7 +835,8 @@ fn recover_session_row(
     }
 
     let out = recovery_output(&dir);
-    let (segments, dropped) = match split_unreadable_tail(bin, segments) {
+    // Keep any repaired prefix reserved through finalise.
+    let (dropped, _input) = match split_unreadable_tail(bin, &mut segments, &out) {
         Ok(result) => result,
         Err(err) => {
             tracing::warn!(
@@ -917,27 +931,43 @@ fn recover_session_row(
     }
 }
 
-/// Split off the trailing segments ffprobe cannot open: `(readable prefix, unreadable files)`.
+/// Split off unreadable trailing segments and retain any complete fragments of the last file.
 ///
 /// Walks back from the newest segment and stops at the first one that opens, so the cost is one probe
 /// in the normal case (a crash leaves at most the segment being written damaged). Never looks at the
 /// middle: see [`recover_sessions`].
 fn split_unreadable_tail(
     bin: &FfmpegBinaries,
-    mut segments: Vec<Segment>,
-) -> Result<(Vec<Segment>, Vec<PathBuf>)> {
+    segments: &mut Vec<Segment>,
+    output: &Path,
+) -> Result<(Vec<PathBuf>, Option<edit::RecoveryInput>)> {
     let mut dropped = Vec::new();
-    while let Some(last) = segments.last() {
+    while let Some(last) = segments.last_mut() {
         // An unavailable file or failed/timed-out probe says nothing about the footage.
-        std::fs::File::open(&last.file)?;
-        if replayed_media::probe_layout(bin, &last.file)?.is_ok() {
-            break;
+        if let Some(input) = edit::RecoveryInput::open(&last.file, output)? {
+            let probe = replayed_media::probe_layout(bin, input.path())?;
+            if input.path() != last.file {
+                // A failed probe of the copy cannot justify discarding the original.
+                probe.as_ref().map_err(|why| anyhow::anyhow!("{why}"))?;
+            }
+            if probe.is_ok() {
+                if input.path() != last.file {
+                    tracing::warn!(
+                        "recovering only complete fragments from {}",
+                        last.file.display()
+                    );
+                    last.file = input.path().to_owned();
+                    last.bytes = last.file.metadata()?.len();
+                }
+                dropped.reverse();
+                return Ok((dropped, Some(input)));
+            }
         }
         dropped.push(last.file.clone());
         segments.pop();
     }
     dropped.reverse();
-    Ok((segments, dropped))
+    Ok((dropped, None))
 }
 
 /// The sequence number in a `seg-NNNNNN.mp4` file name (0 when the name is not one).
@@ -1565,6 +1595,101 @@ mod tests {
             !session_file_for_dir(&session_dir).exists(),
             "and no partial file is left behind"
         );
+    }
+
+    // FFmpeg can accept a partial AAC packet in the last mdat and write it into
+    // an apparently successful session. Only complete fragments may be recovered.
+    #[test]
+    fn recovery_of_a_torn_media_box_keeps_the_complete_fragments() {
+        let dir = temp_dir("torn-");
+        let sessions = dir.path().join("sessions");
+        let session = sessions.join("session-1700000000");
+        std::fs::create_dir_all(&session).unwrap();
+        let bin = FfmpegBinaries::discover(None).unwrap();
+        let src = session.join("seg-000000.mp4");
+        let result = replayed_media::sidecar_command(&bin.ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=64x48:r=10:d=3",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=880:sample_rate=48000:d=3",
+                "-c:v",
+                "libx264",
+                "-g",
+                "10",
+                "-bf",
+                "0",
+                "-c:a",
+                "aac",
+                "-movflags",
+                "+delay_moov+default_base_moof+frag_keyframe",
+            ])
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let bytes = std::fs::read(&src).unwrap();
+        let mdats: Vec<_> = bytes
+            .windows(4)
+            .enumerate()
+            .filter_map(|(i, name)| (name == b"mdat").then_some(i))
+            .collect();
+        assert!(mdats.len() >= 3);
+        let last = *mdats.last().unwrap() - 4;
+        let size = u32::from_be_bytes(bytes[last..last + 4].try_into().unwrap()) as usize;
+        let torn = &bytes[..last + size - 31];
+        std::fs::write(&src, torn).unwrap();
+        let part_dir = sessions.join("session-1700000001");
+        std::fs::create_dir(&part_dir).unwrap();
+        std::fs::write(part_dir.join(crate::memory_ring::SESSION_PART), torn).unwrap();
+
+        // The same damage inside a session is a hard failure, never an
+        // excuse to shorten the timeline or remove the original files.
+        let middle = sessions.join("session-1700000002");
+        std::fs::create_dir(&middle).unwrap();
+        let bad = middle.join("seg-000000.mp4");
+        std::fs::write(&bad, torn).unwrap();
+        std::fs::write(middle.join("seg-000001.mp4"), &bytes).unwrap();
+
+        let store = store();
+        let id = running_session(&store, &session, SESSION_MODE_SESSION);
+        let part_id = running_session(&store, &part_dir, SESSION_MODE_SESSION);
+        let bad_id = running_session(&store, &middle, SESSION_MODE_SESSION);
+        let mut report = recover(&store, &sessions);
+        report.recovered.sort_unstable();
+        assert_eq!(report.recovered, vec![id, part_id], "{report:?}");
+        assert_eq!(report.unfinalised, vec![bad_id]);
+        assert_eq!(std::fs::read(bad).unwrap(), torn);
+        assert!(!session_file_for_dir(&middle).exists());
+        for session in [session, part_dir] {
+            let output = session_file_for_dir(&session);
+            let info = MediaInfo::probe_recording(&bin, &output).unwrap();
+            assert!((1900..=2100).contains(&info.duration_ms), "{info:?}");
+            let decoded = replayed_media::sidecar_command(&bin.ffmpeg)
+                .args(["-v", "error", "-xerror", "-i"])
+                .arg(output)
+                .args(["-map", "0", "-f", "null", "-"])
+                .output()
+                .unwrap();
+            assert!(
+                decoded.status.success(),
+                "{}",
+                String::from_utf8_lossy(&decoded.stderr)
+            );
+            assert!(!session_file_for_dir(&session)
+                .with_extension("recover.tmp")
+                .exists());
+        }
     }
 
     /// After a kill or power loss the last plain segment has no `moov`, so the whole session used to

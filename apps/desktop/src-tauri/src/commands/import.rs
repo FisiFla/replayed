@@ -161,16 +161,6 @@ mod tests {
     use replayed_media::{binaries::run_with_timeout, export::ClipAudioLayout, sidecar_command};
     use std::{fs, path::PathBuf, time::Duration};
 
-    fn fixture() -> Fixture {
-        let mut f = Fixture::new();
-        if let Some(dir) = std::env::var_os("REPLAYED_TEST_SIDECARS") {
-            let dir = PathBuf::from(dir);
-            assert!(dir.is_absolute());
-            f.bins = replayed_media::FfmpegBinaries::discover(Some(dir)).unwrap();
-        }
-        f
-    }
-
     fn media(f: &Fixture) -> PathBuf {
         let dir = f.paths.clips_dir.parent().unwrap();
         let mp4 = dir.join("My championship.MP4");
@@ -252,7 +242,7 @@ mod tests {
 
     #[test]
     fn only_a_generated_tagged_copy_is_managed_and_it_is_playable_and_trimmable() {
-        let f = fixture();
+        let f = Fixture::new();
         let source = media(&f);
         let original = fs::read(&source).unwrap();
         let size = original.len();
@@ -327,7 +317,7 @@ mod tests {
 
     #[test]
     fn refuses_unsupported_inputs_without_leaving_a_row_or_a_partial_file() {
-        let f = fixture();
+        let f = Fixture::new();
         let deps = f.deps();
         let input = media(&f);
         let dir = input.parent().unwrap();
@@ -391,7 +381,7 @@ mod tests {
 
     #[test]
     fn a_replacement_between_verification_and_publication_is_never_indexed() {
-        let f = fixture();
+        let f = Fixture::new();
         let mut stage = Stage::new(&f.paths.clips_dir, "import-").unwrap();
         let staged = stage.path().join("video.mp4");
         let copy = NewClip {
@@ -417,7 +407,7 @@ mod tests {
 
     #[test]
     fn import_cleanup_must_leave_an_unrelated_file_and_a_replaced_directory_alone() {
-        let f = fixture();
+        let f = Fixture::new();
         let stage = Stage::new(&f.paths.clips_dir, "import-").unwrap();
         let extra = stage.path().join("unrelated.txt");
         fs::write(&extra, b"unrelated").unwrap();
@@ -435,7 +425,7 @@ mod tests {
 
     #[test]
     fn existing_files_and_rows_cannot_be_overwritten_or_claimed() {
-        let f = fixture();
+        let f = Fixture::new();
         let deps = f.deps();
         let staged = f.paths.clips_dir.join("stage.mp4");
         let copy = NewClip {
@@ -474,7 +464,7 @@ mod tests {
 
     #[test]
     fn paths_links_and_non_files_are_rejected_before_any_media_process() {
-        let f = fixture();
+        let f = Fixture::new();
         let deps = f.deps();
         let dir = f.paths.clips_dir.parent().unwrap();
         let folder = dir.join("folder.mp4");

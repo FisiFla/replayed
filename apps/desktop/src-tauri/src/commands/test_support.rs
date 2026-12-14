@@ -33,8 +33,12 @@ impl Fixture {
 
     pub(crate) fn with_storage(storage: StorageConfigView) -> Self {
         let dir = tempfile::tempdir().expect("a temporary directory");
-        let bins = FfmpegBinaries::discover(None)
-            .expect("ffmpeg and ffprobe must be on PATH to run these tests");
+        // The installer job has only the extracted pair. Resolve it before
+        // any development lookup and never fall back if it is incomplete.
+        let tools = std::env::var_os("REPLAYED_TEST_SIDECARS").map(PathBuf::from);
+        assert!(tools.as_ref().is_none_or(|path| path.is_absolute()));
+        let bins = FfmpegBinaries::discover(tools).expect("locating the test media tools");
+        assert!(bins.ffmpeg.is_file() && bins.ffprobe.is_file());
         // macOS exposes its temporary directory through the /var symlink. Resolve
         // only this trusted test root so production can reject linked media.
         #[cfg(unix)]

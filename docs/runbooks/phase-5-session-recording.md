@@ -90,21 +90,16 @@ INFO replayed_recorder::index: storage policy: deleted 1 clip(s) and 1 session(s
 * Segments go into `sessions/session-<start>/`; no size cap is applied to them (structurally:
   the session's ledger never evicts, and the bounded ring that used to be the one with a cap is
   memory-backed now — see §12 of the verification ledger).
-* At stop the segments are concatenated with `-c copy` into `sessions/session-<start>.mp4`
-  and the temporary segments are removed. The concatenation is `replayed_media::edit`'s —
-  `check_concat_layout` → `write_concat_list` → `concat_lossless_sized`, the same three steps
-  `ClipSplicer::splice` takes, so a clip and a session cannot diverge. It was once a private
-  copy here, for two measured reasons that no longer exist: the splicer's ffmpeg invocation
-  had **no `-map`** (so the concat demuxer's default selection kept one audio stream and the
-  microphone track was dropped from every microphone-enabled *clip*), and
-  `edit::concat_lossless` bounded the copy with a fixed 60 s timeout, which a multi-GB session
-  on a slow volume exceeds — and would then fail again on every retry. Both now live in
-  `replayed-media`, where one implementation serves both callers: `-map 0` keeps every
-  stream, a **pre-flight stream-layout check** refuses a segment that disagrees with the first
-  rather than letting `-map 0` silently truncate a track, and the budget is derived from the
-  bytes being copied. The list format, the Windows `\\?\` path normalisation
-  (`concat_list_path`, which moved there with it), `-c copy -movflags +faststart` and the
-  ffprobe check are all reused.
+* Recording with audio uses fragmented MP4 segments. This preserves the track
+  headers even if the last keyframe arrives after the final audio packet.
+  Video-only recordings still use ordinary MP4 segments.
+* At stop, `check_recording_segments` checks track layouts and clocks before
+  joining the files. `with_concat_list` keeps the list reserved while FFmpeg
+  copies the media. A packet of AAC audio can extend past a video boundary.
+  Where the measured overlap is at most one packet, the next segment starts
+  at the video cut to avoid adding that time twice. The budget scales with
+  the total size. The session keeps the original tracks and a clip can add a
+  playback mix. Replayed removes the segments once the session has been saved.
 * **Not enough space**: the concatenation needs transiently about twice the session's bytes.
   There is no pre-flight check; ffmpeg fails, the partial output is removed, **every segment
   is kept**, the `sessions` row is left running (`ended_at IS NULL` — a running session is
@@ -112,15 +107,16 @@ INFO replayed_recorder::index: storage policy: deleted 1 clip(s) and 1 session(s
   is returned by `stop()`. The next start's recovery pass finishes the job once there is
   room. *Run here* for the failure path (`cargo test -p replayed-recorder` — a session whose
   segments are unreadable); *not verified* against a real full disk.
-* **A crash mid-session** leaves a running row and a directory of segments. The next start
-  concatenates them into the file the session would have written, closes the row with the
-  real size, and removes the segments. The segment being written when the process died is
-  usually unreadable; recovery drops that truncated tail (it walks back from the newest segment
-  to the first one ffprobe can open) and joins the rest, rather than failing for good on it. A
-  session that is recovered is owned by the process that finds it: recovery runs only while this
-  process holds `recorder.lock`, so a second front-end cannot "recover" a session that is still
-  being recorded; a session that cannot be finalised is reported and
-  retried at every start; a directory no row names is reported and never deleted.
+* **A crash mid-session** leaves a running row and a directory of segments.
+  Recovery runs while holding `recorder.lock`. An interrupted final fragment
+  is excluded by making a temporary copy through the last complete fragment.
+  Allow extra room for that copy. For a session recorded alongside the replay
+  buffer this can approach the size of the whole recording. The same check
+  applies to an interrupted final segment of a full session.
+* Recovery reports unreadable trailing segments and can still save the earlier
+  files. A damaged interior segment blocks the join. A failed join leaves the
+  source in place for another attempt on startup. Replayed reports unowned
+  directories and leaves them alone. See the [simulated interruption checks](../verification-status.md#session-boundaries-and-recovery).
 
 ## 4. Honest limitations
 

@@ -33,7 +33,15 @@ what has and has not been *verified* on real hardware, read
   extraction commands publish a finished file without overwriting existing files.
 - Preserved the opening audio in rendered projects and delayed audio during speed
   changes. Each cut now has its own decoder to keep muted audio from bleeding
-  across a join.
+  across a join. A trailing backslash in a clip title no longer merges chapters
+  or changes the title when adjusting playback speed.
+- Fixed a session save failure when the last video frame arrived after both
+  audio tracks ended. Joining segments now accounts for overlapping audio
+  packets. Fixed an audio timestamp jump in the final segment of H.264 and HEVC
+  recordings made through FFmpeg’s NVENC encoder. Crash recovery keeps complete
+  fragments and excludes torn packets.
+  The recorder releases its library lock when the last owner stops, even if a
+  duplicate file handle is still open.
 - Fixed concurrent hardware encoder discovery, GPU frame reuse and video pacing
   under load. Short stalls can use temporary textures within the available GPU
   memory budget. Live frame loss includes GPU handover failures, and recording

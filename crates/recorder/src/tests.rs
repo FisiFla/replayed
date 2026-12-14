@@ -786,17 +786,16 @@ fn the_pacer_and_the_encoder_are_told_the_same_rate() {
     // Media time must track the wall clock (`-f segment` resampling onto a declared grid once ran
     // media at 0.66x).
     //
-    // `span_ms` is a staircase that moves in whole-segment steps, so dividing it by a fixed
-    // wall-clock window gives an answer that depends on where the window lands. So wait for
-    // conditions, not durations: first the first segment on disk, then a defined amount of media
-    // (`MEDIA_WINDOW_MS`), and measure how long that took. A warped clock still fails (at 0.66x the
-    // ratio is near 0.66).
+    // Measure between two observed fragment boundaries. A fragment may already
+    // have closed during the rate sample above. Starting the wall clock in
+    // the middle of the next one would count the entire fragment as new media
+    // but only part of its elapsed time. A warped clock still fails at 0.66x.
     const MEDIA_WINDOW_MS: u64 = 3_000;
     let steady = wait_for(
         &recorder,
         Duration::from_secs(15),
-        "the first segment on disk",
-        |s| s.span_ms > 0,
+        "the next fragment after the rate sample",
+        |s| s.span_ms > second.span_ms,
     );
     let span_first = steady.span_ms;
     let t1 = Instant::now();

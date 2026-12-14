@@ -344,7 +344,20 @@ pub fn video_output_args(cfg: &EncodeConfig) -> Vec<String> {
         // can encode a keyframe as flat gray. Use the nominal rate for x264's
         // budget only. FFmpeg still passes through the actual frame timestamps.
         if cfg.encoder_name() == "libx264" {
-            args.extend(["-x264-params".to_string(), "force-cfr=1".to_string()]);
+            // Keep the development encoder on the live clock. Lookahead
+            // delayed fragments for seconds and B-frame reordering shifted
+            // the start of video by two frames in clips cut from the ring.
+            // frag_keyframe closes on every keyframe, so keep scene detection
+            // from cutting a short fragment ahead of the scheduled boundary.
+            args.extend(
+                [
+                    "-tune",
+                    "zerolatency",
+                    "-x264-params",
+                    "force-cfr=1:scenecut=0",
+                ]
+                .map(str::to_string),
+            );
         }
     }
     // `hvc1`, not ffmpeg's default `hev1`, on this raw path too: some players refuse `hev1`, and
@@ -360,6 +373,15 @@ pub fn video_output_args(cfg: &EncodeConfig) -> Vec<String> {
         cfg.rate_control,
         cfg.bitrate_kbps,
     ));
+    // With reordered pictures the segment muxer cuts on decode time.
+    // A one-frame tail then shifted the last AAC packets by up to 96 ms
+    // on NVENC. Keep presentation order on this disk recording path.
+    if cfg.game_audio
+        && cfg.output == EncodeOutput::Segmented
+        && crate::EncoderFamily::of(cfg.encoder_name()) == crate::EncoderFamily::Nvenc
+    {
+        args.extend(["-bf".to_string(), "0".to_string()]);
+    }
     args.extend(["-g".to_string(), gop_frames(cfg).to_string()]);
     // Forced keyframes make segment boundaries cuttable.
     args.extend([
@@ -605,6 +627,16 @@ fn ffmpeg_args(
             args.extend(["-segment_time"].iter().map(OsString::from));
             args.push(keyframe_seconds(cfg).to_string().into());
             args.extend(["-segment_format", "mp4"].iter().map(OsString::from));
+            if cfg.game_audio {
+                // A stop on a keyframe can leave an entire segment without an AAC
+                // packet. Ordinary MP4 omits those tracks, breaking strict concat.
+                // Write all track headers with their initial offsets and bound the
+                // buffered fragment to half a second or about 8 MiB.
+                args.extend([
+                    "-segment_format_options",
+                    "movflags=+delay_moov+default_base_moof:frag_size=8388608:frag_duration=500000",
+                ].iter().map(OsString::from));
+            }
             // Each segment starts at zero, which the concat at clip time relies on.
             args.extend(["-reset_timestamps", "1"].iter().map(OsString::from));
             // Continue the numbering instead of restarting it. The segment muxer's option is
@@ -2081,6 +2113,26 @@ mod tests {
         assert_eq!(args[at + 1], "vbr");
     }
 
+    #[test]
+    fn nvenc_sessions_with_audio_keep_video_in_decode_order() {
+        let mut cfg = args_cfg(30, 1_000);
+        let no_reordering =
+            |cfg: &EncodeConfig| video_output_args(cfg).windows(2).any(|w| w == ["-bf", "0"]);
+        for codec in [crate::VideoCodec::H264, crate::VideoCodec::Hevc] {
+            cfg.codec = codec;
+            cfg.software_encoder = Some(codec.hw_encoder_name(crate::Vendor::Nvenc));
+            assert!(no_reordering(&cfg));
+        }
+        cfg.output = EncodeOutput::FragmentedStream;
+        assert!(!no_reordering(&cfg));
+        cfg.output = EncodeOutput::Segmented;
+        cfg.game_audio = false;
+        assert!(!no_reordering(&cfg));
+        cfg.game_audio = true;
+        cfg.software_encoder = Some("hevc_qsv");
+        assert!(!no_reordering(&cfg));
+    }
+
     /// A configuration the argument builders can be exercised with; these tests are about the argument list only.
     fn args_cfg(fps: u32, segment_ms: u64) -> EncodeConfig {
         let mut cfg = EncodeConfig::for_tests_software(
@@ -2362,6 +2414,104 @@ mod tests {
             !err.contains("spawning"),
             "it is refused before a child is spawned: {err}"
         );
+    }
+
+    // A stop on a keyframe can leave the last file with a picture but no subsequent
+    // audio packets. Use deterministic inputs and the recorder's real output options.
+    #[test]
+    fn a_final_keyframe_after_the_last_audio_packet_keeps_both_tracks() {
+        use replayed_media::edit;
+
+        let bin = FfmpegBinaries::discover(None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = EncodeConfig::for_tests_software(
+            crate::VideoCodec::H264,
+            64,
+            48,
+            10,
+            dir.path().into(),
+            1_000,
+        );
+        cfg.mic_audio = Some(MicAudioSpec::default());
+        let args = ffmpeg_args(&cfg, "game", Some("mic"), None);
+        let video = args.iter().position(|a| a == "pipe:0").unwrap();
+        let encoded = replayed_media::sidecar_command(&bin.ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=48000:cl=stereo:d=4",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=48000:cl=stereo:d=4",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=64x48:r=10:d=4.1",
+            ])
+            .args(&args[video + 1..])
+            .output()
+            .unwrap();
+        assert!(
+            encoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&encoded.stderr)
+        );
+
+        let mut parts: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        parts.sort();
+        assert!(parts.len() >= 4);
+        let checked = edit::check_recording_segments(&bin, &parts).unwrap();
+        assert_eq!(checked.layout.audio_count(), 2);
+        let session = dir.path().join("session.mp4");
+        checked
+            .with_concat_list(&session, |list, bytes| {
+                edit::concat_lossless_sized(
+                    &bin,
+                    list,
+                    &session,
+                    bytes,
+                    checked.layout.audio_layout()?,
+                )
+            })
+            .unwrap();
+
+        let info = replayed_media::MediaInfo::probe_recording(&bin, &session).unwrap();
+        let video_ms = info.video.unwrap().duration_ms.unwrap();
+        assert!(video_ms.abs_diff(4_100) <= 2, "{video_ms}ms");
+
+        let decoded = replayed_media::sidecar_command(&bin.ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-count_frames",
+                "-show_entries",
+                "stream=nb_read_frames",
+                "-of",
+                "default=nw=1:nk=1",
+            ])
+            .arg(session)
+            .output()
+            .unwrap();
+        assert!(
+            decoded.status.success() && decoded.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        let counts: Vec<usize> = String::from_utf8(decoded.stdout)
+            .unwrap()
+            .lines()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(counts.len(), 3);
+        assert_eq!(counts[0], 41);
+        assert!(counts[1] >= 188 && counts[2] >= 188, "{counts:?}");
     }
 
     /// Two frames may land in one tick of the raw input clock. Make frame 31
@@ -2680,8 +2830,10 @@ sleep 30;
             // The software encoder is told the chroma format (see `video_output_args`).
             "-pix_fmt",
             "yuv420p",
+            "-tune",
+            "zerolatency",
             "-x264-params",
-            "force-cfr=1",
+            "force-cfr=1:scenecut=0",
             "-b:v",
             "20000k",
             "-maxrate",
@@ -2710,6 +2862,8 @@ sleep 30;
             "1",
             "-segment_format",
             "mp4",
+            "-segment_format_options",
+            "movflags=+delay_moov+default_base_moof:frag_size=8388608:frag_duration=500000",
             "-reset_timestamps",
             "1",
             "-segment_start_number",
@@ -2912,8 +3066,10 @@ sleep 30;
             // The software encoder is told the chroma format (see `video_output_args`).
             "-pix_fmt",
             "yuv420p",
+            "-tune",
+            "zerolatency",
             "-x264-params",
-            "force-cfr=1",
+            "force-cfr=1:scenecut=0",
             "-b:v",
             "20000k",
             "-maxrate",
@@ -2946,6 +3102,8 @@ sleep 30;
             "1",
             "-segment_format",
             "mp4",
+            "-segment_format_options",
+            "movflags=+delay_moov+default_base_moof:frag_size=8388608:frag_duration=500000",
             "-reset_timestamps",
             "1",
             "-segment_start_number",

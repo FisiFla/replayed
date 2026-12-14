@@ -310,7 +310,7 @@ pub fn remux_file_lossless_titled(
         );
     }
     let mut cmd = crate::sidecar_command(&bin.ffmpeg);
-    cmd.args(["-v", "error", "-y"])
+    cmd.args(["-v", "error", "-xerror", "-y"])
         .args(CLIP_INPUT)
         .arg("-i")
         .arg(src);
@@ -367,15 +367,21 @@ pub fn ffmetadata(chapters: &[Chapter], duration_ms: u64) -> String {
 /// The brackets are escaped for the same reason `=` is: `[CHAPTER]` opens a section, and a title
 /// that opened one would end the chapter it belongs to.
 ///
-/// The titles are `EventKind::as_tag()` constants in practice, so this is defence in depth: it
-/// is what a free-text title would need, and it costs nothing while it is true.
+/// The same writer handles game events, user-supplied clip titles and chapters
+/// recovered from media when retiming an export.
 fn escape_ffmetadata(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for c in value.chars() {
         if matches!(c, '=' | ';' | '#' | '\\' | '\n' | '\r' | '[' | ']') {
             out.push('\\');
         }
-        out.push(c);
+        // Only the writer may terminate a field. NUL is not representable in a tag.
+        out.push(if c == '\0' { '\u{fffd}' } else { c });
+    }
+    if value.ends_with('\\') {
+        // FFmpeg continues a line after even an escaped final backslash. End
+        // the string before the newline so it cannot consume the next chapter.
+        out.push('\0');
     }
     out
 }
@@ -715,7 +721,7 @@ pub fn combine_lossless(bin: &FfmpegBinaries, sources: &[PathBuf], dst: &Path) -
     }
     let audio = check_concat_layout(bin, sources)?.audio_layout()?;
     let list = dst.with_extension("concat.txt");
-    let (total_bytes, claim) = create_concat_list(sources, &list)?;
+    let (total_bytes, claim) = create_concat_list(sources, &list, &[])?;
     let concat = concat_lossless_sized(bin, &list, dst, total_bytes, audio);
     discard_owned(&list, claim);
     concat
@@ -725,13 +731,17 @@ pub fn combine_lossless(bin: &FfmpegBinaries, sources: &[PathBuf], dst: &Path) -
 /// is returned because this list is the authoritative statement of what will be read, and
 /// [`concat_lossless_sized`] needs it for the budget.
 pub fn write_concat_list(segments: &[PathBuf], list: &Path) -> Result<u64> {
-    create_concat_list(segments, list).map(|(bytes, _)| bytes)
+    create_concat_list(segments, list, &[]).map(|(bytes, _)| bytes)
 }
 
-fn create_concat_list(segments: &[PathBuf], list: &Path) -> Result<(u64, File)> {
+fn create_concat_list(
+    segments: &[PathBuf],
+    list: &Path,
+    durations: &[Option<Duration>],
+) -> Result<(u64, File)> {
     let mut entries = Vec::new();
     let mut total = 0u64;
-    for seg in segments {
+    for (index, seg) in segments.iter().enumerate() {
         // Absolute, so the list does not depend on the working directory.
         let path =
             std::fs::canonicalize(seg).with_context(|| format!("resolving {}", seg.display()))?;
@@ -744,6 +754,16 @@ fn create_concat_list(segments: &[PathBuf], list: &Path) -> Result<(u64, File)> 
         }
         writeln!(entries, "file '{}'", concat_list_path(&path))?;
         writeln!(entries, "option format_whitelist mov,matroska")?;
+        if index + 1 < segments.len() {
+            if let Some(Some(cut)) = durations.get(index) {
+                writeln!(
+                    entries,
+                    "duration {}.{:06}",
+                    cut.as_secs(),
+                    cut.subsec_micros()
+                )?;
+            }
+        }
     }
     Ok((total, write_new(list, &entries)?))
 }
@@ -761,17 +781,61 @@ fn create_concat_list(segments: &[PathBuf], list: &Path) -> Result<(u64, File)> 
 /// shapes. The caller keeps its segments and loses only the automatic step: a visible failure
 /// beats an invisible fragment.
 pub fn check_concat_layout(bin: &FfmpegBinaries, segments: &[PathBuf]) -> Result<StreamLayout> {
+    Ok(check_recording_segments(bin, segments)?.layout)
+}
+
+/// Recorder-owned segments in playback order, validated in one probe per file.
+pub struct CheckedSegments<'a> {
+    files: &'a [PathBuf],
+    durations: Vec<Option<Duration>>,
+    pub layout: StreamLayout,
+}
+
+impl CheckedSegments<'_> {
+    /// Keep the list reserved while the caller copies the session or a clip from it.
+    pub fn with_concat_list(
+        &self,
+        output: &Path,
+        copy: impl FnOnce(&Path, u64) -> Result<()>,
+    ) -> Result<()> {
+        // A torn mdat can pass ffprobe and stream-copy a partial audio packet.
+        // Only recovery may repair the tail. A damaged interior file must stop the join.
+        for path in self.files {
+            if crate::fragments::interrupted_prefix(&mut File::open(path)?)?.is_some() {
+                bail!("incomplete recording fragment in {}", path.display());
+            }
+        }
+        let list = output.with_extension("concat.txt");
+        let (bytes, claim) = create_concat_list(self.files, &list, &self.durations)?;
+        let result = copy(&list, bytes);
+        discard_owned(&list, claim);
+        result
+    }
+}
+
+/// Validate layouts as for any lossless join. Only recorder segments share a
+/// continuous audio timeline, so keep the boundary corrections local to them.
+pub fn check_recording_segments<'a>(
+    bin: &FfmpegBinaries,
+    segments: &'a [PathBuf],
+) -> Result<CheckedSegments<'a>> {
+    let mut durations = Vec::with_capacity(segments.len());
+    let mut inspect = |path: &Path| {
+        let probe = crate::probe::probe_segment(bin, path)
+            .with_context(|| format!("reading the stream layout of {}", path.display()))?
+            .map_err(anyhow::Error::msg)?;
+        durations.push(probe.duration);
+        Ok::<_, anyhow::Error>(probe.layout)
+    };
     let Some((first, rest)) = segments.split_first() else {
         bail!("cannot check the stream layout of an empty segment list");
     };
-    let expected = stream_layout(bin, first)
-        .with_context(|| format!("reading the stream layout of {}", first.display()))?;
+    let expected = inspect(first)?;
     expected
         .validate_for_concat()
         .with_context(|| format!("checking stream layout of {}", first.display()))?;
     for (i, seg) in rest.iter().enumerate() {
-        let got = stream_layout(bin, seg)
-            .with_context(|| format!("reading the stream layout of {}", seg.display()))?;
+        let got = inspect(seg)?;
         if got != expected {
             bail!(
                 "segment {} of {} differs in stream layout from the first segment, so \
@@ -786,7 +850,11 @@ pub fn check_concat_layout(bin: &FfmpegBinaries, segments: &[PathBuf]) -> Result
             );
         }
     }
-    Ok(expected)
+    Ok(CheckedSegments {
+        files: segments,
+        durations,
+        layout: expected,
+    })
 }
 
 /// What [`check_concat_layout_tolerating_tail`] decided about a session's segments.
@@ -806,9 +874,9 @@ pub struct RecoverableSegments {
 /// As [`check_concat_layout`], but a **final** segment that ffprobe cannot read is dropped and
 /// reported instead of failing the whole session.
 ///
-/// The segment muxer writes ordinary (non-fragmented) MP4, whose index is written when the segment
-/// closes. A crash, a kill or a power loss therefore leaves the newest segment with an `mdat` and no
-/// `moov`: ffprobe exits 1 on it while every earlier segment is whole. [`check_concat_layout`]
+/// A crash can interrupt a plain MP4 (video-only or older recordings) before its closing index,
+/// or a fragmented recording before its first fragment. Either can leave the newest segment
+/// unreadable while every earlier segment is whole. [`check_concat_layout`]
 /// propagates that one probe error, so `finalise` refused to run, the session row stayed `running`
 /// and every later launch retried and failed the same way. The concat of the readable prefix is
 /// a perfectly good session, and recovery after a crash is the one case this exists for.
@@ -887,6 +955,54 @@ fn describe(layout: &StreamLayout) -> String {
 /// only time this deletes, and only the path the caller asked ffmpeg to write.
 fn expect_success(cmd: Command, what: &str, dst: &Path, budget: Duration) -> Result<()> {
     with_output(dst, || run_expecting_file(cmd, what, dst, budget))
+}
+
+/// A recovery input keeps its original path unless its last media box was
+/// interrupted. A temporary copy holds just the complete fragments and stays
+/// reserved until the remux has finished. The original is never truncated.
+pub struct RecoveryInput {
+    path: PathBuf,
+    copy: Option<File>,
+}
+
+impl RecoveryInput {
+    /// None means the interruption came before even one complete fragment.
+    pub fn open(src: &Path, output: &Path) -> Result<Option<Self>> {
+        use std::io::{Read, Seek};
+        anyhow::ensure!(src.symlink_metadata()?.is_file(), "not a regular recording");
+        let mut file = File::open(src)?;
+        let Some(complete) = crate::fragments::interrupted_prefix(&mut file)? else {
+            return Ok(Some(Self {
+                path: src.to_owned(),
+                copy: None,
+            }));
+        };
+        if complete == 0 {
+            return Ok(None);
+        }
+        let path = output.with_extension("recover.tmp");
+        file.rewind()?;
+        let mut copy = working_file(&path, true)?;
+        let copied = std::io::copy(&mut file.take(complete), &mut copy);
+        let guard = Self {
+            path,
+            copy: Some(copy),
+        };
+        anyhow::ensure!(copied? == complete, "recording changed during recovery");
+        Ok(Some(guard))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for RecoveryInput {
+    fn drop(&mut self) {
+        if let Some(copy) = self.copy.take() {
+            discard_owned(&self.path, copy);
+        }
+    }
 }
 
 /// Keep the actual reservation alive while FFmpeg runs. A name alone is
@@ -1207,9 +1323,9 @@ mod tests {
 
     #[test]
     fn ffmetadata_syntax_in_a_title_is_escaped() {
-        let meta = ffmetadata(&[chapter(0, "a=b;c#d\\e\nf\rg[h]i")], 10);
+        let meta = ffmetadata(&[chapter(0, "a=b;c#d\\e\nf\rg[h]i\0j")], 10);
         assert!(
-            meta.contains("title=a\\=b\\;c\\#d\\\\e\\\nf\\\rg\\[h\\]i\n"),
+            meta.contains("title=a\\=b\\;c\\#d\\\\e\\\nf\\\rg\\[h\\]i\u{fffd}j\n"),
             "{meta}"
         );
     }
