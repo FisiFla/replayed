@@ -4,10 +4,18 @@ replayed must be safe to run next to kernel anti-cheat (Vanguard, EAC, BattlEye,
 It therefore uses **only** the capture paths OBS-style recorders use:
 
 - Windows Graphics Capture (video) and WASAPI loopback / microphone (audio),
-- `RegisterHotKey` for the clip hotkey,
+- `RegisterHotKey` for the clip shortcut and the optional record, bookmark and screenshot shortcuts,
 - read-only game feeds from CS2 / Dota 2 Game State Integration, the League Live Client
   Data API (`https://127.0.0.1:2999`, GET only), and the optional
-  [Rocket League Stats API](https://www.rocketleague.com/developer/stats-api).
+  [Rocket League Stats API](https://www.rocketleague.com/developer/stats-api),
+- an optional read-only tail of the World of Warcraft Retail combat log in a
+  player-selected Logs folder. The player enables combat logging in the game.
+
+The optional recording indicator and webcam preview are independent, click-through
+desktop windows. The camera asks for video only after the user enables it for a recording.
+The overlay can be visible in a monitor recording. It is never injected into a game.
+Visual review reads saved video. Activity charts use markers or a user-selected Dota
+match file. They do not monitor keyboard or mouse activity.
 
 It never injects, hooks, reads or writes another process's memory, synthesises input, or writes
 to a game client. `scripts/check-forbidden-apis.sh` enforces the API half of this in CI.
@@ -71,7 +79,13 @@ where a kernel anti-cheat such as Riot Vanguard is installed:
 - **No screen capture while a protected game is running.** Check that the game and its client
   processes (for League of Legends: `League of Legends`, `LeagueClient`, `LeagueClientUx`) are
   not running before any run that touches the display.
-- `cargo build`, `cargo test` and `cargo xtask probe` are CPU-only and safe to run at any time.
+- Default tests use generated input. Some Windows tests create real GPU textures,
+  open hardware encoders or register hotkeys in the interactive session. Keep
+  `REPLAYED_REAL_SOURCES` unset or set to `0` for generated input. Review live
+  capture commands and ignored tests individually before enabling them.
+- The process-audio example plays and measures two test programs. The desktop
+  review example opens a real window with generated media. Run each only with
+  permission. Neither needs keyboard or mouse simulation.
 - From a remote shell (no desktop session), run GUI or capture steps through a one-shot
   scheduled task in the logged-on user's session, and clean the task up afterwards.
 - Read the application log rather than asking for a screenshot.

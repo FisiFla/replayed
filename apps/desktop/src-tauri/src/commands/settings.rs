@@ -1,8 +1,9 @@
 //! The settings the window shows and edits (`config.toml`).
 
 use super::*;
-use crate::background::AutostartOutcome;
-use crate::config::{EngineOptionsConfig, SettingEdit};
+use crate::background::{AutostartOutcome, HotkeyAction};
+use crate::config::{BackgroundConfig, EngineOptionsConfig, SettingEdit};
+use replayed_events::hotkey::{self, Hotkey};
 use replayed_recorder::RecorderOptions;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -33,11 +34,16 @@ pub struct SettingsDto {
     pub output_size: String,
     /// `[mic] enabled`.
     pub mic_enabled: bool,
+    pub mic_force_mono: bool,
     /// `[mic] device` — a capture endpoint id; empty is the Windows default microphone.
     pub mic_device: String,
     /// `[capture] output_device` — an output endpoint id; empty is the Windows default output.
     pub output_device: String,
+    pub game_audio: replayed_capture::GameAudioSource,
+    pub audio_enabled: bool,
     pub application_audio: String,
+    /// The absolute log directory never enters the webview.
+    pub warcraft_logs_enabled: bool,
     /// `[recorder] save_session` — also keep the whole recording as a session file.
     pub save_session: bool,
     /// `[games] auto_record`.
@@ -45,10 +51,17 @@ pub struct SettingsDto {
     /// `[hotkeys] clip`: the chord the shell will install at the next start. The chord *in force
     /// now* is the app status's, not this one — a saved chord takes effect at the next start.
     pub clip_hotkey: String,
+    /// Optional global shortcuts. An empty field leaves that action unbound.
+    pub toggle_recording_hotkey: String,
+    pub bookmark_hotkey: String,
+    pub screenshot_hotkey: String,
     /// `[app] start_with_system`: the file's wish. Whether Windows really has an entry is the
     /// registry's answer, reported when the setting is applied — the panel shows this value, not
     /// a claim about the registry it has not read.
     pub start_with_system: bool,
+    pub watch_on_launch: bool,
+    pub clip_notifications: bool,
+    pub event_notifications: bool,
     /// `[encode] bitrate_kbps`.
     pub bitrate_kbps: u32,
     /// The quality preset that bitrate is (`low`, `balanced`, `high`) or `custom`.
@@ -138,16 +151,28 @@ pub struct SettingsUpdate {
     pub fps: Option<u32>,
     pub output_size: Option<String>,
     pub mic_enabled: Option<bool>,
+    pub mic_force_mono: Option<bool>,
     pub mic_device: Option<String>,
     pub output_device: Option<String>,
+    pub game_audio: Option<replayed_capture::GameAudioSource>,
+    pub audio_enabled: Option<bool>,
     pub application_audio: Option<String>,
+    pub warcraft_logs_enabled: Option<bool>,
+    #[serde(skip)]
+    pub selected_warcraft_logs: Option<String>,
     pub save_session: Option<bool>,
     pub auto_record: Option<bool>,
     /// `[app] start_with_system`; the writer reports what Windows did with it.
     pub start_with_system: Option<bool>,
+    pub watch_on_launch: Option<bool>,
+    pub clip_notifications: Option<bool>,
+    pub event_notifications: Option<bool>,
     /// `[hotkeys] clip`; checked free (on Windows) before it is written, and installed at the
     /// next start.
     pub clip_hotkey: Option<String>,
+    pub toggle_recording_hotkey: Option<String>,
+    pub bookmark_hotkey: Option<String>,
+    pub screenshot_hotkey: Option<String>,
     /// The whole `[[games.watch]]` list; absent leaves it alone.
     pub watch_games: Option<Vec<WatchGameDto>>,
     /// A preset name; sets `[encode] bitrate_kbps`.
@@ -178,7 +203,7 @@ pub struct UpdateSettingsOutcome {
     /// A failure is reported here rather than as an error, because the setting *was* saved and
     /// a failed registry write must not make the panel claim nothing happened.
     pub autostart: Option<AutostartReport>,
-    /// What a saved clip-hotkey change means, when this update changed it.
+    /// What a saved hotkey change means, when this update changed one.
     ///
     /// The chord is installed once, at startup, and owned until the process exits, so a saved
     /// change cannot take effect now: this says which chord stays in force until a restart.
@@ -223,13 +248,23 @@ pub fn read_settings(app_data_dir: &Path, config_path: &Path) -> Result<Settings
         fps: effective.fps,
         output_size: effective.output_size,
         mic_enabled: effective.mic_enabled,
+        mic_force_mono: effective.mic_force_mono,
         mic_device: effective.mic_device,
         output_device: effective.output_device,
+        game_audio: effective.game_audio,
+        audio_enabled: effective.audio_enabled,
         application_audio: effective.application_audio,
+        warcraft_logs_enabled: effective.warcraft_logs_enabled,
         save_session: effective.save_session,
         auto_record: effective.auto_record,
         clip_hotkey: effective.clip_hotkey,
+        toggle_recording_hotkey: effective.toggle_recording_hotkey,
+        bookmark_hotkey: effective.bookmark_hotkey,
+        screenshot_hotkey: effective.screenshot_hotkey,
         start_with_system: effective.start_with_system,
+        watch_on_launch: effective.watch_on_launch,
+        clip_notifications: effective.clip_notifications,
+        event_notifications: effective.event_notifications,
         quality: crate::config::quality_for_bitrate(effective.bitrate_kbps).to_string(),
         bitrate_kbps: effective.bitrate_kbps,
         capture_monitor: effective.capture_monitor,
@@ -258,6 +293,18 @@ pub fn update_settings_file(
     update: &SettingsUpdate,
     recorder_running: bool,
 ) -> Result<UpdateSettingsOutcome, CommandError> {
+    update_settings_with_probe(app_data_dir, config_path, update, recorder_running, |_| {
+        Ok(())
+    })
+}
+
+fn update_settings_with_probe(
+    app_data_dir: &Path,
+    config_path: &Path,
+    update: &SettingsUpdate,
+    recorder_running: bool,
+    probe: impl FnMut(Hotkey) -> Result<(), String>,
+) -> Result<UpdateSettingsOutcome, CommandError> {
     let _guard = crate::config::settings_write_lock();
     let before = crate::config::read_effective_settings(config_path)?;
     let mut edits = Vec::new();
@@ -273,11 +320,41 @@ pub fn update_settings_file(
     if let Some(enabled) = update.mic_enabled {
         edits.push(SettingEdit::MicEnabled(enabled));
     }
+    if let Some(mono) = update.mic_force_mono {
+        edits.push(SettingEdit::MicForceMono(mono));
+    }
     if let Some(id) = &update.mic_device {
         edits.push(SettingEdit::MicDevice(id.clone()));
     }
     if let Some(id) = &update.output_device {
         edits.push(SettingEdit::OutputDevice(id.clone()));
+    }
+    if let Some(source) = update.game_audio {
+        edits.push(SettingEdit::GameAudio(source));
+    }
+    if let Some(enabled) = update.audio_enabled {
+        edits.push(SettingEdit::AudioEnabled(enabled));
+    }
+    if let Some(enabled) = update.warcraft_logs_enabled {
+        if recorder_running {
+            return Err(CommandError::new(
+                ErrorCode::Recording,
+                "Stop recording or watching before changing the combat log folder.",
+            ));
+        }
+        let folder = if enabled {
+            update
+                .selected_warcraft_logs
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .ok_or_else(|| {
+                    CommandError::new(ErrorCode::InvalidInput, "Choose a Logs folder first.")
+                })?
+        } else {
+            String::new()
+        };
+        edits.push(SettingEdit::WarcraftLogs(folder));
     }
     if let Some(exe) = &update.application_audio {
         edits.push(SettingEdit::ApplicationAudio(exe.clone()));
@@ -288,11 +365,30 @@ pub fn update_settings_file(
     if let Some(auto) = update.auto_record {
         edits.push(SettingEdit::AutoRecord(auto));
     }
+    if let Some(enabled) = update.clip_notifications {
+        edits.push(SettingEdit::ClipNotifications(enabled));
+    }
+    if let Some(enabled) = update.event_notifications {
+        edits.push(SettingEdit::EventNotifications(enabled));
+    }
+    if let Some(enabled) = update.watch_on_launch {
+        edits.push(SettingEdit::WatchOnLaunch(enabled));
+    }
     if let Some(enabled) = update.start_with_system {
         edits.push(SettingEdit::StartWithSystem(enabled));
     }
-    if let Some(chord) = &update.clip_hotkey {
-        edits.push(SettingEdit::ClipHotkey(chord.clone()));
+    for (action, chord) in [
+        (HotkeyAction::Clip, &update.clip_hotkey),
+        (
+            HotkeyAction::ToggleRecording,
+            &update.toggle_recording_hotkey,
+        ),
+        (HotkeyAction::Bookmark, &update.bookmark_hotkey),
+        (HotkeyAction::Screenshot, &update.screenshot_hotkey),
+    ] {
+        if let Some(chord) = chord {
+            edits.push(SettingEdit::Hotkey(action, chord.clone()));
+        }
     }
     if let Some(watch) = &update.watch_games {
         let mut games = Vec::with_capacity(watch.len());
@@ -313,7 +409,7 @@ pub fn update_settings_file(
     let applied: Vec<String> = edits.iter().map(|edit| edit.key().to_string()).collect();
 
     if !edits.is_empty() {
-        crate::config::write_settings_locked(config_path, &edits)?;
+        crate::config::write_settings_locked(config_path, &edits, probe)?;
     }
     let after = read_settings(app_data_dir, config_path)?;
 
@@ -336,11 +432,20 @@ pub fn update_settings_file(
     if update.mic_enabled.is_some() && after.mic_enabled != before.mic_enabled {
         engine_changed.push("mic.enabled");
     }
+    if update.mic_force_mono.is_some() && after.mic_force_mono != before.mic_force_mono {
+        engine_changed.push("mic.force_mono");
+    }
     if update.mic_device.is_some() && after.mic_device != before.mic_device {
         engine_changed.push("mic.device");
     }
     if update.output_device.is_some() && after.output_device != before.output_device {
         engine_changed.push("capture.output_device");
+    }
+    if update.game_audio.is_some() && after.game_audio != before.game_audio {
+        engine_changed.push("capture.game_audio");
+    }
+    if update.audio_enabled.is_some() && after.audio_enabled != before.audio_enabled {
+        engine_changed.push("audio.enabled");
     }
     if update.application_audio.is_some() && after.application_audio != before.application_audio {
         engine_changed.push("capture.application_audio");
@@ -414,51 +519,25 @@ pub fn apply_autostart_update(
     }
 }
 
-/// What a requested clip-hotkey change needs before anything is written.
-///
-/// The chord is registered once at startup and owned until the process exits, so a panel cannot
-/// make a new one take effect immediately; what it can do is refuse a chord something else owns,
-/// before writing a file that would fail to install at the next start.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HotkeyCheck {
-    /// The requested chord is the one already in force: nothing to probe, nothing to register.
-    AlreadyInForce,
-    /// This build has no global hotkey (not Windows): the value is saved and nothing is probed.
-    NotSupported,
-    /// The chord is free as of right now.
-    Free,
-    /// Something owns it, and this is the sentence saying so.
-    Taken(String),
-}
-
-/// Decide whether a requested chord may be written.
-///
-/// `in_force` is the chord the running process actually holds (not the file's value: a hand edit
-/// can make them differ). `probe` is the platform boundary — the real
-/// [`replayed_events::hotkey::probe`] in the window, a closure in tests — so the decision is
-/// testable on any host.
-///
-/// A chord this build cannot parse is `Free` on purpose: the writer's own validation refuses it
-/// with a message about the chord's shape, and two refusals for one typo is one too many.
-pub fn check_clip_hotkey(
-    requested: &str,
-    in_force: Option<&str>,
+/// A successful startup registered the complete set. A failed one released every
+/// binding. Only skip the chords actually held, even when actions swap chords or
+/// a previous edit has changed the file since startup.
+fn hotkey_probe(
+    installed: Option<&BackgroundConfig>,
     supported: bool,
-    probe: impl FnOnce(replayed_events::hotkey::Hotkey) -> Result<(), String>,
-) -> HotkeyCheck {
-    let Ok(chord) = replayed_events::hotkey::Hotkey::parse(requested) else {
-        return HotkeyCheck::Free;
-    };
-    let normalised = chord.to_string();
-    if in_force == Some(normalised.as_str()) {
-        return HotkeyCheck::AlreadyInForce;
-    }
-    if !supported {
-        return HotkeyCheck::NotSupported;
-    }
-    match probe(chord) {
-        Ok(()) => HotkeyCheck::Free,
-        Err(err) => HotkeyCheck::Taken(err),
+    mut probe: impl FnMut(Hotkey) -> Result<(), String>,
+) -> impl FnMut(Hotkey) -> Result<(), String> {
+    let held: Vec<_> = installed
+        .into_iter()
+        .flat_map(BackgroundConfig::hotkeys)
+        .filter_map(|(_, text)| Hotkey::parse(text?).ok())
+        .collect();
+    move |chord| {
+        if !supported || held.contains(&chord) {
+            Ok(())
+        } else {
+            probe(chord)
+        }
     }
 }
 
@@ -542,12 +621,34 @@ pub fn update_settings_and_prepare(
     config_path: &Path,
     update: &SettingsUpdate,
     recorder_running: bool,
+    installed: Option<&BackgroundConfig>,
 ) -> Result<(UpdateSettingsOutcome, Option<AppPaths>), CommandError> {
     let prepared = match update.clips_dir.as_deref() {
         Some(dir) => Some(prepare_clips_dir(app_data_dir, dir)?),
         None => None,
     };
-    let outcome = update_settings_file(app_data_dir, config_path, update, recorder_running)?;
+    let mut outcome = update_settings_with_probe(
+        app_data_dir,
+        config_path,
+        update,
+        recorder_running,
+        hotkey_probe(installed, hotkey::supported(), hotkey::probe),
+    )?;
+    if update.toggle_recording_hotkey.is_some()
+        || update.bookmark_hotkey.is_some()
+        || update.screenshot_hotkey.is_some()
+    {
+        outcome.hotkey = Some(if installed.is_some() {
+            "Current hotkeys stay active until you quit and reopen replayed.".into()
+        } else {
+            "No global hotkeys are active. Restart replayed on Windows to register the saved shortcuts.".into()
+        });
+    } else if let Some(chord) = &update.clip_hotkey {
+        let current = installed
+            .and_then(|cfg| Hotkey::parse(&cfg.clip_hotkey).ok())
+            .map(|hk| hk.to_string());
+        outcome.hotkey = Some(hotkey_change_note(chord, current.as_deref()));
+    }
     Ok((outcome, prepared))
 }
 
@@ -561,6 +662,38 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         (dir, path)
+    }
+
+    #[test]
+    fn a_log_directory_never_comes_from_ipc_and_cannot_change_while_watching() {
+        let (dir, path) = settings_case();
+        let base = dir.path().canonicalize().unwrap();
+        let logs = base.join("Logs");
+        std::fs::create_dir(&logs).unwrap();
+        let mut requested: SettingsUpdate = serde_json::from_value(serde_json::json!({
+            "warcraft_logs_enabled": true, "selected_warcraft_logs": logs
+        }))
+        .unwrap();
+        assert_eq!(requested.selected_warcraft_logs, None);
+        let save =
+            |value: &SettingsUpdate, active| update_settings_file(&base, &path, value, active);
+        save(&requested, false).unwrap_err();
+        requested.selected_warcraft_logs = Some(base.to_string_lossy().into_owned());
+        save(&requested, false).unwrap_err();
+        requested.selected_warcraft_logs = Some(logs.to_string_lossy().into_owned());
+        save(&requested, true).unwrap_err();
+        assert!(!path.exists());
+        let enabled = save(&requested, false).unwrap();
+        assert!(enabled.settings.warcraft_logs_enabled);
+        assert!(enabled.applied.contains(&"events.warcraft_logs".to_owned()));
+        assert!(!serde_json::to_string(&enabled).unwrap().contains("Logs"));
+        let off = SettingsUpdate {
+            warcraft_logs_enabled: Some(false),
+            ..Default::default()
+        };
+        save(&off, true).unwrap_err();
+        assert!(!save(&off, false).unwrap().settings.warcraft_logs_enabled);
+        assert!(std::fs::read_dir(logs).unwrap().next().is_none());
     }
 
     #[test]
@@ -581,29 +714,42 @@ mod tests {
             keys,
             [
                 "application_audio",
+                "audio_enabled",
                 "auto_record",
                 "bitrate_kbps",
+                "bookmark_hotkey",
                 "capture_monitor",
                 "capture_window",
                 "clip_hotkey",
+                "clip_notifications",
                 "clips_dir",
                 "clips_dir_resolved",
                 "config_exists",
                 "config_path",
                 "defaulted",
+                "event_notifications",
                 "fps",
+                "game_audio",
                 "mic_device",
                 "mic_enabled",
+                "mic_force_mono",
                 "output_device",
                 "output_size",
                 "quality",
                 "save_session",
+                "screenshot_hotkey",
                 "start_with_system",
-                "watch_games"
+                "toggle_recording_hotkey",
+                "warcraft_logs_enabled",
+                "watch_games",
+                "watch_on_launch"
             ]
         );
         assert!(!dto.config_exists, "no file: everything is the example's");
         assert_eq!(dto.fps, 60);
+        assert!(!dto.mic_force_mono);
+        assert!(dto.clip_notifications);
+        assert!(!dto.event_notifications);
         assert!(!dto.auto_record);
 
         let outcome = UpdateSettingsOutcome {
@@ -664,6 +810,109 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("fps = 60"));
         assert!(text.contains("enabled = true"));
+    }
+
+    #[test]
+    fn force_mono_round_trips_without_enabling_the_microphone_or_changing_devices() {
+        let (dir, path) = settings_case();
+        std::fs::write(&path, "[mic]\ndevice = 'chosen'\n").unwrap();
+        let apply = |update| update_settings_file(dir.path(), &path, &update, true).unwrap();
+        let saved = apply(SettingsUpdate {
+            mic_force_mono: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(saved.applied, ["mic.force_mono"]);
+        assert!(saved.settings.mic_force_mono && !saved.settings.mic_enabled);
+        let options = || recorder_options(&EngineOptionsConfig::load(&path).unwrap());
+        assert!(options().mic.force_mono && !options().mic.enabled);
+        apply(SettingsUpdate {
+            mic_enabled: Some(true),
+            ..Default::default()
+        });
+        let mic = options().mic;
+        assert!(mic.force_mono && mic.enabled);
+        assert_eq!(mic.device, "chosen");
+        let changed = apply(SettingsUpdate {
+            mic_force_mono: Some(false),
+            ..Default::default()
+        });
+        assert!(changed.restart_required);
+        assert_eq!(changed.applied, ["mic.force_mono"]);
+        let mic = options().mic;
+        assert!(mic.enabled && !mic.force_mono);
+        assert_eq!(mic.device, "chosen");
+
+        assert!(serde_json::from_str::<SettingsUpdate>(r#"{"mic_force_mono":"yes"}"#).is_err());
+        std::fs::write(&path, "[mic]\nforce_mono = 'yes'\n").unwrap();
+        assert!(EngineOptionsConfig::load(&path).is_err());
+        assert!(crate::config::read_effective_settings(&path).is_err());
+    }
+
+    #[test]
+    fn audio_mode_and_dependent_tracks_are_validated_as_one_edit() {
+        use replayed_capture::GameAudioSource::{App, System};
+        let (dir, path) = settings_case();
+        let initial =
+            "[capture]\ngame_audio='app'\napplication_audio='Discord.exe'\n[mic]\nenabled=true\n";
+        std::fs::write(&path, initial).unwrap();
+        let save =
+            |changes: SettingsUpdate| update_settings_file(dir.path(), &path, &changes, true);
+        for bad in [r#"{"game_audio":"auto"}"#, r#"{"game_audio":true}"#] {
+            assert!(serde_json::from_str::<SettingsUpdate>(bad).is_err());
+        }
+        for invalid in [
+            SettingsUpdate {
+                game_audio: Some(System),
+                ..Default::default()
+            },
+            SettingsUpdate {
+                audio_enabled: Some(false),
+                application_audio: Some(String::new()),
+                ..Default::default()
+            },
+            SettingsUpdate {
+                audio_enabled: Some(false),
+                mic_enabled: Some(false),
+                ..Default::default()
+            },
+        ] {
+            assert!(save(invalid).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+        }
+
+        let enabled = save(SettingsUpdate {
+            game_audio: Some(System),
+            application_audio: Some(String::new()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(enabled.restart_required);
+        assert!(enabled.settings.audio_enabled && enabled.settings.mic_enabled);
+        assert_eq!(enabled.settings.game_audio, System);
+        assert!(enabled.settings.application_audio.is_empty());
+        assert!(
+            !save(SettingsUpdate {
+                game_audio: Some(System),
+                ..Default::default()
+            })
+            .unwrap()
+            .restart_required
+        );
+
+        let silent = save(SettingsUpdate {
+            game_audio: Some(App),
+            audio_enabled: Some(false),
+            mic_enabled: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(silent.restart_required);
+        let saved = read_settings(dir.path(), &path).unwrap();
+        assert_eq!(saved.game_audio, App);
+        assert!(!saved.audio_enabled && !saved.mic_enabled);
+
+        std::fs::write(&path, "[capture]\ngame_audio='other'\n").unwrap();
+        assert!(read_settings(dir.path(), &path).is_err());
     }
 
     #[test]
@@ -810,7 +1059,13 @@ mod tests {
                 {"kind":"dragon","pre_seconds":12,"post_seconds":0}
               ]
             }},
-            {"name":"Dota","exe":"dota2.exe","signal":"process"}
+            {"name":"Dota","exe":"dota2.exe","signal":"process","capture":{
+              "mode":"full_match","events":[{"kind":"level_up","pre_seconds":120,"post_seconds":60}]
+            }},
+            {"name":"Rocket","exe":"RocketLeague.exe","signal":"process","capture":{
+              "mode":"full_session","events":[{"kind":"game_end","pre_seconds":1,"post_seconds":0}]
+            }},
+            {"name":"Other","exe":"other.exe","signal":"process"}
         ]))
         .unwrap();
         let update = SettingsUpdate {
@@ -833,19 +1088,21 @@ mod tests {
                 .collect::<Vec<_>>(),
             watch
         );
-        let mut bad = watch;
-        bad[1].capture.as_mut().unwrap().events[0].post_seconds = 61;
-        assert!(update_settings_file(
-            dir.path(),
-            &path,
-            &SettingsUpdate {
-                watch_games: Some(bad),
-                ..Default::default()
-            },
-            false
-        )
-        .is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        for index in [1, 2, 3] {
+            let mut bad = watch.clone();
+            bad[index].capture.as_mut().unwrap().events[0].post_seconds = 61;
+            assert!(update_settings_file(
+                dir.path(),
+                &path,
+                &SettingsUpdate {
+                    watch_games: Some(bad),
+                    ..Default::default()
+                },
+                false
+            )
+            .is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
     }
 
     #[test]
@@ -906,6 +1163,62 @@ mod tests {
     }
 
     #[test]
+    fn notification_preferences_take_effect_without_a_recorder_restart() {
+        let (dir, path) = settings_case();
+        let write = |clips, events| {
+            update_settings_file(
+                dir.path(),
+                &path,
+                &SettingsUpdate {
+                    clip_notifications: clips,
+                    event_notifications: events,
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap()
+        };
+        let first = write(Some(false), Some(true));
+        assert!(first.restart_reason.is_none());
+        assert!(!first.settings.clip_notifications);
+        assert!(first.settings.event_notifications);
+        let second = write(None, Some(false));
+        assert!(!second.settings.clip_notifications);
+        assert!(!second.settings.event_notifications);
+        assert!(!second.settings.start_with_system);
+    }
+
+    #[test]
+    fn watching_on_launch_is_separate_consent_and_turning_off_auto_record_clears_it() {
+        let (dir, path) = settings_case();
+        let write = |automatic, arm| {
+            update_settings_file(
+                dir.path(),
+                &path,
+                &SettingsUpdate {
+                    auto_record: automatic,
+                    watch_on_launch: arm,
+                    ..Default::default()
+                },
+                false,
+            )
+        };
+        assert!(!BackgroundConfig::example().unwrap().watch_on_launch);
+        assert!(write(None, Some(true)).is_err());
+        assert!(!path.exists());
+        let enabled = write(Some(true), Some(true)).unwrap();
+        assert!(enabled.settings.watch_on_launch);
+        assert!(!enabled.settings.start_with_system);
+        assert!(BackgroundConfig::load(&path).unwrap().watch_on_launch);
+        let before = std::fs::read(&path).unwrap();
+        assert!(write(Some(false), Some(true)).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!write(Some(false), None).unwrap().settings.watch_on_launch);
+        assert!(!write(Some(true), None).unwrap().settings.watch_on_launch);
+        assert!(!BackgroundConfig::load(&path).unwrap().watch_on_launch);
+    }
+
+    #[test]
     fn an_autostart_toggle_is_written_to_the_file_and_reported_separately() {
         let (dir, path) = settings_case();
         std::fs::write(&path, "[app]\nstart_with_system = false\n").unwrap();
@@ -934,48 +1247,24 @@ mod tests {
 
     #[test]
     fn a_clip_hotkey_change_is_probed_before_it_is_saved() {
-        use replayed_events::hotkey::Hotkey;
-
-        // Free: the probe runs and says so.
-        let mut probed = None;
-        assert_eq!(
-            check_clip_hotkey("Ctrl+F9", Some("Ctrl+F8"), true, |chord| {
-                probed = Some(chord);
+        let installed = BackgroundConfig::example().unwrap();
+        let held = Hotkey::parse("ctrl+f8").unwrap();
+        let requested = Hotkey::parse("Ctrl+F9").unwrap();
+        let mut probed = vec![];
+        {
+            let mut probe = hotkey_probe(Some(&installed), true, |chord| {
+                probed.push(chord);
                 Ok(())
-            }),
-            HotkeyCheck::Free
-        );
-        assert_eq!(probed, Some(Hotkey::parse("Ctrl+F9").unwrap()));
-
-        // Taken: the registration error is carried through verbatim, so the caller can name the
-        // chord and the likely owner.
-        let taken = check_clip_hotkey("Ctrl+F9", None, true, |_| {
-            Err("Ctrl+F9 is already held by another application".to_string())
-        });
-        assert!(matches!(&taken, HotkeyCheck::Taken(msg) if msg.contains("another application")));
-
-        // Already in force: nothing is probed (it would fail against our own registration).
-        let mut probed = false;
-        assert_eq!(
-            check_clip_hotkey("ctrl+f8", Some("Ctrl+F8"), true, |_| {
-                probed = true;
-                Ok(())
-            }),
-            HotkeyCheck::AlreadyInForce
-        );
-        assert!(!probed, "the chord this process holds cannot be probed");
-
-        // Not Windows: saved, not probed.
-        assert_eq!(
-            check_clip_hotkey("Ctrl+F9", None, false, |_| panic!("must not probe")),
-            HotkeyCheck::NotSupported
-        );
-
-        // Unparseable: the writer refuses it with its own message; this check stays out of it.
-        assert_eq!(
-            check_clip_hotkey("Ctrl", None, true, |_| panic!("must not probe")),
-            HotkeyCheck::Free
-        );
+            });
+            probe(held).unwrap();
+            probe(requested).unwrap();
+        }
+        assert_eq!(probed, [requested]);
+        hotkey_probe(None, false, |_| panic!("must not probe"))(requested).unwrap();
+        let taken = hotkey_probe(None, true, |_| {
+            Err("Ctrl+F9 is already held by another application".into())
+        })(requested);
+        assert!(taken.unwrap_err().contains("another application"));
     }
 
     #[test]
@@ -991,6 +1280,179 @@ mod tests {
         assert!(
             hotkey_change_note("Ctrl+F9", None).contains("registered at the next start"),
             "nothing installed: the note says when it will be"
+        );
+    }
+
+    #[test]
+    fn optional_hotkeys_round_trip_rotate_and_clear_without_reclaiming_our_chords() {
+        let (dir, path) = settings_case();
+        std::fs::write(&path, "# keep this\n[encode]\nfps = 30\n").unwrap();
+        let start = SettingsUpdate {
+            toggle_recording_hotkey: Some(" shift + ctrl + t ".into()),
+            bookmark_hotkey: Some("alt+b".into()),
+            screenshot_hotkey: Some("f7".into()),
+            ..Default::default()
+        };
+        let mut probes = vec![];
+        let outcome = update_settings_with_probe(dir.path(), &path, &start, true, |key| {
+            probes.push(key.to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(probes, ["Ctrl+F8", "Ctrl+Shift+T", "Alt+B", "F7"]);
+        assert_eq!(
+            outcome.applied,
+            [
+                "hotkeys.toggle_recording",
+                "hotkeys.bookmark",
+                "hotkeys.screenshot"
+            ]
+        );
+        assert_eq!(outcome.settings.toggle_recording_hotkey, "Ctrl+Shift+T");
+        assert_eq!(outcome.settings.bookmark_hotkey, "Alt+B");
+        assert_eq!(outcome.settings.screenshot_hotkey, "F7");
+        assert!(
+            !outcome.restart_required,
+            "restarting a recording cannot apply global shortcuts"
+        );
+        let held = BackgroundConfig::load(&path).unwrap();
+        assert_eq!(held.clip_hotkey, crate::config::DEFAULT_CLIP_HOTKEY);
+        assert_eq!(
+            held.toggle_recording_hotkey.as_deref(),
+            Some("Ctrl+Shift+T")
+        );
+
+        let rotate = SettingsUpdate {
+            clip_hotkey: held.toggle_recording_hotkey.clone(),
+            toggle_recording_hotkey: held.bookmark_hotkey.clone(),
+            bookmark_hotkey: held.screenshot_hotkey.clone(),
+            screenshot_hotkey: Some(held.clip_hotkey.clone()),
+            ..Default::default()
+        };
+        update_settings_with_probe(
+            dir.path(),
+            &path,
+            &rotate,
+            false,
+            hotkey_probe(Some(&held), true, |_| panic!("all four chords are held")),
+        )
+        .unwrap();
+        let rotated = BackgroundConfig::load(&path).unwrap();
+        assert_eq!(rotated.clip_hotkey, "Ctrl+Shift+T");
+        assert_eq!(rotated.screenshot_hotkey.as_deref(), Some("Ctrl+F8"));
+        let clear = SettingsUpdate {
+            toggle_recording_hotkey: Some("".into()),
+            bookmark_hotkey: Some("  ".into()),
+            screenshot_hotkey: Some("".into()),
+            ..Default::default()
+        };
+        let (outcome, _) =
+            update_settings_and_prepare(dir.path(), &path, &clear, true, Some(&held)).unwrap();
+        assert!(outcome.hotkey.unwrap().contains("quit and reopen"));
+        let next = BackgroundConfig::load(&path).unwrap();
+        assert_eq!(next.clip_hotkey, rotated.clip_hotkey);
+        assert_eq!(next.toggle_recording_hotkey, None);
+        assert_eq!(next.bookmark_hotkey, None);
+        assert_eq!(next.screenshot_hotkey, None);
+        let saved = std::fs::read_to_string(path).unwrap();
+        assert!(saved.contains("# keep this") && saved.contains("fps = 30"));
+        assert!(
+            !saved.contains("bookmark")
+                && !saved.contains("screenshot")
+                && !saved.contains("toggle_recording")
+        );
+    }
+
+    #[test]
+    fn a_failed_install_holds_nothing_and_a_conflict_rolls_back_the_whole_edit() {
+        let (dir, path) = settings_case();
+        let before = "[hotkeys]\nclip='Ctrl+F8'\nbookmark='Alt+B'\nscreenshot='F7'\n";
+        std::fs::write(&path, before).unwrap();
+        let change = SettingsUpdate {
+            toggle_recording_hotkey: Some("Ctrl+T".into()),
+            fps: Some(30),
+            ..Default::default()
+        };
+        // A failed startup has no snapshot, even if a prefix of this set was free.
+        // The last (unchanged) binding can still block every shortcut on the next launch.
+        let mut probes = vec![];
+        let err = update_settings_with_probe(
+            dir.path(),
+            &path,
+            &change,
+            false,
+            hotkey_probe(None, true, |key| {
+                probes.push(key.to_string());
+                if key == Hotkey::parse("F7").unwrap() {
+                    return Err("F7 is held by another application".into());
+                }
+                Ok(())
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(
+            err.message.contains("hotkeys.screenshot")
+                && err.message.contains("another application")
+        );
+        assert_eq!(probes, ["Ctrl+F8", "Ctrl+T", "Alt+B", "F7"]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn an_invalid_or_duplicate_binding_rejects_the_final_set_before_any_probe() {
+        let (dir, path) = settings_case();
+        for (old, new) in [
+            ("Shift+Ctrl+T", "CTRL+shift+t"),
+            ("Alt+F9", "ctrl + F8"),
+            ("Ctrl", "Alt+B"),
+            ("Alt+F9", "Ctrl+K+F8"),
+            ("Alt+F9", "Ctrl+Ctrl+Q"),
+            ("Alt+F9", "X"),
+        ] {
+            let before = format!("[hotkeys]\nclip='Ctrl+F8'\ntoggle_recording='{old}'\n");
+            std::fs::write(&path, &before).unwrap();
+            let change = SettingsUpdate {
+                bookmark_hotkey: Some(new.into()),
+                fps: Some(30),
+                ..Default::default()
+            };
+            let err = update_settings_with_probe(dir.path(), &path, &change, false, |_| {
+                panic!("the complete set must be valid first")
+            })
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidInput);
+            assert!(err.message.contains("hotkeys."), "{}", err.message);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn concurrent_edits_cannot_assign_the_same_chord_to_two_actions() {
+        let (dir, path) = settings_case();
+        let save = |changes: SettingsUpdate| {
+            update_settings_with_probe(dir.path(), &path, &changes, false, |_| Ok(()))
+        };
+        let (left, right) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                save(SettingsUpdate {
+                    bookmark_hotkey: Some("ctrl+k".into()),
+                    ..Default::default()
+                })
+            });
+            let second = save(SettingsUpdate {
+                screenshot_hotkey: Some("Ctrl+K".into()),
+                ..Default::default()
+            });
+            (first.join().unwrap(), second)
+        });
+        assert_ne!(left.is_ok(), right.is_ok());
+        let error = left.err().or_else(|| right.err()).unwrap();
+        assert!(error.message.contains("both use Ctrl+K"));
+        let saved = BackgroundConfig::load(&path).unwrap();
+        assert_ne!(
+            saved.bookmark_hotkey.is_some(),
+            saved.screenshot_hotkey.is_some()
         );
     }
 
@@ -1247,6 +1709,7 @@ mod tests {
                 ..Default::default()
             },
             false,
+            None,
         )
         .unwrap_err();
 
@@ -1277,6 +1740,7 @@ mod tests {
                     ..Default::default()
                 },
                 false,
+                None,
             )
             .unwrap_err();
             assert_eq!(err.code, ErrorCode::InvalidInput);
@@ -1299,6 +1763,7 @@ mod tests {
                 ..Default::default()
             },
             false,
+            None,
         )
         .unwrap();
 
@@ -1321,6 +1786,7 @@ mod tests {
                 ..Default::default()
             },
             false,
+            None,
         )
         .unwrap();
 
@@ -1343,6 +1809,7 @@ mod tests {
                 ..Default::default()
             },
             false,
+            None,
         )
         .unwrap();
 

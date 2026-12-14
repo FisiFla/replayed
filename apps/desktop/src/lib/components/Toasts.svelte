@@ -6,7 +6,7 @@
 
 <script lang="ts">
   /**
-   * The error and notice banners, as a stack in the bottom-right corner. The classes and
+   * The error and notice banners, in their own space below the active view. The classes and
    * roles are the old banners' (`banner error` is a `role="alert"`, `banner notice` a
    * `role="status"`), so anything that found them before still does.
    */
@@ -100,15 +100,19 @@
 
 <style>
   .toasts {
-    position: fixed;
-    right: var(--s-4);
-    bottom: var(--s-4);
-    z-index: 50;
+    flex: none;
+    max-height: 28vh;
+    overflow-y: auto;
+    min-width: 0;
     display: flex;
     flex-direction: column;
     gap: var(--s-2);
-    width: min(420px, calc(100vw - 64px - 2 * var(--s-4)));
-    pointer-events: none;
+  }
+
+  .toasts:not(:empty) {
+    padding: var(--s-2) var(--s-4);
+    border-top: 1px solid var(--border);
+    background: var(--surface-1);
   }
 
   .banner {
@@ -119,8 +123,7 @@
     padding: var(--s-2) var(--s-3);
     background: var(--surface-3);
     border-radius: var(--r-md);
-    box-shadow: var(--shadow-pop);
-    pointer-events: auto;
+    flex: none;
   }
 
   .text {
@@ -136,7 +139,8 @@
 
   .banner button {
     flex: none;
+    min-height: 26px;
     padding: 2px 8px;
-    font-size: 11px;
+    font-size: 12px;
   }
 </style>

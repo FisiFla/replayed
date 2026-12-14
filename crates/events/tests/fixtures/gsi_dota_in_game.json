@@ -24,6 +24,7 @@
     "name": "TestPlayer",
     "activity": "playing",
     "kills": 4,
+    "kill_streak": 2,
     "deaths": 2,
     "assists": 6,
     "last_hits": 121,

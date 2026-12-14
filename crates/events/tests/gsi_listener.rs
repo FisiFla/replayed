@@ -185,7 +185,10 @@ fn a_post_with_the_configured_token_is_accepted_and_derives_the_expected_events(
     next["round"]["win_team"] = serde_json::json!("CT");
     let round_end = post(addr, "/gsi", &next.to_string());
     assert_eq!(status_of(&round_end), 200);
-    assert_eq!(kinds(&harness.drained()), vec![EventKind::RoundEnd]);
+    assert_eq!(
+        kinds(&harness.drained()),
+        vec![EventKind::RoundEnd, EventKind::RoundWon]
+    );
 
     next["round"]["phase"] = serde_json::json!("freezetime");
     next["map"]["round"] = serde_json::json!(6);

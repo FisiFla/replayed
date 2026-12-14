@@ -27,6 +27,16 @@ function event(offset_ms: number, kind: string): SessionEvent {
 }
 
 describe('the marker vocabulary', () => {
+  it('distinguishes official progress and match events on the timeline', () => {
+    for (const tag of ['headshot', 'round_won', 'round_lost', 'round_mvp', 'kill_streak',
+      'level_up', 'save', 'demolition', 'goal_assist', 'boss_kill', 'wipe']) {
+      expect(markerColor(tag), tag).not.toBe(NEUTRAL_MARKER_COLOR);
+      expect(markerLabel(tag)).not.toContain('_');
+    }
+    expect(markerLabel('round_mvp')).toBe('round MVP');
+    expect(markerLabel('kill_streak')).toBe('3-kill streak');
+  });
+
   it('labels League milestones and treats inherited property names as unknown', () => {
     for (const tag of ['double_kill', 'triple_kill', 'quadra_kill', 'penta_kill', 'multikill',
       'first_blood', 'ace', 'void_grub', 'first_turret']) {

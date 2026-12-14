@@ -15,9 +15,15 @@
    */
   import { formatBytes, percentOf } from '../time';
   import type { StorageStats } from '../types';
+  import { errorMessage, type MissingRecording, type TransferOperation } from '../ipc';
 
   interface Props {
     stats: StorageStats;
+    canTransfer?: boolean;
+    empty?: boolean;
+    onTransfer?: (operation: TransferOperation) => void;
+    onListMissing?: () => Promise<MissingRecording[]>;
+    onReconnect?: (item: MissingRecording) => Promise<boolean | undefined>;
     /** A command is in flight; the reconciliation controls are held while it is. */
     busy: boolean;
     /** The user confirmed: remove the index rows whose files are gone. */
@@ -26,7 +32,31 @@
     onOpenDataDir: () => void;
   }
 
-  let { stats, busy, onPruneMissing, onOpenDataDir }: Props = $props();
+  let { stats, busy, canTransfer, empty, onTransfer, onListMissing, onReconnect, onPruneMissing, onOpenDataDir }: Props = $props();
+
+  let loading = $state(false);
+  let missing = $state<MissingRecording[] | null>(null);
+  let index = $state(0);
+  let lookupError = $state<string | null>(null);
+  async function locate() {
+    if (!onListMissing || loading || busy) return;
+    loading = true;
+    lookupError = null;
+    try {
+      missing = await onListMissing();
+      index = 0;
+    } catch (e) {
+      lookupError = errorMessage(e);
+    } finally { loading = false; }
+  }
+
+  async function reconnect() {
+    const item = missing?.[index];
+    if (item && await onReconnect?.(item)) {
+      missing = null;
+      index = 0;
+    }
+  }
 
   /** The reconciliation is a two-step action, like a clip's delete. */
   let confirming = $state(false);
@@ -77,11 +107,8 @@
         <div class="wide">
           <dt>Missing files</dt>
           <dd>
-            {missingLabel} whose file is gone
-            <span class="muted">
-              — not counted or measured above; the rows stay in the index in case the file
-              comes back
-            </span>
+            {missingLabel}
+            <span class="muted"> · Missing files stay in the index and use no space in the totals above.</span>
           </dd>
         </div>
       {/if}
@@ -134,12 +161,38 @@
     {#if missingTotal > 0}
       <div class="reconcile">
         <p>
-          <strong>{missingTotal}</strong>
-          {missingTotal === 1 ? 'index entry points' : 'index entries point'} at {missingTotal === 1 ? 'a file' : 'files'}
-          that {missingTotal === 1 ? 'is' : 'are'} gone. Removing {missingTotal === 1 ? 'it' : 'them'} from the library
-          leaves the disk untouched — there is nothing there to delete.
+          <strong>{missingTotal} {missingTotal === 1 ? 'file is missing' : 'files are missing'}.</strong>
+          {#if onListMissing && onReconnect}
+            Locate a moved file to keep the original markers and favourites.
+            {#if !canTransfer}Stop recording or watching for games first.{/if}
+          {/if}
+          Removing the entries clears their library history and leaves files on disk alone.
         </p>
-        {#if confirming}
+        {#if lookupError}<p role="alert">{lookupError}</p>{/if}
+        {#if missing}
+          <div class="locate" data-region="locate">
+            {#if missing.length}
+              <label>
+                Missing recording
+                <select bind:value={index} disabled={busy}>
+                  {#each missing as item, i}
+                    <option value={i}>{item.name} · {item.kind} · {formatBytes(item.size_bytes)}</option>
+                  {/each}
+                </select>
+              </label>
+              <p class="muted">Choose the original file, even if you renamed it. Replayed copies it back to the library.
+                A matching size and format cannot prove it’s the same recording.</p>
+            {:else}
+              <p class="muted">No missing files can be reconnected here. Check that the original recording folders are available.</p>
+            {/if}
+            <div class="actions">
+              {#if missing.length}
+                <button class="primary" type="button" disabled={busy || !canTransfer} onclick={reconnect}>Choose original…</button>
+              {/if}
+              <button type="button" disabled={busy} onclick={() => (missing = null)}>Back</button>
+            </div>
+          </div>
+        {:else if confirming}
           <div class="actions">
             <button
               class="danger"
@@ -155,15 +208,20 @@
             <button type="button" onclick={() => (confirming = false)}>Cancel</button>
           </div>
           <p class="muted">
-            The index entries and their cached thumbnails go. If a directory is offline rather
-            than deleted, the removal is refused and nothing changes.
+            This removes all eligible missing entries and their cached thumbnails.
+            Check that your recording drives are connected before you confirm.
           </p>
         {:else}
           <div class="actions">
+            {#if onListMissing && onReconnect}
+              <button type="button" disabled={busy || loading || !canTransfer} onclick={locate}>
+                {loading ? 'Checking files…' : 'Locate missing files…'}
+              </button>
+            {/if}
             <button
               class="danger"
               type="button"
-              disabled={busy}
+              disabled={busy || loading}
               onclick={() => (confirming = true)}
             >
               Remove from the library…
@@ -178,9 +236,37 @@
       to.
     </p>
   </div>
+  {#if onTransfer}
+    <details class="backups" data-region="backups">
+      <summary>Back up or restore recordings</summary>
+      <p>Copy your recordings, screenshots, markers and library details to a new local folder.
+        Backups are unencrypted. They include Recently deleted items and game data such as player names.
+        Settings, edit projects and visual cues stay on this device.</p>
+      <p class="muted">
+        {#if !canTransfer}Stop recording, watching for games or importing before starting a transfer.
+        {:else if empty}Choose a trusted backup. Restored files use your current folders and cleanup limits.
+        {:else}Choose a folder outside the library. Restore is available in an empty library.{/if}
+      </p>
+      <div class="transfer-actions">
+        <button type="button" disabled={busy || !canTransfer || empty} onclick={() => onTransfer?.('backup')}>
+          Create backup…
+        </button>
+        <button type="button" disabled={busy || !canTransfer || !empty} onclick={() => onTransfer?.('restore')}>
+          Restore from folder…
+        </button>
+      </div>
+    </details>
+  {/if}
 </section>
 
 <style>
+  .backups { padding-top: var(--s-3); border-top: 1px solid var(--border); }
+  .locate, .locate label { display: grid; gap: var(--s-2); min-width: 0; }
+  .locate select { width: 100%; max-width: 100%; min-width: 0; }
+  .backups summary { font: var(--t-heading); cursor: pointer; }
+  .backups p { margin-top: var(--s-2); max-width: 74ch; }
+  .transfer-actions { display: flex; flex-wrap: wrap; gap: var(--s-2); margin-top: var(--s-3); }
+
   .storage {
     flex: none;
     gap: var(--s-4);
@@ -333,6 +419,7 @@
 
   .actions {
     display: flex;
+    flex-wrap: wrap;
     gap: var(--s-2);
   }
 

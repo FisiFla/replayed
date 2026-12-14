@@ -32,7 +32,7 @@ export interface SessionView {
   hasLength: boolean;
   sizeBytes: number;
   favourite: boolean;
-  /** Whether it is still recording — `ended_at_ms === null` on the wire. */
+  /** The index has no end time. Only live recorder status confirms active capture. */
   running: boolean;
   /** Whether a concatenated file exists to extract from. */
   hasFile: boolean;
@@ -105,7 +105,7 @@ export function extractionBlocker(
   session: Pick<SessionView, 'running' | 'mode' | 'hasFile'>,
 ): string | null {
   if (session.running) {
-    return 'This session is still recording, so there is no finished file to cut from. Stop it first.';
+    return 'This session has no recorded end time. If it is still recording, stop it before cutting a clip.';
   }
   if (!session.hasFile) {
     return (
@@ -125,8 +125,7 @@ export function canExtract(session: Parameters<typeof extractionBlocker>[0]): bo
 export function describeSession(session: SessionView): string {
   const parts = [formatDateTime(session.startedAtMs), sessionLengthLabel(session)];
   if (session.sizeBytes > 0) parts.push(formatBytes(session.sizeBytes));
-  if (session.running) parts.push('still recording');
-  else if (!session.hasLength) parts.push('length unknown');
+  if (session.running) parts.push('not finalized');
   return parts.join(' · ');
 }
 

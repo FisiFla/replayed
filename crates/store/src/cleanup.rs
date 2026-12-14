@@ -67,6 +67,8 @@ pub struct DeletionReasons {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlannedDeletion {
     pub id: i64,
+    /// Keep a replacement row with the same SQLite ID out of a stale plan.
+    pub created_at_ms: i64,
     pub size_bytes: u64,
     pub reasons: DeletionReasons,
 }
@@ -211,6 +213,7 @@ pub fn plan_cleanup(clips: &[Clip], policy: &CleanupPolicy, now_ms: i64) -> Clea
         .filter_map(|(clip, reasons)| {
             reasons.map(|reasons| PlannedDeletion {
                 id: clip.id,
+                created_at_ms: clip.created_at_ms,
                 size_bytes: clip.size_bytes,
                 reasons,
             })
@@ -309,7 +312,7 @@ pub fn execute_cleanup(
     // The planned bytes that are still in the library at the end: failed and protected deletions.
     let mut unreclaimed: u64 = 0;
     for entry in &plan.deletions {
-        match store.evict_clip(entry.id) {
+        match store.evict_clip(entry.id, entry.created_at_ms) {
             Ok(Eviction::Evicted(tombstone)) => {
                 // Committed before this line, together with the queued path.
                 outcome.deleted += 1;

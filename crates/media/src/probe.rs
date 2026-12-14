@@ -7,6 +7,23 @@ use serde::Deserialize;
 use std::path::Path;
 use std::time::Duration;
 
+// Restrict both probing and decoding to local recordings. A renamed playlist or
+// concat manifest must not turn a library id into access to another file or a URL.
+pub(crate) const CLIP_INPUT: [&str; 4] = [
+    "-protocol_whitelist",
+    "file",
+    "-format_whitelist",
+    "mov,matroska",
+];
+
+// Do not copy arbitrary author, location or comment fields into a probe
+// report. Keep only the stream layout, audio role labels and timing data.
+pub(crate) const PROBE_FIELDS: &str = concat!(
+    "stream=codec_type,codec_name,time_base,width,height,bit_rate,",
+    "sample_rate,channels,duration,start_time:",
+    "stream_tags=name,title,handler_name:format=duration,size"
+);
+
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,6 +205,7 @@ pub fn keyframes_before(bin: &FfmpegBinaries, path: &Path, starts_ms: &[u64]) ->
     cmd.args(["-v", "error", "-select_streams", "v:0", "-read_intervals"])
         .arg(intervals)
         .args(["-show_entries", "packet=pts_time,flags", "-of", "json"])
+        .args(CLIP_INPUT)
         .arg(path);
     let out = run_with_timeout(cmd, PROBE_TIMEOUT)?;
     if !out.status.success() {
@@ -235,7 +253,12 @@ pub fn fragment_audio_layout(bin: &FfmpegBinaries, header: &[u8]) -> Result<Audi
         "error",
         "-print_format",
         "json",
-        "-show_streams",
+        "-show_entries",
+        PROBE_FIELDS,
+        "-protocol_whitelist",
+        "pipe",
+        "-f",
+        "mov",
         "pipe:0",
     ]);
     let out = run_with_stdin(cmd, header.to_vec(), PROBE_TIMEOUT)?;
@@ -269,8 +292,16 @@ pub fn probe_layout(
     path: &Path,
 ) -> Result<std::result::Result<StreamLayout, String>> {
     let mut cmd = crate::sidecar_command(&bin.ffprobe);
-    cmd.args(["-v", "error", "-print_format", "json", "-show_streams"])
-        .arg(path);
+    cmd.args([
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_entries",
+        PROBE_FIELDS,
+    ])
+    .args(CLIP_INPUT)
+    .arg(path);
     let out = run_with_timeout(cmd, PROBE_TIMEOUT)?;
     if !out.status.success() {
         return Ok(Err(format!(
@@ -385,17 +416,46 @@ impl MediaInfo {
         })
     }
 
-    /// Run `ffprobe` against a file on disk.
+    /// Probe a local recording, an exported GIF or one still image.
     pub fn probe(bin: &FfmpegBinaries, path: &Path) -> Result<Self> {
+        // Auto-detection can select image2 even for a single JPEG. Force the
+        // one-file demuxer so a preview cannot open an image sequence.
+        let extension = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let format = match extension.to_ascii_lowercase().as_str() {
+            "jpg" | "jpeg" => "jpeg_pipe",
+            "png" => "png_pipe",
+            "gif" => "gif",
+            _ => return Self::probe_recording(bin, path),
+        };
+        let options = ["-protocol_whitelist", "file", "-f", format];
+        Self::from_ffprobe_json(&Self::probe_report(bin, path, &options)?)
+    }
+
+    /// Probe only a local MP4 or Matroska recording. Refuse playlists and manifests
+    /// that might refer to media outside the validated library path.
+    pub fn probe_recording(bin: &FfmpegBinaries, path: &Path) -> Result<Self> {
+        Self::from_ffprobe_json(&Self::probe_report(bin, path, &CLIP_INPUT)?)
+    }
+
+    /// The exporter also needs audio tags and chapters from the very same probe.
+    pub(crate) fn probe_report(
+        bin: &FfmpegBinaries,
+        path: &Path,
+        options: &[&str],
+    ) -> Result<String> {
         let mut cmd = crate::sidecar_command(&bin.ffprobe);
         cmd.args([
             "-v",
             "error",
             "-print_format",
             "json",
-            "-show_format",
-            "-show_streams",
+            "-show_entries",
+            PROBE_FIELDS,
         ])
+        .args(options)
         .arg(path);
         let out = run_with_timeout(cmd, PROBE_TIMEOUT)?;
         if !out.status.success() {
@@ -405,7 +465,7 @@ impl MediaInfo {
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
-        Self::from_ffprobe_json(&String::from_utf8_lossy(&out.stdout))
+        String::from_utf8(out.stdout).context("reading ffprobe JSON")
     }
 
     /// The A/V offset of this file: video end minus audio end, in ms.
@@ -647,6 +707,37 @@ mod tests {
             assert_eq!(layout.labelled_audio_layout(), None);
             layout.audio_layout().unwrap_err();
         }
+    }
+
+    #[test]
+    fn recording_reports_keep_track_labels_without_unrelated_file_metadata() {
+        let bins = FfmpegBinaries::discover(None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("labels.mp4");
+        let mut cmd = crate::sidecar_command(&bins.ffmpeg);
+        cmd.args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=d=0.25",
+            "-c:a",
+            "aac",
+            "-metadata:s:a:0",
+            "title=Game Audio",
+            "-metadata",
+            "comment=Private note",
+        ])
+        .arg(&path);
+        assert!(run_with_timeout(cmd, Duration::from_secs(30))
+            .unwrap()
+            .status
+            .success());
+        let report = MediaInfo::probe_report(&bins, &path, &CLIP_INPUT).unwrap();
+        assert!(report.contains("Game Audio"));
+        assert!(!report.contains("Private note"));
+        assert!(MediaInfo::from_ffprobe_json(&report).unwrap().size_bytes > 0);
     }
 
     #[test]

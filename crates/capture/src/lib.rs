@@ -120,46 +120,45 @@ pub enum PixelFormat {
     Bgra8,
 }
 
-/// A captured frame's pixels, still in GPU memory, on a platform that can hand them over.
-///
-/// Wrapped because the `windows` crate's COM interfaces implement neither `Clone`, `PartialEq`
-/// nor `Debug`, and [`Frame`] has all three; a bare `ID3D11Texture2D` field would strip them from
-/// every frame on every platform. The impls below spell out the interface's semantics:
-///
-/// * `Clone` is an `AddRef`, not a pixel copy. It keeps a texture alive after WGC's frame and
-///   its pool slot have been released.
-/// * `PartialEq` is identity (the same COM object), not "same contents".
-/// * `Debug` prints the pointer.
+/// One reference-counted owner per handover slot. Its references are the frame queue,
+/// any Rust clones, and the media buffer passed to the asynchronous hardware encoder.
+/// The texture itself never holds a reference back to this object.
+#[cfg(windows)]
+#[windows::core::implement(windows::Win32::System::Com::IAgileObject)]
+struct TextureOwner(windows::Win32::Graphics::Direct3D11::ID3D11Texture2D);
+
+#[cfg(windows)]
+impl windows::Win32::System::Com::IAgileObject_Impl for TextureOwner_Impl {}
+
+/// A captured frame's pixels, still in GPU memory. Cloning keeps the handover slot
+/// reserved without copying pixels. Equality compares the underlying texture's identity.
 ///
 /// Off Windows this type is uninhabited, so `Frame::texture` is always `None` there.
 #[cfg(windows)]
-pub struct GpuTexture(windows::Win32::Graphics::Direct3D11::ID3D11Texture2D);
+#[derive(Clone)]
+pub struct GpuTexture(windows::core::ComObject<TextureOwner>);
 
 #[cfg(windows)]
 impl GpuTexture {
     /// Wrap a texture the capture backend is handing over.
     pub fn new(texture: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D) -> Self {
-        Self(texture)
+        Self(windows::core::ComObject::new(TextureOwner(texture)))
     }
 
-    /// The texture itself, for the encoder that binds it to a media buffer.
+    /// Borrow the texture. Any asynchronous user must retain the owner for the entire read.
     pub fn as_raw(&self) -> &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D {
-        &self.0
+        &self.0.get().0
     }
-}
 
-#[cfg(windows)]
-impl Clone for GpuTexture {
-    /// `AddRef`, by way of a `QueryInterface` for the same interface (the `windows` crate's
-    /// interfaces are not `Clone`).
-    fn clone(&self) -> Self {
-        use windows::core::Interface;
+    /// Hold this on the media buffer until the transform releases the input.
+    pub fn owner(&self) -> windows::core::IUnknown {
+        self.0.to_interface()
+    }
 
-        Self(
-            self.0
-                .cast()
-                .expect("a texture's own interface cannot refuse to be AddRef'd"),
-        )
+    /// True only when this is the last reference to the handover slot. D3D itself
+    /// may keep unrelated references to the resource, so do not query its refcount.
+    pub fn is_exclusive(&mut self) -> bool {
+        self.0.get_mut().is_some()
     }
 }
 
@@ -168,7 +167,7 @@ impl PartialEq for GpuTexture {
     fn eq(&self, other: &Self) -> bool {
         use windows::core::Interface;
 
-        self.0.as_raw() == other.0.as_raw()
+        self.as_raw().as_raw() == other.as_raw().as_raw()
     }
 }
 
@@ -180,7 +179,9 @@ impl std::fmt::Debug for GpuTexture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use windows::core::Interface;
 
-        f.debug_tuple("GpuTexture").field(&self.0.as_raw()).finish()
+        f.debug_tuple("GpuTexture")
+            .field(&self.as_raw().as_raw())
+            .finish()
     }
 }
 
@@ -701,15 +702,20 @@ pub trait CaptureBackend: Send {
     fn next_frame(&mut self, timeout: Duration) -> anyhow::Result<Option<Frame>>;
     fn stop(&mut self) -> anyhow::Result<()>;
 
+    /// Frames closed inside [`Self::next_frame`] because all handover slots were busy.
+    /// Read and reset after every poll, including polls that returned no frame.
+    fn take_handover_drops(&mut self) -> u64 {
+        0
+    }
+
     /// Close any frames the backend has buffered without copying their pixels to CPU memory, and
     /// return how many were discarded. Lets the caller skip the readback for frames the pacer will
     /// not keep (at 3840x2160 BGRA that is a 33.2MB GPU copy plus a row-by-row CPU copy per frame).
     ///
     /// Implementations must do no allocation, no pixel copy and no blocking wait, must release what
     /// they close (an unclosed frame occupies a backend buffer and starves the next one), and must
-    /// bound their loop. Counting contract: a frame is either returned by
-    /// [`CaptureBackend::next_frame`] or counted here, so the caller's counters account for every
-    /// frame offered.
+    /// bound their loop. Frames offered by the source are returned by
+    /// [`CaptureBackend::next_frame`], counted here, or reported by [`Self::take_handover_drops`].
     ///
     /// The default suits a backend with no frame pool (nothing to discard); the stub overrides it to
     /// model a paced source and WGC to close the frames its pool holds.

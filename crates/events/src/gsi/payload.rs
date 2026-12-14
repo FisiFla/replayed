@@ -248,6 +248,7 @@ pub struct Map {
     pub game_state: String,
     /// Dota 2: the match clock in seconds.
     pub game_time: i64,
+    #[serde(alias = "matchid")]
     pub match_id: Option<String>,
     pub radiant_score: Option<u32>,
     pub dire_score: Option<u32>,
@@ -325,12 +326,14 @@ pub struct Player {
     pub steamid: Option<String>,
     pub name: Option<String>,
     pub team: Option<String>,
+    pub activity: Option<String>,
     pub state: PlayerState,
     pub match_stats: MatchStats,
     /// Dota 2 puts the scoreboard directly on the player block.
     pub kills: Option<u32>,
     pub deaths: Option<u32>,
     pub assists: Option<u32>,
+    pub kill_streak: Option<u32>,
     pub gold: Option<u32>,
     pub net_worth: Option<u32>,
 }
@@ -427,7 +430,9 @@ mod tests {
         assert_eq!(gsi.provider.appid, 570);
         assert_eq!(gsi.map.game_state, "DOTA_GAMERULES_STATE_GAME_IN_PROGRESS");
         assert_eq!(gsi.map.game_time, 1240);
+        assert_eq!(gsi.map.match_id.as_deref(), Some("7400123456"));
         let player = gsi.player.first().expect("a single player block");
+        assert_eq!(player.kill_streak, Some(2));
         assert_eq!(
             player.kills(),
             Some(4),

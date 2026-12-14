@@ -114,6 +114,20 @@ impl Tracker {
                 || !matches!(data.get("bReplay"), None | Some(Value::Bool(false))) => {}
             "GoalScored" if data["GoalSpeed"].is_number() && data["GoalTime"].is_number() => {
                 out.push(event(EventKind::Goal));
+                // Assister is only present on assisted goals. No account IDs or
+                // names are needed or retained for these match-wide markers.
+                let team = data["Scorer"]["TeamNum"].as_u64();
+                if matches!(team, Some(0 | 1)) && data["Assister"]["TeamNum"].as_u64() == team {
+                    out.push(event(EventKind::GoalAssist));
+                }
+            }
+            // EventName is the stable asset name. Type is localised display text.
+            "StatfeedEvent" if matches!(data["MainTarget"]["TeamNum"].as_u64(), Some(0 | 1)) => {
+                match data["EventName"].as_str() {
+                    Some("Save") => out.push(event(EventKind::Save)),
+                    Some("Demolish") => out.push(event(EventKind::Demolition)),
+                    _ => {}
+                }
             }
             "CrossbarHit" if data["BallSpeed"].is_number() && data["ImpactForce"].is_number() => {
                 out.push(event(EventKind::CrossbarHit));
@@ -160,7 +174,7 @@ impl Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use EventKind::{CrossbarHit, GameEnd, GameStart, Goal};
+    use EventKind::{CrossbarHit, Demolition, GameEnd, GameStart, Goal, GoalAssist, Save};
 
     fn tick(guid: &str, replay: bool, winner: bool) -> Value {
         json!({"Event":"UpdateState","Data":{
@@ -199,12 +213,43 @@ mod tests {
             [
                 ("MatchInitialized", GameStart),
                 ("CrossbarHit", CrossbarHit),
+                ("StatfeedEvent", Save),
+                ("StatfeedEvent", Demolition),
                 ("GoalScored", Goal),
+                ("GoalScored", GoalAssist),
                 ("GoalScored", Goal),
                 ("MatchEnded", GameEnd),
             ]
         );
         assert!(tracker.interrupt().is_none());
+    }
+
+    #[test]
+    fn statfeed_requires_a_live_matching_game_a_known_asset_and_a_real_team() {
+        let mut tracker = Tracker::default();
+        let packet = |guid: &str, name: &str, team: u8| {
+            json!({"Event":"StatfeedEvent","Data":{
+                "MatchGuid":guid, "EventName":name, "Type":"Save", "MainTarget":{"TeamNum":team}
+            }})
+        };
+        let save = packet("A", "Save", 1);
+        assert!(tracker.observe(&save).is_empty());
+        tracker.observe(&tick("A", false, false));
+        for invalid in [
+            packet("B", "Save", 0),
+            packet("A", "Other", 0),
+            packet("A", "Demolish", 2),
+        ] {
+            assert!(tracker.observe(&invalid).is_empty());
+        }
+        let goal = json!({"Event":"GoalScored","Data":{
+            "MatchGuid":"A", "GoalSpeed":999, "GoalTime":1, "Scorer":{"TeamNum":1},
+            "Assister":{"TeamNum":0}
+        }});
+        assert_eq!(tracker.observe(&goal), [event(Goal)]);
+        assert_eq!(tracker.observe(&save), [event(Save)]);
+        tracker.observe(&json!({"Event":"ReplayCreated","Data":{"MatchGuid":"A"}}));
+        assert!(tracker.observe(&save).is_empty());
     }
 
     #[test]

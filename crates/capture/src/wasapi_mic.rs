@@ -86,6 +86,47 @@ pub const MICROPHONE_FORMAT: AudioFormat = AudioFormat {
 /// and a plausible voice level.
 const DEFAULT_AMPLITUDE: i16 = 8_000;
 
+/// Centre a microphone connected to just one side of a stereo input.
+/// Preserve the stereo format and timestamps expected by the encoder.
+pub fn force_mono(microphone: Box<dyn AudioBackend>) -> Box<dyn AudioBackend> {
+    Box::new(MonoMicrophone(microphone))
+}
+
+struct MonoMicrophone(Box<dyn AudioBackend>);
+
+impl AudioBackend for MonoMicrophone {
+    fn start(&mut self) -> anyhow::Result<()> {
+        self.0.start()
+    }
+
+    fn next_buffer(&mut self, timeout: Duration) -> anyhow::Result<Option<AudioBuffer>> {
+        let Some(mut block) = self.0.next_buffer(timeout)? else {
+            return Ok(None);
+        };
+        centre_channels(&mut block)?;
+        Ok(Some(block))
+    }
+
+    fn stop(&mut self) -> anyhow::Result<()> {
+        self.0.stop()
+    }
+}
+
+fn centre_channels(block: &mut AudioBuffer) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        block.format == MICROPHONE_FORMAT && block.frames.checked_mul(4) == Some(block.data.len()),
+        "Force mono requires complete 48 kHz stereo microphone frames."
+    );
+    for frame in block.data.as_chunks_mut::<4>().0 {
+        let [l0, l1, r0, r1] = *frame;
+        let left = i16::from_le_bytes([l0, l1]);
+        let right = i16::from_le_bytes([r0, r1]);
+        let [lo, hi] = left.midpoint(right).to_le_bytes();
+        *frame = [lo, hi, lo, hi];
+    }
+    Ok(())
+}
+
 /// The platform microphone backend, or a clear error on a platform without one.
 ///
 /// `device` is a WASAPI endpoint id (see [`crate::audio_devices`]); empty means the default
@@ -684,7 +725,7 @@ mod wasapi_impl {
                  Sound > Input",
             )?
         } else {
-            crate::audio_devices::windows_impl::device_by_id(&enumerator, wanted)?
+            crate::audio_devices::windows_impl::device_by_id(&enumerator, wanted, eCapture)?
         };
         // Which device it turned out to be: the log names it, because a machine with several
         // input devices cannot be told which one was captured without it. The id is for the
@@ -1005,6 +1046,53 @@ mod tests {
 
     fn mic(block_ms: u64) -> StubMicrophone {
         StubMicrophone::new(AudioFormat::default(), block_ms)
+    }
+
+    #[test]
+    fn force_mono_centres_either_side_without_clipping_or_changing_the_clock() {
+        let frames = [
+            (12_000, 0, 6_000),
+            (0, -8_000, -4_000),
+            (3_000, -3_000, 0),
+            (i16::MIN, i16::MIN, i16::MIN),
+            (i16::MAX, i16::MAX, i16::MAX),
+            (i16::MIN, i16::MAX, 0),
+            (0, 0, 0),
+        ];
+        let mut block = AudioBuffer {
+            data: frames
+                .iter()
+                .flat_map(|&(l, r, _)| [l, r])
+                .flat_map(i16::to_le_bytes)
+                .collect(),
+            frames: frames.len(),
+            pts: Duration::from_secs(8),
+            format: MICROPHONE_FORMAT,
+        };
+        centre_channels(&mut block).unwrap();
+        let expected: Vec<_> = frames
+            .iter()
+            .flat_map(|&(_, _, mono)| [mono, mono])
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        assert_eq!(block.data, expected);
+        assert_eq!(block.frames, frames.len());
+        assert_eq!(block.pts, Duration::from_secs(8));
+        assert_eq!(block.format, MICROPHONE_FORMAT);
+    }
+
+    #[test]
+    fn force_mono_refuses_incomplete_or_incompatible_frames_before_mixing() {
+        let mut block = mic(10).drain_for(Duration::from_millis(10)).remove(0);
+        block.format.channels = 1;
+        assert!(centre_channels(&mut block).is_err());
+        block.format = MICROPHONE_FORMAT;
+        block.data.pop();
+        let partial = block.clone();
+        assert!(centre_channels(&mut block).is_err());
+        assert_eq!(block, partial);
+        block.frames = usize::MAX;
+        assert!(centre_channels(&mut block).is_err());
     }
 
     #[test]

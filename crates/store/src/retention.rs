@@ -108,6 +108,8 @@ impl Subject {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetentionDeletion {
     pub subject: Subject,
+    /// The clip creation time or session start from the planned row.
+    pub row_timestamp_ms: i64,
     pub size_bytes: u64,
     pub reasons: DeletionReasons,
 }
@@ -231,6 +233,7 @@ pub fn plan_retention(
             .iter()
             .map(|d| RetentionDeletion {
                 subject: Subject::Clip(d.id),
+                row_timestamp_ms: d.created_at_ms,
                 size_bytes: d.size_bytes,
                 reasons: d.reasons,
             })
@@ -335,6 +338,7 @@ fn plan_sessions(sessions: &[Session], rules: &RetentionRules, now_ms: i64) -> C
         .filter_map(|(session, reasons)| {
             reasons.map(|reasons| RetentionDeletion {
                 subject: Subject::Session(session.id),
+                row_timestamp_ms: session.started_at_ms,
                 size_bytes: bytes(session),
                 reasons,
             })
@@ -490,7 +494,7 @@ pub fn execute_retention(
             outcome.clips.failed += 1;
             continue;
         };
-        match store.evict_clip(id) {
+        match store.evict_clip(id, entry.row_timestamp_ms) {
             Ok(Eviction::Evicted(tombstone)) => {
                 // Committed before this line, together with the queued path.
                 outcome.clips.deleted += 1;
@@ -532,7 +536,7 @@ pub fn execute_retention(
             outcome.sessions.failed += 1;
             continue;
         };
-        match store.evict_session(id) {
+        match store.evict_session(id, entry.row_timestamp_ms) {
             Ok(Eviction::Evicted(tombstones)) => {
                 // Committed before this line, together with the queued paths.
                 outcome.sessions.deleted += 1;
@@ -849,6 +853,7 @@ mod tests {
             plan.clips.deletions[0],
             RetentionDeletion {
                 subject: Subject::Clip(1),
+                row_timestamp_ms: now - 40 * DAY,
                 size_bytes: 100,
                 reasons: DeletionReasons {
                     too_old: true,
@@ -1128,6 +1133,55 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_plan_cannot_evict_a_reused_clip_or_session_id() {
+        let store = store();
+        let insert = |path: &str, start| {
+            let clip = store
+                .insert_clip(&crate::NewClip {
+                    path: path.into(),
+                    started_at_ms: 0,
+                    duration_ms: 1_000,
+                    size_bytes: 10,
+                    codec: "h264".into(),
+                })
+                .unwrap();
+            let session = store
+                .start_session(None, SESSION_MODE_BUFFER, start, "/scratch", 0)
+                .unwrap();
+            store
+                .end_session(session, start + 1_000, None, 10, 1_000)
+                .unwrap();
+            (clip, session)
+        };
+        let original = insert("/clips/first.mp4", 1);
+        store
+            .conn
+            .execute("UPDATE clips SET created_at=1", [])
+            .unwrap();
+        let clips = store.list_clips().unwrap();
+        let sessions = store.list_sessions().unwrap();
+        let now = 400 * DAY;
+        let rules = generous_aged();
+        let plan = plan_retention(&clips, &sessions, &policy(rules, rules), now);
+        let cleanup = plan_cleanup(&clips, &clip_rules(rules), now);
+        assert_eq!(plan.clips.deletions.len(), 1);
+        assert_eq!(plan.sessions.deletions.len(), 1);
+        store.delete_clip_returning_path(original.0).unwrap();
+        store.delete_session_returning_paths(original.1).unwrap();
+        assert_eq!(insert("/clips/replacement.mp4", now), original);
+
+        let pass = execute_retention(&store, &plan, &roots()).unwrap();
+        let flat = crate::cleanup::execute_cleanup(&store, &cleanup, &roots()).unwrap();
+        assert_eq!(
+            (pass.clips.deleted, pass.sessions.deleted, flat.deleted),
+            (0, 0, 0)
+        );
+        assert!(store.get_clip(original.0).unwrap().is_some());
+        assert!(store.get_session(original.1).unwrap().is_some());
+        assert!(store.pending_deletes().unwrap().is_empty());
+    }
+
+    #[test]
     fn the_executor_skips_a_plan_entry_that_is_the_wrong_class() {
         // Defensive: `plan_retention` cannot produce this, but an executor that trusted it would delete a session when asked about a clip.
         let store = store();
@@ -1142,6 +1196,7 @@ mod tests {
             clips: ClassPlan {
                 deletions: vec![RetentionDeletion {
                     subject: Subject::Session(session_id),
+                    row_timestamp_ms: 0,
                     size_bytes: 0,
                     reasons: DeletionReasons {
                         too_old: true,
@@ -1188,6 +1243,7 @@ mod tests {
             sessions: ClassPlan {
                 deletions: vec![RetentionDeletion {
                     subject: Subject::Session(running_id),
+                    row_timestamp_ms: 1_000,
                     size_bytes: 0,
                     reasons: DeletionReasons {
                         too_old: true,
@@ -1230,6 +1286,7 @@ mod tests {
             sessions: ClassPlan {
                 deletions: vec![RetentionDeletion {
                     subject: Subject::Session(id),
+                    row_timestamp_ms: 0,
                     size_bytes: 0,
                     reasons: DeletionReasons {
                         too_old: true,

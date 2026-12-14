@@ -20,6 +20,9 @@ Tick every box on the release candidate and attach the filled copy to the GitHub
 - [ ] Decline while armed and while recording. Verify recording continues. Accept, verify the session is playable and the watcher stops. Start a new recording during download and confirm installation waits for fresh consent.
 - [ ] Record video only, game audio, and game plus microphone. Confirm the mix is audible in clips from both the buffer and full sessions. Check the original tracks and the exported file.
 - [ ] Check NVENC, Quick Sync and AMF where available, including 4K60, resizing, device loss, post-roll, a quiet idle screen and A/V start skew within 150 ms. Preserve unavailable results as pending.
+- [ ] Compare an idle GPU and a busy GPU with generated frames. Record power,
+  frame rate and losses at both the handover and encoder. Verify the dashboard
+  warns on real drops and skips surplus frames without a warning.
 - [ ] On a disposable library, interrupt session capture, restart, recover, and run retention with foreign files and junctions present. Confirm unrelated files survive.
 - [ ] Quit from the tray while recording: the last segment is finalised and the clip or session plays (the exit flush has not been checked on a real desktop)
 - [ ] Log in with *Start with Windows* on: replayed starts in the tray, window hidden (`--background`), hotkey active
@@ -45,6 +48,10 @@ requires a separate authorized setup.
 - [ ] On the authorized setup, verify the Rocket League TCP feed, stats settings, owner
   lookup, goal replay suppression, interrupted connection and reconnect. Verify that a
   listener owned by another process is refused.
+- [ ] With the player's consent, test a Retail v22 combat log in the selected Logs folder.
+  Verify one boss kill and one failed encounter, the last highlight at match end,
+  startup mid-attempt, interruption and log rotation. Confirm no game settings change,
+  no character names enter markers and disconnecting stops the reader.
 - [ ] Choose a short event inside another's long post-roll. Check both clip openings and
   chapters. Exercise a burst of simultaneous milestones and the missed-highlight notice.
 - [ ] Use distinct sounds for the game, selected app and unrelated desktop source. Test
@@ -53,11 +60,38 @@ requires a separate authorized setup.
   original track, saved mix, session, recovered session, reel and export.
 - [ ] In WebView2, scrub a long recording, build a reel and edit repeated cuts out of
   order. Verify chapter positions and inspect packets around the keyframe lead-in.
-  Verify H.264 and HEVC with the shipped media binaries. Check Original, Discord,
+  Verify H.264 and HEVC with the shipped media binaries. Check Original, Compact MP4,
   Vertical and GIF. Confirm muted sources are absent and no hidden audio tracks remain.
 - [ ] Exercise collections, move to Recently deleted, restart, restore, then permanently
   delete a disposable clip. Confirm favourites survive a cleanup preview and that other
   items in Recently deleted remain subject to normal cleanup.
+
+- [ ] Use a disposable library for an MP4 import and a local backup. Cancel during
+  decoding and copying. Quit while copying. Verify the source is unchanged, restore
+  into an empty library and compare the files, markers, tags and Recently deleted.
+  A modified copy must fail verification. Check that updates wait for transfers.
+- [ ] Save a setting backup and inspect the JSON for just the portable fields.
+  Preview without applying, then apply each group separately on a disposable
+  profile. Check that hotkeys take effect after restart, a manual bitrate stays
+  local and replacing profiles never turns on recording.
+- [ ] Move a test clip, session and screenshot out of the library, then reconnect
+  them in Storage. Verify markers, favourites, project references and playback.
+  Check cancellation, an invalid file, a changed row and a new file appearing
+  at the destination during transfer. Existing bytes must survive each case.
+- [ ] On an approved system, verify the indicator and webcam windows on two displays
+  at different scales. Deny camera permission and confirm capture continues. Check
+  that camera access ends at Stop, including when hidden in the tray. Check what
+  appears in monitor and window recordings separately. Verify a new session
+  waits for the old camera window to close and starts without camera access.
+- [ ] Verify all four shortcuts physically, including a conflict and a disabled
+  shortcut. Test the separate watcher-on-launch switch with the tray available and
+  unavailable. Confirm screen recording starts without microphone or game audio.
+- [ ] Test automatic clips alongside Full match and Full session. Train visual cues
+  on a finished recording, interrupt a review with a new recording and verify that
+  it resumes without duplicate markers or reels. Compare results with actual play.
+- [ ] Reopen a named project after restart. Check source protection, history,
+  replacement of deleted media, inset audio exclusion, 0.5× and 2× playback, GIF
+  colours and memory use, and chapter positions in a speed-adjusted export.
 
 ## Housekeeping
 - [ ] CHANGELOG has a `## [X.Y.Z]` section, and the version agrees in all six places (`python3 -I scripts/check-release-version.py --tag vX.Y.Z`)

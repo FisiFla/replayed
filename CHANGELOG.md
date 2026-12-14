@@ -8,6 +8,37 @@ what has and has not been *verified* on real hardware, read
 
 ## [Unreleased]
 
+- Added a one-off screen recorder, game-only audio that stays silent without a
+  matching process, opt-in mono microphone audio, a camera overlay, second-screen
+  dashboards and separate clip and event notifications. Configure four global
+  shortcuts and optionally arm the game watcher when the app opens.
+- Added session playback and marker navigation, activity summaries, offline Dota
+  statistics and visual cue matching on saved video. Full match and Full session
+  can also save selected highlights. Added CS2, Dota 2 and Rocket League event types.
+- Added optional World of Warcraft Retail boss events from a local combat log,
+  game profile shortcuts and controls on a second-screen dashboard. The last highlight
+  can now be saved even if the same event ends a full match.
+- Added local MP4 import, backup and restore, named edit projects, split and history
+  controls, source protection and export effects including speed, framing, fades,
+  colour and a muted picture-in-picture video. Projects support cut and master volume,
+  portrait, landscape or square rendering, and individual fit or crop choices for
+  mixed source formats. GIF exports now bound palette memory.
+- Added local backup and selective restore of video presets, hotkeys and game
+  profiles. Device and folder selections stay on each PC. The encoder panel now
+  reflects changes to a saved quality preset and preserves unsaved bitrate edits.
+- Added **Locate missing files** for moved clips, screenshots and finished
+  sessions. Reconnecting copies the selected original into a missing location
+  and preserves library details. Edits and deletions reject stale entries if
+  the database has reused an ID. Trim, combine, export, screenshot and session
+  extraction commands publish a finished file without overwriting existing files.
+- Preserved the opening audio in rendered projects and delayed audio during speed
+  changes. Each cut now has its own decoder to keep muted audio from bleeding
+  across a join.
+- Fixed concurrent hardware encoder discovery, GPU frame reuse and video pacing
+  under load. Short stalls can use temporary textures within the available GPU
+  memory budget. Live frame loss includes GPU handover failures, and recording
+  waits for a previous camera window to close. Updated rustix to 1.1.6 in both lockfiles.
+
 - Added per-game manual clips, selected highlights, full match and full session modes.
   Highlight rules set lead and tail times independently. A later event can trigger its
   own clip during post-roll. The recorder reports missed highlights.

@@ -3,9 +3,10 @@
 
 use replayed_media::edit;
 use replayed_media::export::{
-    clip_audio_layout, export_with_audio, ClipAudioLayout, ExportAudioMix, ExportPreset,
+    clip_audio_layout, export_with_audio, export_with_edits, ClipAudioLayout, Corner,
+    ExportAudioMix, ExportOptions, ExportPreset, ExportVideoEdits, Look, PictureInPicture,
 };
-use replayed_media::{stream_layout, AudioLayout, FfmpegBinaries};
+use replayed_media::{stream_layout, AudioLayout, FfmpegBinaries, MediaInfo};
 use std::path::Path;
 use std::process::Command;
 
@@ -63,12 +64,20 @@ fn levels(bin: &FfmpegBinaries, src: &Path) -> [f64; 2] {
 }
 
 fn tone_levels<const N: usize>(bin: &FfmpegBinaries, src: &Path, hz: [f64; N]) -> [f64; N] {
+    tone_levels_at(bin, src, hz, "0.25")
+}
+
+fn tone_levels_at<const N: usize>(
+    bin: &FfmpegBinaries,
+    src: &Path,
+    hz: [f64; N],
+    from: &str,
+) -> [f64; N] {
     let out = Command::new(&bin.ffmpeg)
         .args(["-v", "error", "-i"])
         .arg(src)
         .args([
-            "-map", "0:a:0", "-ss", "0.25", "-t", "1", "-ar", "48000", "-ac", "1", "-f", "f32le",
-            "-",
+            "-map", "0:a:0", "-ss", from, "-t", "1", "-ar", "48000", "-ac", "1", "-f", "f32le", "-",
         ])
         .output()
         .unwrap();
@@ -335,5 +344,396 @@ fn application_volume_and_mutes_are_isolated_after_the_clip_mix_is_added() {
                 }
             }
         }
+    }
+}
+
+fn coloured_clip(bin: &FfmpegBinaries, path: &Path) {
+    // Red on the left, blue on the right, with a different tone from either original track.
+    let output = Command::new(&bin.ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=320x180:r=30:d=1,drawbox=x=160:y=0:w=160:h=180:color=blue:t=fill",
+        ])
+        .args(["-f", "lavfi", "-i", "sine=f=880:r=48000:d=1"])
+        .args(["-c:v", "mpeg4", "-c:a", "aac"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+// The sampled area is inside a top-left inset and clear of the 3% margin.
+fn pixel(bin: &FfmpegBinaries, path: &Path, time: &str) -> [u8; 3] {
+    let output = Command::new(&bin.ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-ss",
+            time,
+            "-frames:v",
+            "1",
+            "-vf",
+            "crop=4:4:24:20,scale=1:1",
+            "-pix_fmt",
+            "rgb24",
+            "-f",
+            "rawvideo",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout.try_into().unwrap()
+}
+
+fn chapter_marks(bin: &FfmpegBinaries, path: &Path) -> Vec<(u64, String)> {
+    let output = Command::new(&bin.ffprobe)
+        .args(["-v", "error", "-of", "json", "-show_chapters"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    json["chapters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|chapter| {
+            (
+                (chapter["start_time"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<f64>()
+                    .unwrap()
+                    * 1000.0)
+                    .round() as u64,
+                chapter["tags"]["title"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn speed_retimes_a_delayed_audio_start_and_preserves_sync_and_pitch() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = media_tools();
+    let src = dir.path().join("late.mp4");
+    // Both streams end together. The AAC encoder's first packet precedes the
+    // requested start by one frame, so use the measured offset below.
+    let result = Command::new(&bin.ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x180:r=30:d=3",
+        ])
+        .args([
+            "-itsoffset",
+            "0.245",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=440:r=48000:d=2.755",
+        ])
+        .args(["-c:v", "mpeg4", "-c:a", "aac"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let source = MediaInfo::probe_recording(&bin, &src).unwrap();
+    let offset = source.av_drift().unwrap().audio_start_ms.unwrap();
+    assert!((190..=250).contains(&offset), "{source:?}");
+    for speed in [50, 100, 200] {
+        let dst = dir.path().join(format!("speed-{speed}.mp4"));
+        export_with_edits(
+            &bin,
+            &src,
+            &dst,
+            ExportOptions {
+                preset: ExportPreset::Original,
+                duration_ms: source.duration_ms,
+                audio: None,
+                video: ExportVideoEdits {
+                    speed,
+                    ..Default::default()
+                },
+                overlay: None,
+            },
+        )
+        .unwrap();
+        let info = MediaInfo::probe_recording(&bin, &dst).unwrap();
+        let drift = info.av_drift().unwrap();
+        let expected = offset * 100 / i64::from(speed);
+        assert!(
+            drift.audio_start_ms.unwrap().abs_diff(expected) <= 45,
+            "{speed}% {drift:?}"
+        );
+        assert!(drift.delta_ms.unsigned_abs() <= 120, "{speed}% {drift:?}");
+        assert!(
+            info.duration_ms.abs_diff(300_000 / u64::from(speed)) <= 120,
+            "{speed}% {info:?}"
+        );
+        let [pitch] = tone_levels_at(
+            &bin,
+            &dst,
+            [440.0],
+            if speed == 50 { "0.60" } else { "0.25" },
+        );
+        assert!(pitch > 0.06, "{speed}% lost the original tone ({pitch})");
+    }
+}
+
+#[test]
+fn speed_scales_only_main_chapters_even_with_an_inset() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = media_tools();
+    let src = dir.path().join("source.mp4");
+    let inset = dir.path().join("inset.mp4");
+    recording(&bin, &src);
+    coloured_clip(&bin, &inset);
+    edit::add_chapters(
+        &bin,
+        &inset,
+        &[edit::Chapter {
+            start_ms: 0,
+            title: "Hidden title".into(),
+        }],
+        1_000,
+    )
+    .unwrap();
+    let title = "Part #2 = [CHAPTER]; goal";
+    for (speed, offset) in [(100, None), (50, Some(1_500)), (200, Some(375))] {
+        let dst = dir.path().join(format!("chapters-{speed}.mp4"));
+        if speed == 50 {
+            edit::add_chapters(
+                &bin,
+                &src,
+                &[edit::Chapter {
+                    start_ms: 750,
+                    title: title.into(),
+                }],
+                2_000,
+            )
+            .unwrap();
+        }
+        let video = ExportVideoEdits {
+            speed,
+            overlay: (speed != 200).then_some(PictureInPicture {
+                clip_id: 7,
+                created_at_ms: 123,
+                width: 25,
+                corner: Corner::TopRight,
+            }),
+            ..Default::default()
+        };
+        export_with_edits(
+            &bin,
+            &src,
+            &dst,
+            ExportOptions {
+                preset: ExportPreset::Original,
+                duration_ms: 2_000,
+                audio: None,
+                video,
+                overlay: (speed != 200).then_some(inset.as_path()),
+            },
+        )
+        .unwrap();
+        let actual = chapter_marks(&bin, &dst);
+        let expected = offset
+            .map(|ms| vec![(0, "Start".into()), (ms, title.into())])
+            .unwrap_or_default();
+        assert_eq!(actual, expected, "speed {speed}");
+    }
+}
+
+#[test]
+fn picture_in_picture_and_fades_follow_speed_without_copying_hidden_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = media_tools();
+    let src = dir.path().join("source.mp4");
+    let inset = dir.path().join("small.mp4");
+    recording(&bin, &src);
+    coloured_clip(&bin, &inset);
+    let before = std::fs::read(&src).unwrap();
+
+    for preset in [
+        ExportPreset::Original,
+        ExportPreset::Discord,
+        ExportPreset::Gif,
+    ] {
+        let dst = dir
+            .path()
+            .join(format!("edited-{preset:?}.{}", preset.extension()));
+        let video = ExportVideoEdits {
+            zoom: 150,
+            pan_y: 35,
+            speed: 50,
+            fade_ms: 200,
+            look: Look::Mono,
+            overlay: Some(PictureInPicture {
+                clip_id: 7,
+                created_at_ms: 123,
+                width: 30,
+                corner: Corner::TopLeft,
+            }),
+            ..Default::default()
+        };
+        let audio = (preset != ExportPreset::Gif).then_some(ExportAudioMix {
+            game: 100,
+            mic: if preset == ExportPreset::Original {
+                0
+            } else {
+                50
+            },
+            application: None,
+        });
+        export_with_edits(
+            &bin,
+            &src,
+            &dst,
+            ExportOptions {
+                preset,
+                duration_ms: 2_000,
+                audio,
+                video,
+                overlay: Some(&inset),
+            },
+        )
+        .unwrap();
+        let info = MediaInfo::probe(&bin, &dst).unwrap();
+        assert!(info.duration_ms.abs_diff(4_000) <= 135, "{info:?}");
+        let shape = info.video.as_ref().unwrap();
+        assert_eq!(
+            (shape.width, shape.height),
+            if preset == ExportPreset::Gif {
+                (480, 270)
+            } else {
+                (320, 180)
+            }
+        );
+        if preset == ExportPreset::Gif {
+            assert!(info.audio.is_none());
+        } else {
+            assert!(info.av_drift().unwrap().delta_ms.abs() < 130, "{info:?}");
+            assert_eq!(stream_layout(&bin, &dst).unwrap().audio_count(), 1);
+            let [game, camera, voice] = tone_levels(&bin, &dst, [440.0, 880.0, 1760.0]);
+            assert!(
+                game > 0.02 && camera < 0.002,
+                "game {game}, camera {camera}"
+            );
+            if preset == ExportPreset::Original {
+                assert!(voice < 0.002, "voice {voice}");
+            } else {
+                assert!(voice > 0.01, "voice {voice}");
+            }
+        }
+        let black = pixel(&bin, &dst, "0");
+        assert!(black.iter().all(|c| *c < 18), "{preset:?}: {black:?}");
+        let red = pixel(&bin, &dst, "0.5");
+        assert!(
+            red[0] > 170 && red[1] < 40 && red[2] < 40,
+            "{preset:?}: {red:?}"
+        );
+        let mono = pixel(&bin, &dst, "2.5");
+        assert!(
+            mono[0].abs_diff(mono[1]) < 12 && mono[1].abs_diff(mono[2]) < 12,
+            "the inset should have ended, {preset:?}: {mono:?}"
+        );
+    }
+    assert_eq!(std::fs::read(src).unwrap(), before);
+}
+
+#[test]
+fn vertical_reframing_selects_the_requested_edge_and_keeps_fast_audio_in_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = media_tools();
+    let src = dir.path().join("two colours.mp4");
+    coloured_clip(&bin, &src);
+    for pan_x in [0, 100] {
+        let dst = dir.path().join(format!("vertical-{pan_x}.mp4"));
+        let video = ExportVideoEdits {
+            pan_x,
+            speed: 200,
+            look: Look::Vivid,
+            ..Default::default()
+        };
+        export_with_edits(
+            &bin,
+            &src,
+            &dst,
+            ExportOptions {
+                preset: ExportPreset::Vertical,
+                duration_ms: 1_000,
+                audio: None,
+                video,
+                overlay: None,
+            },
+        )
+        .unwrap();
+        let info = MediaInfo::probe(&bin, &dst).unwrap();
+        assert!(info.duration_ms.abs_diff(500) < 100, "{info:?}");
+        assert!(info.av_drift().unwrap().delta_ms.abs() < 100, "{info:?}");
+        let sample = pixel(&bin, &dst, "0.25");
+        assert!(
+            sample[if pan_x == 0 { 0 } else { 2 }] > 190,
+            "{pan_x}: {sample:?}"
+        );
+    }
+}
+
+#[test]
+fn a_manifest_cannot_supply_a_movie_or_an_inset() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = media_tools();
+    let src = dir.path().join("footage.mp4");
+    let dst = dir.path().join("result.mp4");
+    let list = dir.path().join("manifest.mp4");
+    recording(&bin, &src);
+    std::fs::write(&list, b"ffconcat version 1.0\nfile 'footage.mp4'\n").unwrap();
+    assert!(MediaInfo::probe_recording(&bin, &list).is_err());
+    assert!(clip_audio_layout(&bin, &list).is_err());
+    let video = ExportVideoEdits {
+        overlay: Some(PictureInPicture {
+            clip_id: 2,
+            created_at_ms: 123,
+            width: 30,
+            corner: Corner::BottomRight,
+        }),
+        ..Default::default()
+    };
+    for overlay in [None, Some(src.as_path()), Some(list.as_path())] {
+        assert!(export_with_edits(
+            &bin,
+            &src,
+            &dst,
+            ExportOptions {
+                preset: ExportPreset::Original,
+                duration_ms: 2_000,
+                audio: None,
+                video,
+                overlay,
+            }
+        )
+        .is_err());
+        assert!(!dst.exists());
     }
 }

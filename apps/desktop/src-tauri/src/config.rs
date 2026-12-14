@@ -33,7 +33,9 @@
 //! Reading the whole file through the CLI's own type would let the engine's rules be borrowed
 //! rather than mirrored by hand; that is a bigger change than this module has needed.
 
+use crate::background::HotkeyAction;
 use crate::commands::{CommandError, EncoderSettings, ErrorCode};
+use replayed_events::hotkey::Hotkey;
 #[cfg(test)]
 use replayed_events::process::Signal;
 use replayed_events::process::{default_watch, validate_watch_list, GamesSection, WatchedGame};
@@ -52,7 +54,7 @@ pub const EXAMPLE_CONFIG: &str = include_str!("../../../../config.example.toml")
 
 /// Only an absent config gets defaults. A dangling link, directory or read error must
 /// never silently re-enable recording with the example's settings.
-fn read_config(path: &Path) -> Result<(String, bool), CommandError> {
+pub(crate) fn read_config(path: &Path) -> Result<(String, bool), CommandError> {
     match std::fs::symlink_metadata(path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             tracing::info!("no config at {}. Using config.example.toml", path.display());
@@ -323,6 +325,8 @@ pub struct BackgroundConfig {
     pub screenshot_hotkey: Option<String>,
     /// `[app] start_with_system`: whether the shell should own a start-with-Windows entry.
     pub start_with_system: bool,
+    /// Explicit opt-in to arming an enabled game watcher when the tray is ready.
+    pub watch_on_launch: bool,
 }
 
 /// The chord used when `config.toml` has no `[hotkeys]` section.
@@ -332,6 +336,18 @@ pub struct BackgroundConfig {
 pub const DEFAULT_CLIP_HOTKEY: &str = "Ctrl+F8";
 
 impl BackgroundConfig {
+    pub(crate) fn hotkeys(&self) -> [(HotkeyAction, Option<&str>); 4] {
+        [
+            (HotkeyAction::Clip, Some(self.clip_hotkey.as_str())),
+            (
+                HotkeyAction::ToggleRecording,
+                self.toggle_recording_hotkey.as_deref(),
+            ),
+            (HotkeyAction::Bookmark, self.bookmark_hotkey.as_deref()),
+            (HotkeyAction::Screenshot, self.screenshot_hotkey.as_deref()),
+        ]
+    }
+
     /// The settings from the repository's example config, the fallback when no `config.toml`
     /// exists yet.
     pub fn example() -> Result<Self, CommandError> {
@@ -359,6 +375,8 @@ impl BackgroundConfig {
         struct AppSection {
             #[serde(default)]
             start_with_system: bool,
+            #[serde(default)]
+            watch_on_launch: bool,
         }
 
         let file: File = config_schema::parse(text).map_err(|err| {
@@ -382,9 +400,10 @@ impl BackgroundConfig {
             })
             .unwrap_or_default();
         Ok(Self {
-            toggle_recording_hotkey,
-            bookmark_hotkey,
-            screenshot_hotkey,
+            toggle_recording_hotkey: toggle_recording_hotkey
+                .filter(|chord| !chord.trim().is_empty()),
+            bookmark_hotkey: bookmark_hotkey.filter(|chord| !chord.trim().is_empty()),
+            screenshot_hotkey: screenshot_hotkey.filter(|chord| !chord.trim().is_empty()),
             clip_hotkey: file.hotkeys.map(|h| h.clip).unwrap_or_else(|| {
                 tracing::info!(
                     "config.toml has no [hotkeys] section; using the documented default \
@@ -392,7 +411,8 @@ impl BackgroundConfig {
                 );
                 DEFAULT_CLIP_HOTKEY.to_string()
             }),
-            start_with_system: file.app.map(|a| a.start_with_system).unwrap_or(false),
+            start_with_system: file.app.as_ref().is_some_and(|app| app.start_with_system),
+            watch_on_launch: file.app.is_some_and(|app| app.watch_on_launch),
         })
     }
 
@@ -533,21 +553,28 @@ pub enum SettingEdit {
     OutputSize(String),
     /// `[mic] enabled`.
     MicEnabled(bool),
+    MicForceMono(bool),
     /// `[mic] device`: a capture endpoint id. Empty is the Windows default microphone.
     MicDevice(String),
     /// `[capture] output_device`: an output endpoint id. Empty is the Windows default output.
     OutputDevice(String),
+    GameAudio(replayed_capture::GameAudioSource),
+    AudioEnabled(bool),
     /// A process image name, or empty for no additional track.
     ApplicationAudio(String),
+    /// A native dialog chooses this directory. Empty removes the association.
+    WarcraftLogs(String),
     /// `[recorder] save_session`: also keep the whole recording as a session file.
     SaveSession(bool),
     /// `[games] auto_record`.
     AutoRecord(bool),
     /// `[app] start_with_system`.
     StartWithSystem(bool),
-    /// `[hotkeys] clip`: the chord, as the user typed it (normalised by `Hotkey`'s `Display` when
-    /// it is read back). Validated by the same parser the installer uses.
-    ClipHotkey(String),
+    WatchOnLaunch(bool),
+    ClipNotifications(bool),
+    EventNotifications(bool),
+    /// An empty optional chord removes the binding. The clip action always needs a chord.
+    Hotkey(HotkeyAction, String),
     /// `[[games.watch]]`: the whole list, replacing whatever the file had.
     ///
     /// The list is the feature (`[games] auto_record` watches these), so it is written as one
@@ -614,14 +641,26 @@ impl SettingEdit {
             SettingEdit::Fps(_) => "encode.fps",
             SettingEdit::OutputSize(_) => "encode.output_size",
             SettingEdit::MicEnabled(_) => "mic.enabled",
+            SettingEdit::MicForceMono(_) => "mic.force_mono",
             SettingEdit::MicDevice(_) => "mic.device",
             SettingEdit::OutputDevice(_) => "capture.output_device",
+            SettingEdit::GameAudio(_) => "capture.game_audio",
+            SettingEdit::AudioEnabled(_) => "audio.enabled",
             SettingEdit::ApplicationAudio(_) => "capture.application_audio",
+            SettingEdit::WarcraftLogs(_) => "events.warcraft_logs",
             SettingEdit::SaveSession(_) => "recorder.save_session",
             SettingEdit::AutoRecord(_) => "games.auto_record",
             SettingEdit::WatchGames(_) => "games.watch",
             SettingEdit::StartWithSystem(_) => "app.start_with_system",
-            SettingEdit::ClipHotkey(_) => "hotkeys.clip",
+            SettingEdit::WatchOnLaunch(_) => "app.watch_on_launch",
+            SettingEdit::ClipNotifications(_) => "app.clip_notifications",
+            SettingEdit::EventNotifications(_) => "app.event_notifications",
+            SettingEdit::Hotkey(action, _) => match action {
+                HotkeyAction::Clip => "hotkeys.clip",
+                HotkeyAction::ToggleRecording => "hotkeys.toggle_recording",
+                HotkeyAction::Bookmark => "hotkeys.bookmark",
+                HotkeyAction::Screenshot => "hotkeys.screenshot",
+            },
             SettingEdit::Quality(_) => "encode.bitrate_kbps",
             SettingEdit::CaptureMonitor(_) => "capture.monitor",
             SettingEdit::CaptureWindow(_) => "capture.window",
@@ -652,11 +691,15 @@ pub struct EffectiveSettings {
     pub fps: u32,
     pub output_size: String,
     pub mic_enabled: bool,
+    pub mic_force_mono: bool,
     /// `[mic] device`; empty is the Windows default microphone.
     pub mic_device: String,
     /// `[capture] output_device`; empty is the Windows default output.
     pub output_device: String,
+    pub game_audio: replayed_capture::GameAudioSource,
+    pub audio_enabled: bool,
     pub application_audio: String,
+    pub warcraft_logs_enabled: bool,
     /// `[recorder] save_session`.
     pub save_session: bool,
     pub auto_record: bool,
@@ -674,12 +717,19 @@ pub struct EffectiveSettings {
     /// documented default when it sets none). The panel edits it; the shell is the thing that has
     /// to hold it, so a change takes effect at the next start.
     pub clip_hotkey: String,
+    pub toggle_recording_hotkey: String,
+    pub bookmark_hotkey: String,
+    pub screenshot_hotkey: String,
     /// `[app] start_with_system`: whether this application should own a start-with-Windows entry.
     ///
     /// The file says what the user wants; the registry says what is. Reading them apart is the
     /// panel's whole job here: the checkbox shows the file's value, and applying it reports what
     /// Windows did (see `background::sync_autostart`).
     pub start_with_system: bool,
+    /// Explicit opt-in to arming an enabled game watcher when the tray is ready.
+    pub watch_on_launch: bool,
+    pub clip_notifications: bool,
+    pub event_notifications: bool,
     pub defaulted: Vec<&'static str>,
     pub config_exists: bool,
 }
@@ -696,6 +746,9 @@ fn mistyped(key: &'static str) -> CommandError {
             what = match key {
                 "storage.clips_dir"
                 | "hotkeys.clip"
+                | "hotkeys.toggle_recording"
+                | "hotkeys.bookmark"
+                | "hotkeys.screenshot"
                 | "encode.output_size"
                 | "encode.vendor"
                 | "encode.codec"
@@ -704,14 +757,21 @@ fn mistyped(key: &'static str) -> CommandError {
                 | "capture.window"
                 | "mic.device"
                 | "capture.output_device"
+                | "capture.game_audio"
+                | "events.warcraft_logs"
                 | "capture.application_audio" => "string",
                 "encode.fps" | "encode.bitrate_kbps" | "audio.bitrate_kbps" | "capture.monitor" =>
                     "integer",
                 "mic.enabled"
+                | "mic.force_mono"
+                | "audio.enabled"
                 | "games.auto_record"
                 | "recorder.save_session"
                 | "encode.adapt_fps"
                 | "encode.zero_copy"
+                | "app.watch_on_launch"
+                | "app.clip_notifications"
+                | "app.event_notifications"
                 | "app.start_with_system" => "true/false value",
                 "games.watch" => "list of [[games.watch]] tables",
                 _ => "value of the shape this key takes",
@@ -890,8 +950,14 @@ fn validate_edit(edit: &SettingEdit) -> Result<(), CommandError> {
         SettingEdit::Fps(fps) => validate_fps(*fps),
         SettingEdit::OutputSize(size) => validate_output_size(size),
         SettingEdit::MicEnabled(_)
+        | SettingEdit::MicForceMono(_)
+        | SettingEdit::AudioEnabled(_)
+        | SettingEdit::GameAudio(_)
         | SettingEdit::AutoRecord(_)
         | SettingEdit::SaveSession(_)
+        | SettingEdit::WatchOnLaunch(_)
+        | SettingEdit::ClipNotifications(_)
+        | SettingEdit::EventNotifications(_)
         | SettingEdit::StartWithSystem(_) => Ok(()),
         // The engine's own rule (a nameless entry can never match; one executable twice is one
         // game), so the file written here cannot be one a start refuses.
@@ -911,27 +977,29 @@ fn validate_edit(edit: &SettingEdit) -> Result<(), CommandError> {
             )
         }),
         SettingEdit::CaptureMonitor(_) | SettingEdit::ApplicationAudio(_) => Ok(()),
+        SettingEdit::WarcraftLogs(folder) => {
+            if folder.is_empty() {
+                return Ok(());
+            }
+            replayed_recorder::warcraft::validate_directory(Path::new(folder)).map_err(|_| {
+                CommandError::new(
+                    ErrorCode::InvalidInput,
+                    "Choose the local Logs folder inside the World of Warcraft _retail_ folder.",
+                )
+            })
+        }
         SettingEdit::MicDevice(id) | SettingEdit::OutputDevice(id) => {
-            if id.contains(['\n', '\r']) {
+            if !replayed_capture::audio_devices::valid_device_id(id) {
                 Err(CommandError::new(
                     ErrorCode::InvalidInput,
-                    format!("{} is a single-line device id", edit.key()),
+                    format!("{} cannot contain control characters", edit.key()),
                 ))
             } else {
                 Ok(())
             }
         }
-        SettingEdit::ClipHotkey(chord) => replayed_events::hotkey::Hotkey::parse(chord)
-            .map(|_| ())
-            .map_err(|err| {
-                CommandError::new(
-                    ErrorCode::InvalidInput,
-                    format!(
-                        "hotkeys.clip is {chord:?}, which is not a chord this build can \
-                             install ({err}); it wants something like \"Ctrl+F8\""
-                    ),
-                )
-            }),
+        // Check the final set together, including unchanged bindings and chord swaps.
+        SettingEdit::Hotkey(_, _) => Ok(()),
         SettingEdit::CaptureWindow(title) => {
             if title.contains(['\n', '\r']) {
                 Err(CommandError::new(
@@ -1119,6 +1187,15 @@ pub fn read_effective_settings(path: &Path) -> Result<EffectiveSettings, Command
             get_bool(&example, "mic", "enabled", "mic.enabled")?.unwrap_or(false)
         }
     };
+    let mic_force_mono = match get_bool(&doc, "mic", "force_mono", "mic.force_mono")? {
+        Some(enabled) => enabled,
+        None => {
+            if config_exists {
+                defaulted.push("mic.force_mono");
+            }
+            false
+        }
+    };
     let auto_record = match get_bool(&doc, "games", "auto_record", "games.auto_record")? {
         Some(auto) => auto,
         None => {
@@ -1166,6 +1243,18 @@ pub fn read_effective_settings(path: &Path) -> Result<EffectiveSettings, Command
             String::new()
         }
     };
+    let audio_enabled = get_bool(&doc, "audio", "enabled", "audio.enabled")?.unwrap_or(true);
+    let game_audio = match get_str(&doc, "capture", "game_audio", "capture.game_audio")?.as_deref()
+    {
+        Some("app") | None => replayed_capture::GameAudioSource::App,
+        Some("system") => replayed_capture::GameAudioSource::System,
+        _ => {
+            return Err(CommandError::new(
+                ErrorCode::InvalidInput,
+                "capture.game_audio must be app or system",
+            ))
+        }
+    };
     let application_audio = get_str(
         &doc,
         "capture",
@@ -1191,6 +1280,8 @@ pub fn read_effective_settings(path: &Path) -> Result<EffectiveSettings, Command
             false
         }
     };
+    let watch_on_launch =
+        get_bool(&doc, "app", "watch_on_launch", "app.watch_on_launch")?.unwrap_or(false);
     let start_with_system =
         match get_bool(&doc, "app", "start_with_system", "app.start_with_system")? {
             Some(enabled) => enabled,
@@ -1217,9 +1308,14 @@ pub fn read_effective_settings(path: &Path) -> Result<EffectiveSettings, Command
         fps,
         output_size,
         mic_enabled,
+        mic_force_mono,
         mic_device,
         output_device,
+        game_audio,
+        audio_enabled,
         application_audio,
+        warcraft_logs_enabled: get_str(&doc, "events", "warcraft_logs", "events.warcraft_logs")?
+            .is_some_and(|path| !path.is_empty()),
         save_session,
         auto_record,
         bitrate_kbps,
@@ -1227,7 +1323,28 @@ pub fn read_effective_settings(path: &Path) -> Result<EffectiveSettings, Command
         capture_window,
         watch,
         clip_hotkey,
+        toggle_recording_hotkey: get_str(
+            &doc,
+            "hotkeys",
+            "toggle_recording",
+            "hotkeys.toggle_recording",
+        )?
+        .unwrap_or_default(),
+        bookmark_hotkey: get_str(&doc, "hotkeys", "bookmark", "hotkeys.bookmark")?
+            .unwrap_or_default(),
+        screenshot_hotkey: get_str(&doc, "hotkeys", "screenshot", "hotkeys.screenshot")?
+            .unwrap_or_default(),
         start_with_system,
+        watch_on_launch,
+        clip_notifications: get_bool(&doc, "app", "clip_notifications", "app.clip_notifications")?
+            .unwrap_or(true),
+        event_notifications: get_bool(
+            &doc,
+            "app",
+            "event_notifications",
+            "app.event_notifications",
+        )?
+        .unwrap_or(false),
         defaulted,
         config_exists,
     })
@@ -1304,7 +1421,7 @@ pub(crate) fn settings_write_lock() -> MutexGuard<'static, ()> {
 /// lose one another's edit.
 pub fn write_settings(path: &Path, edits: &[SettingEdit]) -> Result<(), CommandError> {
     let _guard = settings_write_lock();
-    write_settings_locked(path, edits)
+    write_settings_locked(path, edits, |_| Ok(()))
 }
 
 /// [`write_settings`], with [`settings_write_lock`] already held.
@@ -1375,9 +1492,67 @@ fn write_watch_games(
     Ok(())
 }
 
+/// Reject ambiguous strings before converting them to the spelling the installer uses.
+/// The shared parser keeps the last non-modifier, so a typo like `Ctrl+K+F8` could
+/// otherwise silently claim Ctrl+F8 across the desktop.
+pub(crate) fn parse_chord(action: HotkeyAction, text: &str) -> Result<Hotkey, CommandError> {
+    let invalid = |reason: &str| {
+        CommandError::new(
+            ErrorCode::InvalidInput,
+            format!("hotkeys.{} is {text:?}. {reason}", action.config_key()),
+        )
+    };
+    let chord = Hotkey::parse(text).map_err(|err| invalid(&err.to_string()))?;
+    let canonical = chord.to_string();
+    let mut typed = text.rsplit('+').map(str::trim);
+    let mut expected = canonical.rsplit('+');
+    if !typed
+        .next()
+        .unwrap_or_default()
+        .eq_ignore_ascii_case(expected.next().unwrap_or_default())
+        || typed.count() != expected.count()
+    {
+        return Err(invalid(
+            "Use each modifier once, followed by one key, as in Ctrl+F8.",
+        ));
+    }
+    Ok(chord)
+}
+
+fn check_hotkeys(
+    saved: &BackgroundConfig,
+    mut probe: impl FnMut(Hotkey) -> Result<(), String>,
+) -> Result<(), CommandError> {
+    let mut bindings = Vec::new();
+    for (action, text) in saved.hotkeys() {
+        let Some(text) = text else { continue };
+        let chord = parse_chord(action, text)?;
+        let key = action.config_key();
+        if let Some((other, _)) = bindings.iter().find(|(_, value)| *value == chord) {
+            return Err(CommandError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "hotkeys.{other} and hotkeys.{key} both use {chord}. Choose distinct hotkeys."
+                ),
+            ));
+        }
+        bindings.push((key, chord));
+    }
+    for (key, chord) in bindings {
+        probe(chord).map_err(|err| {
+            CommandError::new(
+                ErrorCode::InvalidInput,
+                format!("hotkeys.{key} was not saved. {err}"),
+            )
+        })?;
+    }
+    Ok(())
+}
+
 pub(crate) fn write_settings_locked(
     path: &Path,
     edits: &[SettingEdit],
+    probe: impl FnMut(Hotkey) -> Result<(), String>,
 ) -> Result<(), CommandError> {
     for edit in edits {
         validate_edit(edit)?;
@@ -1435,13 +1610,20 @@ pub(crate) fn write_settings_locked(
             SettingEdit::Fps(_) => ("encode", "fps", "encode"),
             SettingEdit::OutputSize(_) => ("encode", "output_size", "encode"),
             SettingEdit::MicEnabled(_) => ("mic", "enabled", "mic"),
+            SettingEdit::MicForceMono(_) => ("mic", "force_mono", "mic"),
             SettingEdit::MicDevice(_) => ("mic", "device", "mic"),
             SettingEdit::OutputDevice(_) => ("capture", "output_device", "capture"),
+            SettingEdit::GameAudio(_) => ("capture", "game_audio", "capture"),
+            SettingEdit::AudioEnabled(_) => ("audio", "enabled", "audio"),
             SettingEdit::ApplicationAudio(_) => ("capture", "application_audio", "capture"),
+            SettingEdit::WarcraftLogs(_) => ("events", "warcraft_logs", "events"),
             SettingEdit::SaveSession(_) => ("recorder", "save_session", "recorder"),
             SettingEdit::AutoRecord(_) => ("games", "auto_record", "games"),
             SettingEdit::StartWithSystem(_) => ("app", "start_with_system", "app"),
-            SettingEdit::ClipHotkey(_) => ("hotkeys", "clip", "hotkeys"),
+            SettingEdit::WatchOnLaunch(_) => ("app", "watch_on_launch", "app"),
+            SettingEdit::ClipNotifications(_) => ("app", "clip_notifications", "app"),
+            SettingEdit::EventNotifications(_) => ("app", "event_notifications", "app"),
+            SettingEdit::Hotkey(action, _) => ("hotkeys", action.config_key(), "hotkeys"),
             // Handled above, before the table lookup: an array of tables has no single value.
             SettingEdit::WatchGames(_) => continue,
             SettingEdit::Quality(_) => ("encode", "bitrate_kbps", "encode"),
@@ -1472,20 +1654,34 @@ pub(crate) fn write_settings_locked(
             SettingEdit::ClipsDir(dir) => toml_edit::value(dir.clone()),
             SettingEdit::Fps(fps) => toml_edit::value(*fps as i64),
             SettingEdit::OutputSize(size) => toml_edit::value(size.clone()),
-            SettingEdit::MicEnabled(enabled) => toml_edit::value(*enabled),
+            SettingEdit::MicEnabled(enabled)
+            | SettingEdit::MicForceMono(enabled)
+            | SettingEdit::AudioEnabled(enabled) => toml_edit::value(*enabled),
+            SettingEdit::GameAudio(source) => toml_edit::value(match source {
+                replayed_capture::GameAudioSource::App => "app",
+                replayed_capture::GameAudioSource::System => "system",
+            }),
             SettingEdit::MicDevice(id)
             | SettingEdit::OutputDevice(id)
+            | SettingEdit::WarcraftLogs(id)
             | SettingEdit::ApplicationAudio(id) => toml_edit::value(id.clone()),
             SettingEdit::SaveSession(save) => toml_edit::value(*save),
             SettingEdit::AutoRecord(auto) => toml_edit::value(*auto),
-            SettingEdit::StartWithSystem(enabled) => toml_edit::value(*enabled),
+            SettingEdit::StartWithSystem(enabled)
+            | SettingEdit::EventNotifications(enabled)
+            | SettingEdit::ClipNotifications(enabled)
+            | SettingEdit::WatchOnLaunch(enabled) => toml_edit::value(*enabled),
             // The parser's own spelling: `ctrl+f8` in the file is stored as `Ctrl+F8`, so what the
             // panel shows and what the installer will register are the same string.
-            SettingEdit::ClipHotkey(chord) => toml_edit::value(
-                replayed_events::hotkey::Hotkey::parse(chord)
-                    .map(|hk| hk.to_string())
-                    .unwrap_or_else(|_| chord.trim().to_string()),
-            ),
+            SettingEdit::Hotkey(action, chord) => {
+                if *action != HotkeyAction::Clip && chord.trim().is_empty() {
+                    if let Some(table) = doc[table_key].as_table_mut() {
+                        table.remove(value_key);
+                    }
+                    continue;
+                }
+                toml_edit::value(parse_chord(*action, chord)?.to_string())
+            }
             // Validated above, so the preset exists; the fallback is the balanced rate.
             SettingEdit::Quality(name) => {
                 toml_edit::value(preset_bitrate(name).unwrap_or(20_000) as i64)
@@ -1508,16 +1704,58 @@ pub(crate) fn write_settings_locked(
         doc[table_key][value_key] = value;
     }
 
+    if edits.iter().any(|e| matches!(e, SettingEdit::Hotkey(_, _))) {
+        // Creating [hotkeys] in a previously sparse file must preserve the default
+        // clip key. Both the CLI and the desktop installer require it in the table.
+        if doc["hotkeys"].get("clip").is_none() {
+            doc["hotkeys"]["clip"] = toml_edit::value(DEFAULT_CLIP_HOTKEY);
+        }
+        check_hotkeys(&BackgroundConfig::from_toml(&doc.to_string())?, probe)?;
+    }
+
     if edits.iter().any(|e| {
         matches!(
             e,
             SettingEdit::WatchGames(_)
                 | SettingEdit::AutoRecord(_)
+                | SettingEdit::WatchOnLaunch(_)
                 | SettingEdit::ApplicationAudio(_)
+                | SettingEdit::WarcraftLogs(_)
+                | SettingEdit::GameAudio(_)
+                | SettingEdit::AudioEnabled(_)
+                | SettingEdit::MicEnabled(_)
+                | SettingEdit::MicForceMono(_)
         )
     }) {
         // Check the final combination, including any source disabled outside the panel.
         let saved = EngineOptionsConfig::from_toml(&doc.to_string())?;
+        if !saved.games.watching()
+            && get_bool(&doc, "app", "watch_on_launch", "app.watch_on_launch")? == Some(true)
+        {
+            if edits
+                .iter()
+                .any(|edit| matches!(edit, SettingEdit::WatchOnLaunch(true)))
+            {
+                return Err(CommandError::new(
+                    ErrorCode::InvalidInput,
+                    "Enable automatic recording before choosing to watch at launch.",
+                ));
+            }
+            if edits
+                .iter()
+                .any(|edit| matches!(edit, SettingEdit::AutoRecord(false)))
+            {
+                // A later re-enable must not silently restore consent to watch at launch.
+                doc["app"]["watch_on_launch"] = toml_edit::value(false);
+            }
+        }
+        if saved.mic.enabled && get_bool(&doc, "audio", "enabled", "audio.enabled")? == Some(false)
+        {
+            return Err(CommandError::new(
+                ErrorCode::InvalidInput,
+                "Turn off the microphone before switching to video only.",
+            ));
+        }
         for edit in edits {
             if let SettingEdit::WatchGames(watch) = edit {
                 if !watch.is_empty() && *watch != saved.games.watch {
@@ -1715,7 +1953,7 @@ pub(crate) fn write_encoder_settings_locked(
     path: &Path,
     settings: &EncoderSettings,
 ) -> Result<(), CommandError> {
-    write_settings_locked(path, &encoder_edits(settings))
+    write_settings_locked(path, &encoder_edits(settings), |_| Ok(()))
 }
 
 /// The edits that carry the encoder panel's settings into the file.
@@ -3201,7 +3439,7 @@ mod tests {
              [storage]\nclips_dir = \"D:\\\\clips\"\n\n\
              [encode]\nfps = 30\nbitrate_kbps = 8000\noutput_size = \"1280x720\"\n\n\
              [capture]\nmonitor = 0\nwindow = \"\"\noutput_device = \"\"\n\n\
-             [mic]\nenabled = true\ndevice = \"\"\n\n\
+             [mic]\nenabled = true\nforce_mono = true\ndevice = \"\"\n\n\
              [recorder]\nsave_session = false\n\n\
              [games]\nauto_record = true\n\
              [[games.watch]]\nname = \"Dota 2\"\nexe = \"dota2.exe\"\n\
@@ -3221,6 +3459,7 @@ mod tests {
         assert_eq!(settings.fps, 30);
         assert_eq!(settings.output_size, "1280x720");
         assert!(settings.mic_enabled);
+        assert!(settings.mic_force_mono);
         assert!(settings.auto_record);
         assert_eq!(settings.clip_hotkey, DEFAULT_CLIP_HOTKEY);
         assert_eq!(
@@ -3246,7 +3485,11 @@ mod tests {
         );
 
         // A file that sets it, in any case, is read verbatim; the writer is what normalises.
-        write_settings(&path, &[SettingEdit::ClipHotkey("alt+f9".into())]).unwrap();
+        write_settings(
+            &path,
+            &[SettingEdit::Hotkey(HotkeyAction::Clip, "alt+f9".into())],
+        )
+        .unwrap();
         assert_eq!(
             read_effective_settings(&path).unwrap().clip_hotkey,
             "Alt+F9"
@@ -3291,6 +3534,8 @@ mod tests {
         assert_eq!(settings.fps, 60, "the example's capture rate");
         assert!(settings.defaulted.contains(&"encode.fps"));
         assert!(settings.defaulted.contains(&"mic.enabled"));
+        assert!(settings.defaulted.contains(&"mic.force_mono"));
+        assert!(!settings.mic_force_mono);
         assert!(settings.defaulted.contains(&"games.auto_record"));
         assert!(settings.defaulted.contains(&"app.start_with_system"));
         assert!(!settings.defaulted.contains(&"storage.clips_dir"));
@@ -3372,6 +3617,20 @@ mod tests {
             default.capture.target().is_default(),
             "the example records the primary monitor"
         );
+    }
+
+    #[test]
+    fn a_device_id_must_not_be_truncated_by_windows() {
+        for edit in [
+            SettingEdit::MicDevice("valid\0different".into()),
+            SettingEdit::OutputDevice("valid\0different".into()),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            let err = write_settings(&path, &[edit]).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidInput);
+            assert!(!path.exists());
+        }
     }
 
     #[test]

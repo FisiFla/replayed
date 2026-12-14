@@ -35,6 +35,11 @@ impl Fixture {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let bins = FfmpegBinaries::discover(None)
             .expect("ffmpeg and ffprobe must be on PATH to run these tests");
+        // macOS exposes its temporary directory through the /var symlink. Resolve
+        // only this trusted test root so production can reject linked media.
+        #[cfg(unix)]
+        let paths = AppPaths::resolve(&dir.path().canonicalize().unwrap(), "");
+        #[cfg(not(unix))]
         let paths = AppPaths::resolve(dir.path(), "");
         std::fs::create_dir_all(&paths.clips_dir).unwrap();
         let store = Store::open(&paths.db_path).unwrap();

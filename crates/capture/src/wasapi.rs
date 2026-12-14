@@ -1,11 +1,7 @@
-//! WASAPI loopback audio capture of the default render endpoint.
+//! WASAPI loopback audio capture of a selected process tree or render endpoint.
 //!
 //! Loopback is the only zero-config way to capture game audio on Windows: there is no DirectShow
 //! device for the default output, so ffmpeg's `dshow` input would need a virtual audio cable.
-//!
-//! It type-checks for `x86_64-pc-windows-msvc` from macOS (`cargo check` does not link) but has
-//! never been executed on Windows: no sample has come through it, and neither the engine-side
-//! format conversion nor the block pacing has been observed.
 //!
 //! # Format conversion
 //!
@@ -40,14 +36,13 @@
 //! (`ActivateAudioInterfaceAsync` on `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`, including its child
 //! processes), so voice chat and music stay out of the clip. Only the process id is handed to the
 //! audio service: the game is not opened, hooked or read. That virtual device follows default
-//! output changes by itself. Without a running game, or before Windows build 20348, the whole
-//! default output is captured as above ([`GameAudioOpener`]). Explicitly isolated tracks
-//! use only the process virtual device and wait in silence when the target is missing.
+//! output changes by itself. Process capture waits in silence for an absent game or app,
+//! refuses unsupported Windows builds and never opens a render endpoint.
 
 #![cfg(windows)]
 
 use crate::audio_recovery::{RecoveringSource, SourceGone, RETRY_INTERVAL};
-use crate::audio_target::{GameAudioOpener, LoopbackFactory, LoopbackOpener};
+use crate::audio_target::{EndpointFactory, LoopbackOpener};
 use crate::audio_timeline::{qpc_to_hns, qpc_to_shared, AudioTimeline, PacketInfo, PacketSource};
 use crate::platform::init_com;
 use crate::{
@@ -175,26 +170,17 @@ const PROCESS_LOOPBACK_MIN_BUILD: u32 = 20348;
 /// one Microsoft's ApplicationLoopback sample uses.
 const PROCESS_BUFFER_HNS: i64 = 20 * HNS_PER_MS;
 
-/// How long process-loopback activation may take before it is treated as unavailable.
-const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// `WAVE_FORMAT_EXTENSIBLE`, i.e. "look at the SubFormat GUID".
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
 const WAVE_FORMAT_PCM: u16 = 0x0001;
-
-#[derive(Clone, Copy)]
-enum LoopbackMode {
-    Standard(GameAudioSource),
-    Isolated,
-}
 
 type LoopbackSource = RecoveringSource<LoopbackOpener<WasapiFactory>>;
 
 /// WASAPI loopback capture of a process or the default render endpoint, opened as 48kHz stereo
 /// s16le with the engine converting (see the module docs).
 pub struct WasapiLoopback {
-    mode: LoopbackMode,
+    mode: GameAudioSource,
     /// The output endpoint id whole-output capture listens to; empty is the Windows default.
     output_device: String,
     /// Taken by `start`. A used isolated backend cannot restart without a finder.
@@ -269,22 +255,10 @@ impl WasapiLoopback {
         find_game: Option<GameFinder>,
         output_device: &str,
     ) -> Result<Self> {
-        Ok(Self::backend(
-            LoopbackMode::Standard(mode),
-            find_game,
-            output_device,
-        ))
-    }
-
-    pub(crate) fn isolated(find: GameFinder) -> Result<Self> {
-        if !process_loopback_supported() {
-            bail!("isolated application audio needs Windows process loopback (build {PROCESS_LOOPBACK_MIN_BUILD} or later)");
+        if mode == GameAudioSource::App && !process_loopback_supported() {
+            bail!("Isolated game and application audio require Windows build {PROCESS_LOOPBACK_MIN_BUILD} or later. To capture all desktop sound instead, disable separate application audio and explicitly choose System audio.");
         }
-        Ok(Self::backend(LoopbackMode::Isolated, Some(find), ""))
-    }
-
-    fn backend(mode: LoopbackMode, find_game: Option<GameFinder>, output_device: &str) -> Self {
-        Self {
+        Ok(Self {
             mode,
             output_device: output_device.to_owned(),
             find_game,
@@ -295,7 +269,7 @@ impl WasapiLoopback {
             apartment: None,
             // Disarmed until `start` learns whether the endpoint needed conversion.
             silence_watch: ConvertedSilenceWatch::new(false),
-        }
+        })
     }
 
     fn release_com(&mut self) {
@@ -326,58 +300,28 @@ impl WasapiLoopback {
 
     fn open_source(&mut self, now: Duration) -> Result<LoopbackSource> {
         let timeline = AudioTimeline::new(TARGET, now);
-        let LoopbackMode::Standard(mode) = self.mode else {
-            let find = self
-                .find_game
-                .take()
-                .context("isolated audio needs a fresh process finder")?;
-            tracing::info!("opening isolated application audio, with silence when unavailable");
-            let opener = LoopbackOpener::Isolated {
-                find,
-                // This open runs inside a read, including the first-block deadline.
-                // Leave time before the next retry for the timeline to deliver silence.
-                open_process: |pid| open_process_client(pid, RETRY_INTERVAL / 2),
-            };
-            return Ok(RecoveringSource::waiting(opener, timeline, now));
-        };
-        let find_game = match (mode, self.find_game.take()) {
-            (GameAudioSource::App, Some(find)) if process_loopback_supported() => Some(find),
-            (GameAudioSource::App, _) => {
-                tracing::warn!(
-                    min_build = PROCESS_LOOPBACK_MIN_BUILD,
-                    "game_audio = \"app\" needs Windows process loopback, which this system \
-                     lacks (or no game list was given); capturing the whole default output"
-                );
-                None
-            }
-            (GameAudioSource::System, _) => None,
-        };
-        // The attempt, before it is made.
-        //
-        // Every other line about this backend says what happened; this one says what is
-        // being asked for, and it is written first on purpose. An open that hangs — the
-        // audio service is a separate process, and nothing in the API bounds the call —
-        // leaves nothing else in the log, and a recording that starts without an audio
-        // track is exactly the failure this line exists to make visible.
         tracing::info!(
-            source = if find_game.is_some() {
-                "the game process (process loopback)"
-            } else {
-                "the whole default output (endpoint loopback)"
-            },
-            output_device = if self.output_device.is_empty() {
-                "the Windows default render endpoint"
-            } else {
-                self.output_device.as_str()
-            },
+            source = ?self.mode,
             requested_sample_rate = TARGET.sample_rate,
             requested_channels = TARGET.channels,
             requested_sample_format = "s16",
             "opening the WASAPI game-audio backend"
         );
-        let factory = WasapiFactory::new(&self.output_device)?;
-        let opener = LoopbackOpener::Standard(GameAudioOpener::new(factory, find_game));
-        RecoveringSource::start(opener, timeline, now)
+        let opener = LoopbackOpener::select(
+            self.mode,
+            self.find_game.take(),
+            // Activation runs inside a read, including the first-block deadline.
+            // Leave time before the next retry for the timeline to deliver silence.
+            |pid| open_process_client(pid, RETRY_INTERVAL / 2),
+            || WasapiFactory::new(&self.output_device),
+        )?;
+        match self.mode {
+            GameAudioSource::System => RecoveringSource::start(opener, timeline, now),
+            GameAudioSource::App => {
+                tracing::info!("isolated process audio is silent until the target is available");
+                Ok(RecoveringSource::waiting(opener, timeline, now))
+            }
+        }
     }
 }
 
@@ -509,7 +453,7 @@ impl Drop for WasapiLoopback {
     }
 }
 
-/// Opens process loopback on a game, or endpoint loopback on whatever the default output is now.
+/// Opens endpoint loopback on the configured output, following the default if none was specified.
 struct WasapiFactory {
     enumerator: IMMDeviceEnumerator,
     /// The output endpoint id to loop back; empty follows the Windows default output.
@@ -538,6 +482,7 @@ impl WasapiFactory {
             return crate::audio_devices::windows_impl::device_by_id(
                 &self.enumerator,
                 &self.output_device,
+                eRender,
             );
         }
         // SAFETY: the enumerator is alive; eRender/eConsole is the default output.
@@ -546,12 +491,8 @@ impl WasapiFactory {
     }
 }
 
-impl LoopbackFactory for WasapiFactory {
+impl EndpointFactory for WasapiFactory {
     type Stream = Client;
-
-    fn open_process(&mut self, pid: u32) -> Result<Client> {
-        open_process_client(pid, ACTIVATION_TIMEOUT)
-    }
 
     fn open_system(&mut self) -> Result<(Client, String)> {
         let device = self.default_device()?;

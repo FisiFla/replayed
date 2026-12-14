@@ -14,6 +14,9 @@
 //! | `assists` went up | `Assist` |
 //! | `map.round` went up | `RoundStart` |
 //! | `round.phase` became `"over"` | `RoundEnd` |
+//! | a confirmed local player's round headshots or MVP total increased | `Headshot` / `RoundMvp` |
+//! | an explicit round winner and a stable local team | `RoundWon` / `RoundLost` |
+//! | Dota's own streak crossed three or the same hero gained a level | `KillStreak` / `LevelUp` |
 //! | the bomb state became `"planted"` / `"defused"` | `BombPlanted` / `BombDefused` |
 //! | anything else | nothing |
 //!
@@ -43,7 +46,7 @@
 //! game reports `GameStart` and adopts the scoreboard, round and bomb state as the baseline, so
 //! a payload arriving mid-match does not produce a burst of clips for the match so far.
 
-use crate::gsi::payload::{GsiSnapshot, Player};
+use crate::gsi::payload::{GsiSnapshot, Player, PlayerBlock};
 use crate::{EventKind, GameEvent, Source};
 use serde_json::{json, Map, Value};
 
@@ -98,6 +101,8 @@ struct Baseline {
     round_phase: String,
     bomb: String,
     map: String,
+    match_id: Option<String>,
+    progress: Option<Progress>,
 }
 
 impl Baseline {
@@ -113,6 +118,8 @@ impl Baseline {
             round_phase: snapshot.round.phase.clone(),
             bomb: bomb_state(snapshot),
             map: snapshot.map.name.clone(),
+            match_id: snapshot.map.match_id.clone(),
+            progress: Progress::of(snapshot, game),
         }
     }
 
@@ -230,7 +237,16 @@ impl Tracker {
         if game == Game::Cs2 {
             out.extend(round_events(&self.baseline, snapshot, self.generation));
         }
-        self.baseline = Baseline::of(snapshot, game);
+        let next = Baseline::of(snapshot, game);
+        progress_events(
+            &self.baseline,
+            &next,
+            snapshot,
+            game,
+            self.generation,
+            &mut out,
+        );
+        self.baseline = next;
         out
     }
 
@@ -265,7 +281,19 @@ impl Tracker {
         }
         let previous = std::mem::take(&mut self.baseline);
         self.in_game = false;
-        vec![GameEvent::new(
+        let mut out = Vec::new();
+        // The last round can go straight to gameover in a single update.
+        if game == Game::Cs2 && snapshot.map.phase == "gameover" && previous.game == Some(game) {
+            progress_events(
+                &previous,
+                &Baseline::of(snapshot, game),
+                snapshot,
+                game,
+                self.generation,
+                &mut out,
+            );
+        }
+        out.push(GameEvent::new(
             Source::Gsi,
             EventKind::GameEnd,
             game_event_json(game, "GameEnd", self.generation)
@@ -273,7 +301,8 @@ impl Tracker {
                 .with("final_state", json!(map_phase(snapshot, game)))
                 .with("final_scoreboard", json!(previous.scoreboard_json()))
                 .value(),
-        )]
+        ));
+        out
     }
 }
 
@@ -312,9 +341,9 @@ fn scoreboard_events(
     let Some(player) = snapshot.player.first() else {
         return Vec::new();
     };
-    if !baseline.same_player(snapshot, game) {
-        // A different player's scoreboard (or no steam id): nothing can be attributed to the watched
-        // player, so nothing is reported; the baseline moves on in `observe`.
+    if baseline.match_id != snapshot.map.match_id || !baseline.same_player(snapshot, game) {
+        // A changed match or player needs a fresh baseline, even if a game-end
+        // message was missed and the next match reports higher counters.
         return Vec::new();
     }
     if !is_local_player(snapshot, game) {
@@ -356,6 +385,156 @@ fn scoreboard_events(
         ));
     }
     out
+}
+
+/// Only named, local observations are eligible. Installing an older CS2
+/// configuration without player_id must never attribute a teammate's stats.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Progress {
+    Cs2 {
+        team: &'static str,
+        heads: Option<u32>,
+        mvps: Option<u32>,
+    },
+    Dota {
+        hero: u32,
+        clock: i64,
+        level: Option<u32>,
+        streak: Option<u32>,
+    },
+}
+
+impl Progress {
+    fn of(snapshot: &GsiSnapshot, game: Game) -> Option<Self> {
+        let PlayerBlock::One(player) = &snapshot.player else {
+            return None;
+        };
+        let id = player
+            .steamid
+            .as_deref()
+            .filter(|s| !s.is_empty() && *s != "0")?;
+        let provider = snapshot.provider.steamid.as_deref();
+        match game {
+            Game::Cs2
+                if provider == Some(id)
+                    && matches!(snapshot.map.phase.as_str(), "live" | "gameover") =>
+            {
+                let team = match player.team.as_deref()? {
+                    "CT" => "CT",
+                    "T" => "T",
+                    _ => return None,
+                };
+                Some(Self::Cs2 {
+                    team,
+                    heads: player
+                        .state
+                        .round_killhs
+                        .filter(|&n| player.state.round_kills.is_none_or(|total| total >= n)),
+                    mvps: player.match_stats.mvps,
+                })
+            }
+            Game::Dota2
+                if snapshot.map.game_state == "DOTA_GAMERULES_STATE_GAME_IN_PROGRESS"
+                    && player.activity.as_deref() == Some("playing")
+                    && provider.is_none_or(|local| local == id) =>
+            {
+                Some(Self::Dota {
+                    hero: snapshot.hero.id.filter(|id| *id != 0)?,
+                    clock: snapshot.map.game_time,
+                    level: snapshot.hero.level.filter(|level| *level > 0),
+                    streak: player.kill_streak,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+fn progress_events(
+    before: &Baseline,
+    after: &Baseline,
+    snapshot: &GsiSnapshot,
+    game: Game,
+    generation: u64,
+    out: &mut Vec<GameEvent>,
+) {
+    if before.steamid != after.steamid
+        || before.map != after.map
+        || before.match_id != after.match_id
+    {
+        return;
+    }
+    let mut counter = |kind: EventKind, previous: Option<u32>, current: Option<u32>| {
+        if let Some((old, new)) = previous.zip(current).filter(|(old, new)| new > old) {
+            out.push(GameEvent::new(
+                Source::Gsi,
+                kind,
+                game_event_json(game, kind.as_tag(), generation)
+                    .with("delta", json!(new - old))
+                    .with("total", json!(new))
+                    .value(),
+            ));
+        }
+    };
+    match (before.progress, after.progress) {
+        (
+            Some(Progress::Cs2 {
+                team: previous_team,
+                heads: old_heads,
+                mvps: old_mvps,
+            }),
+            Some(Progress::Cs2 { team, heads, mvps }),
+        ) if previous_team == team
+            && (before.round..=before.round.saturating_add(1)).contains(&after.round) =>
+        {
+            if before.round == after.round
+                && matches!(before.round_phase.as_str(), "freezetime" | "live")
+                && matches!(after.round_phase.as_str(), "live" | "over")
+            {
+                counter(EventKind::Headshot, old_heads, heads);
+            }
+            counter(EventKind::RoundMvp, old_mvps, mvps);
+            if before.round_phase == "live" && after.round_phase == "over" {
+                if let Some(winner @ ("CT" | "T")) = snapshot.round.win_team.as_deref() {
+                    let kind = if winner == team {
+                        EventKind::RoundWon
+                    } else {
+                        EventKind::RoundLost
+                    };
+                    out.push(GameEvent::new(
+                        Source::Gsi,
+                        kind,
+                        game_event_json(game, kind.as_tag(), generation)
+                            .with("round", json!(before.round))
+                            .with("win_team", json!(winner))
+                            .value(),
+                    ));
+                }
+            }
+        }
+        (
+            Some(Progress::Dota {
+                hero: old_hero,
+                clock: old_time,
+                level: old_level,
+                streak: old_streak,
+            }),
+            Some(Progress::Dota {
+                hero,
+                clock,
+                level,
+                streak,
+            }),
+        ) if old_hero == hero && clock >= old_time => {
+            counter(EventKind::LevelUp, old_level, level);
+            counter(
+                EventKind::KillStreak,
+                old_streak.filter(|n| *n < 3),
+                streak.filter(|n| *n >= 3),
+            );
+        }
+        _ => {}
+    }
 }
 
 /// Round start and round end (Counter-Strike only; Dota 2 has no round state).
@@ -726,7 +905,10 @@ mod tests {
         over.round.phase = "over".into();
         over.round.win_team = Some("CT".into());
         let ended = tracker.observe(&over);
-        assert_eq!(kinds(&ended), vec![EventKind::RoundEnd]);
+        assert_eq!(
+            kinds(&ended),
+            vec![EventKind::RoundEnd, EventKind::RoundWon]
+        );
         assert!(payload(&ended, EventKind::RoundEnd).contains("\"win_team\":\"CT\""));
 
         // The same "over" state again (the heartbeat during the end-of-round delay) is not a second
@@ -743,6 +925,96 @@ mod tests {
         let body = payload(&started, EventKind::RoundStart);
         assert!(body.contains("\"round\":6"), "got {body}");
         assert!(body.contains("\"ct\":4"), "got {body}");
+    }
+
+    #[test]
+    fn cs2_reports_one_personal_headshot_delta_per_update_within_a_round() {
+        let mut tracker = Tracker::default();
+        let mut live = cs2();
+        assert_eq!(kinds(&tracker.observe(&live)), [EventKind::GameStart]);
+        player_of(&mut live).state.round_kills = Some(3);
+        player_of(&mut live).state.round_killhs = Some(3);
+        let events = tracker.observe(&live);
+        assert_eq!(kinds(&events), [EventKind::Headshot]);
+        let value: serde_json::Value =
+            serde_json::from_str(payload(&events, EventKind::Headshot)).unwrap();
+        assert_eq!(value["delta"], 2);
+        assert_eq!(value["total"], 3);
+        assert!(tracker.observe(&live).is_empty());
+        player_of(&mut live).state.round_killhs = Some(0);
+        assert!(tracker.observe(&live).is_empty());
+        live.map.round += 1;
+        player_of(&mut live).state.round_killhs = Some(1);
+        assert_eq!(kinds(&tracker.observe(&live)), [EventKind::RoundStart]);
+        player_of(&mut live).state.round_killhs = Some(4);
+        assert!(
+            tracker.observe(&live).is_empty(),
+            "more headshots than kills"
+        );
+    }
+
+    #[test]
+    fn cs2_personal_markers_require_a_consistent_player_team_and_live_round() {
+        for scenario in [
+            "spectating",
+            "missing ID",
+            "no provider ID",
+            "team switch",
+            "warmup",
+        ] {
+            let mut tracker = Tracker::default();
+            let mut live = cs2();
+            match scenario {
+                "spectating" => player_of(&mut live).steamid = Some("other".into()),
+                "missing ID" => player_of(&mut live).steamid = None,
+                "no provider ID" => live.provider.steamid = None,
+                "warmup" => live.map.phase = "warmup".into(),
+                _ => {}
+            }
+            tracker.observe(&live);
+            if scenario == "team switch" {
+                player_of(&mut live).team = Some("T".into());
+            }
+            player_of(&mut live).state.round_kills = Some(2);
+            player_of(&mut live).state.round_killhs = Some(2);
+            player_of(&mut live).match_stats.mvps = Some(3);
+            live.round.phase = "over".into();
+            live.round.win_team = Some("CT".into());
+            assert_eq!(
+                kinds(&tracker.observe(&live)),
+                [EventKind::RoundEnd],
+                "{scenario}"
+            );
+        }
+    }
+
+    #[test]
+    fn cs2_reports_the_final_round_result_and_personal_mvp_before_game_end() {
+        let mut tracker = Tracker::default();
+        let mut last = cs2();
+        tracker.observe(&last);
+        last.round.phase = "over".into();
+        last.round.win_team = Some("CT".into());
+        last.map.phase = "gameover".into();
+        player_of(&mut last).match_stats.mvps = Some(3);
+        assert_eq!(
+            kinds(&tracker.observe(&last)),
+            [EventKind::RoundMvp, EventKind::RoundWon, EventKind::GameEnd]
+        );
+        assert!(tracker.observe(&last).is_empty());
+
+        tracker.observe(&cs2());
+        last.round.win_team = Some("T".into());
+        player_of(&mut last).match_stats.mvps = Some(2);
+        assert_eq!(
+            kinds(&tracker.observe(&last)),
+            [EventKind::RoundLost, EventKind::GameEnd]
+        );
+
+        tracker.observe(&cs2());
+        last.round.win_team = None;
+        player_of(&mut last).match_stats.mvps = None;
+        assert_eq!(kinds(&tracker.observe(&last)), [EventKind::GameEnd]);
     }
 
     #[test]
@@ -860,6 +1132,70 @@ mod tests {
         let mut next = cs2();
         player_of(&mut next).match_stats.kills = Some(13);
         assert_eq!(kinds(&tracker.observe(&next)), vec![EventKind::Kill]);
+    }
+
+    #[test]
+    fn dota_level_and_three_kill_threshold_only_fire_on_new_progress() {
+        let mut tracker = Tracker::default();
+        let mut live = document(DOTA_IN_GAME);
+        assert_eq!(kinds(&tracker.observe(&live)), [EventKind::GameStart]);
+        live.hero.level = Some(13);
+        player_of(&mut live).kill_streak = Some(3);
+        assert_eq!(
+            kinds(&tracker.observe(&live)),
+            [EventKind::LevelUp, EventKind::KillStreak]
+        );
+        assert!(tracker.observe(&live).is_empty());
+        for n in [4, 0, 1] {
+            player_of(&mut live).kill_streak = Some(n);
+            assert!(tracker.observe(&live).is_empty());
+        }
+        player_of(&mut live).kill_streak = Some(4);
+        assert_eq!(kinds(&tracker.observe(&live)), [EventKind::KillStreak]);
+    }
+
+    #[test]
+    fn a_changed_dota_match_starts_new_counters_even_when_the_hero_and_clock_match() {
+        let mut tracker = Tracker::default();
+        let mut next = document(DOTA_IN_GAME);
+        tracker.observe(&next);
+        next.map.match_id = Some("7400123457".into());
+        next.hero.level = Some(13);
+        player_of(&mut next).kill_streak = Some(3);
+        player_of(&mut next).kills = Some(5);
+        assert!(tracker.observe(&next).is_empty());
+        player_of(&mut next).kills = Some(6);
+        assert_eq!(kinds(&tracker.observe(&next)), [EventKind::Kill]);
+    }
+
+    #[test]
+    fn dota_progress_needs_two_observations_of_the_same_active_hero() {
+        let live = document(DOTA_IN_GAME);
+        let mut next = live.clone();
+        next.hero.level = Some(13);
+        player_of(&mut next).kill_streak = Some(3);
+        for scenario in [
+            "hero change",
+            "clock reset",
+            "observing",
+            "inactive",
+            "missing counters",
+        ] {
+            let mut tracker = Tracker::default();
+            let mut before = live.clone();
+            match scenario {
+                "hero change" => before.hero.id = Some(1),
+                "clock reset" => before.map.game_time += 1,
+                "observing" => before.provider.steamid = Some("other".into()),
+                "inactive" => player_of(&mut before).activity = Some("menu".into()),
+                _ => {
+                    before.hero.level = None;
+                    player_of(&mut before).kill_streak = None;
+                }
+            }
+            tracker.observe(&before);
+            assert!(tracker.observe(&next).is_empty(), "{scenario}");
+        }
     }
 
     #[test]

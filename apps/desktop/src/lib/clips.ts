@@ -218,7 +218,7 @@ export function describePrune(outcome: PruneOutcome): string {
  */
 export const EXPORT_PRESETS = [
   { value: 'original', label: 'Original resolution' },
-  { value: 'discord', label: 'Discord (720p, small)' },
+  { value: 'discord', label: 'Compact MP4 (720p)' },
   { value: 'vertical', label: 'Vertical 9:16 (1080×1920)' },
   { value: 'gif', label: 'GIF (480px, 15fps)' },
 ] as const;

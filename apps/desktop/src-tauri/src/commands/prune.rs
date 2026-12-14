@@ -138,16 +138,16 @@ fn require_reachable(dir: &Path) -> Result<(), CommandError> {
 /// directory holding the file is not a directory, the file being absent is not evidence of a
 /// deletion, and the row waits for the volume to come back.
 fn only_reachable(plan: PrunePlan, clips: &[Clip], sessions: &[Session]) -> PrunePlan {
-    let clip_reachable = |id: &i64| {
+    let clip_reachable = |&(id, created): &(i64, i64)| {
         clips
             .iter()
-            .find(|clip| clip.id == *id)
+            .find(|clip| clip.id == id && clip.created_at_ms == created)
             .is_some_and(|clip| directory_reachable(&clip.path))
     };
-    let session_reachable = |id: &i64| {
+    let session_reachable = |&(id, started): &(i64, i64)| {
         sessions
             .iter()
-            .find(|session| session.id == *id)
+            .find(|session| session.id == id && session.started_at_ms == started)
             .is_some_and(|session| {
                 session
                     .final_path

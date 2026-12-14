@@ -2,10 +2,20 @@ import { mount } from 'svelte';
 import App from './App.svelte';
 import './app.css';
 import { installDiagnostics } from './lib/diagnostics';
-import type { ClipSource } from './lib/ipc';
+import { tauriIpc, type ClipSource } from './lib/ipc';
+import { isTauri } from '@tauri-apps/api/core';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import RecordingOverlay from './lib/components/RecordingOverlay.svelte';
 
-// Before anything else, so a failure while mounting reaches the log rather than only devtools.
-installDiagnostics();
+// The native label, never a URL parameter, selects a restricted overlay.
+const label = isTauri() ? getCurrentWindow().label : 'main';
+const mode = label === 'status-overlay' ? 'status'
+  : label === 'dashboard-portrait-overlay' ? 'dashboard_portrait'
+  : label === 'dashboard-landscape-overlay' ? 'dashboard_landscape'
+  : label === 'camera-overlay' ? 'camera'
+  : label === 'camera-status-overlay' ? 'camera_status' : null;
+if (!mode && label !== 'main') throw new Error('Unrecognised window.');
+if (!mode) installDiagnostics();
 
 const target = document.getElementById('app');
 if (!target) {
@@ -21,6 +31,6 @@ const testSource =
     ? (globalThis as { __replayedClipSource?: ClipSource }).__replayedClipSource
     : undefined;
 
-export default testSource
-  ? mount(App, { target, props: { source: testSource } })
-  : mount(App, { target });
+export default mode
+  ? mount(RecordingOverlay, { target, props: { mode, source: tauriIpc } })
+  : mount(App, { target, props: { source: testSource ?? tauriIpc } });

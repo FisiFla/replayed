@@ -15,6 +15,7 @@
   import ClipList from './lib/components/ClipList.svelte';
   import LibrarySelection from './lib/components/LibrarySelection.svelte';
   import SequenceEditor from './lib/components/SequenceEditor.svelte';
+  import { hasProjects } from './lib/sequence';
   import HealthPanel from './lib/components/HealthPanel.svelte';
   import Icon from './lib/components/Icon.svelte';
   import NavRail from './lib/components/NavRail.svelte';
@@ -42,7 +43,9 @@
   } from './lib/clips';
   import type { ClipFilter, ClipView } from './lib/clips';
   import { errorCode, errorMessage, tauriIpc } from './lib/ipc';
-  import type { ClipSource } from './lib/ipc';
+  import type { ClipSource, MissingRecording, TransferOperation } from './lib/ipc';
+  import { formatBytes } from './lib/time';
+  import { nextJobId } from './lib/visual';
   import { describeGsiInstall } from './lib/health';
   import {
     back,
@@ -57,6 +60,7 @@
   } from './lib/nav';
   import type { RailView, View } from './lib/nav';
   import { startPolling } from './lib/poll';
+  import AutomaticReview from './lib/components/AutomaticReview.svelte';
   import { describeRecordedClip } from './lib/recording';
   import { describeSettingsUpdate } from './lib/settings';
   import {
@@ -68,7 +72,9 @@
   import type {
     AppStatus,
     ExportAudioMix,
+    ExportVideoEdits,
     SequenceCut,
+    SequenceFraming,
     GsiGame,
     AudioDevices,
     GsiTarget,
@@ -132,6 +138,10 @@
   let view = $state<View>(INITIAL_VIEW);
   /** A command is in flight; the controls that mutate are held while it is. */
   let busy = $state(false);
+  let transfer = $state<{
+    id: number; operation: TransferOperation | 'reconnect' | 'import' | 'render'; written: number; total: number; cancelling: boolean;
+  } | null>(null);
+  const importing = $derived(transfer?.operation === 'import');
   /** A recording command is in flight (a start handshake, a stop, or a clip trigger). */
   let recordingBusy = $state(false);
   let error = $state<string | null>(null);
@@ -159,6 +169,7 @@
   let filter = $state<ClipFilter>(NO_FILTER);
   let libraryScope = $state('all');
   let editing = $state(false);
+  let editor = $state<ReturnType<typeof SequenceEditor>>();
   const items = $derived(clips.filter((clip) => clip.trashedAtMs === null));
   const byId = $derived(new Map(items.map((item) => [item.id, item])));
   const picked = $derived(combineIds.flatMap((id) => byId.get(id) ?? []));
@@ -194,20 +205,32 @@
         source.listSessions(),
       ]);
       if (token !== refreshSeq) return;
+      const old = new Map(clips.map((clip) => [clip.id, clip.createdAtMs]));
       clips = toClipViews(rows, source.assetUrl);
-      // A ticked clip that was deleted here or by a retention pass cannot be combined.
-      combineIds = combineIds.filter((id) => byId.has(id));
+      // SQLite can reuse IDs after retention. Never transfer an old selection,
+      // preview or edit to a replacement with a different creation time.
+      const unchanged = new Set(clips.filter((clip) => old.get(clip.id) === clip.createdAtMs).map((clip) => clip.id));
+      combineIds = combineIds.filter((id) => unchanged.has(id) && byId.has(id));
+      if (selectedId !== null && old.has(selectedId) && !unchanged.has(selectedId)) {
+        view = { kind: 'library' };
+      }
       if (libraryScope.startsWith('collection:') && !collections.includes(libraryScope.slice('collection:'.length))) {
         chooseScope('all');
       }
       // A clip removed by the storage policy leaves its cached thumbnail behind; the map is
       // pruned against the clips that are still listed, so it cannot grow without bound.
-      thumbnails = pruneThumbnails(thumbnails, clips.map((clip) => clip.id));
+      thumbnails = pruneThumbnails(thumbnails, [...unchanged]);
       for (const id of thumbnailFailures) {
-        if (!clips.some((clip) => clip.id === id)) thumbnailFailures.delete(id);
+        if (!unchanged.has(id)) thumbnailFailures.delete(id);
       }
       stats = storage;
+      const previousSession = selectedSession;
       sessions = toSessionViews(sessionRows);
+      // SQLite can assign a removed session's ID to a new recording. Leave the
+      // old timeline instead of carrying its matches or trim range to that row.
+      if (previousSession && selectedSession?.startedAtMs !== previousSession.startedAtMs) {
+        view = { kind: 'sessions' };
+      }
       // An open clip or session that is no longer listed was deleted — here or by a retention
       // pass — so the window returns to its list instead of showing something that is gone.
       view = reconcile(
@@ -284,7 +307,9 @@
       if (clip.isScreenshot) continue;
       try {
         const thumb = await source.thumbnail(clip.id, thumbnailAtMs(clip.durationMs));
-        thumbnails = { ...thumbnails, [clip.id]: source.assetUrl(thumb.path) };
+        if (clips.some((row) => row.id === clip.id && row.createdAtMs === clip.createdAtMs)) {
+          thumbnails = { ...thumbnails, [clip.id]: source.assetUrl(thumb.path) };
+        }
       } catch (err) {
         // ...unless ffmpeg is not there at all, in which case every remaining clip would
         // fail the same way and there is nothing to learn from trying them. That one is
@@ -297,6 +322,7 @@
         // placeholder, and the pass says so once at the end instead of raising a banner per
         // clip, each replacing the last (and any recorder failure that was on screen). The
         // command's own failure is already in the log.
+        if (!clips.some((row) => row.id === clip.id && row.createdAtMs === clip.createdAtMs)) continue;
         thumbnailFailures.add(clip.id);
         failed += 1;
       }
@@ -334,7 +360,9 @@
       const grew = recording !== null && next.clips > recording.clips;
       const changed =
         recording !== null &&
-        (next.running !== recording.running || next.matched_game !== recording.matched_game);
+        (next.running !== recording.running || next.matched_game !== recording.matched_game ||
+          next.active_session?.[0] !== recording.active_session?.[0] ||
+          next.active_session?.[1] !== recording.active_session?.[1]);
       recording = next;
       if (grew || changed) {
         await refresh();
@@ -419,6 +447,23 @@
     }
   }
 
+  async function startScreenRecording(desktopAudio: boolean) {
+    if (!settings || !recording || recording.running || recording.watching_games || recordingBusy || transfer) return;
+    recordingBusy = true;
+    try {
+      recording = await source.startScreenRecording(desktopAudio);
+      notice = desktopAudio
+        ? 'Recording the full session with all desktop sound. Microphone off.'
+        : 'Recording the full session without sound.';
+      await refresh();
+    } catch (err) {
+      error = errorMessage(err);
+      await refreshRecording();
+    } finally {
+      recordingBusy = false;
+    }
+  }
+
   async function stopRecording() {
     recordingBusy = true;
     try {
@@ -427,6 +472,7 @@
       notice = watching ? 'Stopped watching for games.' : 'Recording stopped.';
       // The stop finalised the session (its end, its length, its file) and the library's totals.
       await refresh();
+      if (view.kind === 'session') await loadSessionMarkers(view.id);
     } catch (err) {
       error = errorMessage(err);
       // The stop may have failed *after* the recorder went away, so the readout is
@@ -459,10 +505,10 @@
     }
   }
 
-  async function toggleFavourite(id: number, favourite: boolean) {
+  async function toggleFavourite(id: number, createdAtMs: number, favourite: boolean) {
     busy = true;
     try {
-      await source.setFavourite(id, favourite);
+      await source.setFavourite(id, createdAtMs, favourite);
       notice = favourite
         ? 'Favourite: protected from both storage rules.'
         : 'No longer a favourite: the storage policy may delete this clip.';
@@ -487,14 +533,14 @@
     }
   }
 
-  const renameClip = (id: number, title: string) =>
+  const renameClip = (clip: ClipView, title: string) =>
     runClipAction(
-      () => source.setClipTitle(id, title),
+      () => source.setClipTitle(clip.id, clip.createdAtMs, title),
       title.trim() === '' ? 'Title cleared: showing the file name.' : 'Clip renamed.',
     );
 
-  const setClipTags = (id: number, tags: string[]) =>
-    runClipAction(() => source.setClipTags(id, tags), 'Tags updated.');
+  const setClipTags = (clip: ClipView, tags: string[]) =>
+    runClipAction(() => source.setClipTags(clip.id, clip.createdAtMs, tags), 'Tags updated.');
 
   // The OS actions change nothing in the library, so they neither hold the controls nor
   // refresh; a failure is shown like any other command's.
@@ -507,10 +553,10 @@
     }
   }
 
-  async function deleteClip(id: number, name: string) {
+  async function deleteClip(id: number, createdAtMs: number, name: string) {
     busy = true;
     try {
-      const outcome = await source.deleteClip(id);
+      const outcome = await source.deleteClip(id, createdAtMs);
       notice = describeDelete(outcome, name);
       if (outcome.row_deleted) {
         // The cached thumbnail went with the clip; drop it so a later row cannot show a
@@ -547,29 +593,121 @@
     }
   }
 
+  async function transferLibrary(operation: TransferOperation | MissingRecording) {
+    if (busy || transfer || !recording || recording.running || recording.watching_games || recordingBusy) return;
+    busy = true;
+    const id = nextJobId();
+    transfer = { id, operation: typeof operation === 'string' ? operation : 'reconnect', written: 0, total: 0, cancelling: false };
+    const progress = ([written, total]: [number, number]) => {
+      if (transfer?.id !== id) return;
+      transfer.written = written;
+      transfer.total = total;
+    };
+    try {
+      if (typeof operation !== 'string') {
+        if (await source.reconnectRecording(operation, id, progress)) {
+          await refresh();
+          void loadThumbnails();
+          notice = 'Reconnected ' + operation.name + '. The selected original is unchanged.';
+          return true;
+        }
+        return false;
+      }
+      const result = await source.transferLibrary(operation, id, progress);
+      if (!result) return;
+      if (operation === 'restore') {
+        chooseScope('all');
+        await refresh();
+        void loadThumbnails();
+      }
+      const { summary, folder } = result;
+      const label = folder ? 'Backup saved in ' + folder : 'Library restored';
+      notice = label + ' · ' + formatBytes(summary.bytes) + ' · ' + summary.clips + ' clips · '
+        + summary.screenshots + ' screenshots · ' + summary.session_files + ' session videos.';
+    } catch (e) {
+      error = errorMessage(e);
+    } finally { transfer = null; busy = false; }
+  }
+
+  async function cancelTransfer() {
+    const current = transfer;
+    if (!current || current.cancelling) return;
+    current.cancelling = true;
+    try { await source.cancelTransfer(current.id); }
+    catch (e) {
+      current.cancelling = false;
+      error = errorMessage(e);
+    }
+  }
+
+  async function importClip() {
+    if (busy || transfer) return;
+    const id = nextJobId();
+    transfer = { id, operation: 'import', written: 0, total: 0, cancelling: false };
+    try {
+      const row = await source.importClip(id);
+      if (!row) return;
+      await refresh();
+      void loadThumbnails();
+      notice = 'Imported ' + (row.title || basename(row.path)) + '. The original file is unchanged.';
+    } catch (e) {
+      error = errorMessage(e);
+    } finally { transfer = null; }
+  }
+
   function chooseScope(scope: string) {
     libraryScope = scope;
     filter = NO_FILTER;
     combineIds = [];
   }
 
-  const setTrashed = (id: number, trashed: boolean) => runClipAction(
-    () => source.setClipTrashed(id, trashed),
+  const setTrashed = (id: number, createdAtMs: number, trashed: boolean) => runClipAction(
+    () => source.setClipTrashed(id, createdAtMs, trashed),
     trashed ? 'Moved to Recently deleted. Restore it from the Library view menu.' : 'Restored to the library.',
   );
 
   function updateCollection(name: string, add: boolean) {
-    const ids = [...combineIds];
+    const sources = picked.map((clip): [number, number] => [clip.id, clip.createdAtMs]);
     return runClipAction(async () => {
-      await source.updateCollection(ids, name, add);
+      await source.updateCollection(sources, name, add);
       combineIds = [];
     }, (add ? 'Added to ' : 'Removed from ') + name + '.');
   }
 
-  async function assembleSequence(cuts: SequenceCut[]) {
+  async function protectProjectClips(references: ClipView[]) {
     busy = true;
     try {
-      const written = await source.assembleSequence(cuts);
+      await source.protectProjectSources(references.map((clip) => [clip.id, clip.createdAtMs]));
+      await refresh();
+    } finally { busy = false; }
+  }
+
+  function goTo(rail: RailView) {
+    function leave() {
+      editing = false;
+      view = navigate(view, rail);
+    }
+    if (editor) editor.requestLeave(leave);
+    else leave();
+  }
+
+  async function assembleSequence(cuts: SequenceCut[], framing?: SequenceFraming) {
+    if (busy) return;
+    if (framing && transfer) {
+      error = 'Finish the current library operation before rendering.';
+      return;
+    }
+    busy = true;
+    const job = framing ? nextJobId() : null;
+    if (job !== null) transfer = { id: job, operation: 'render', written: 0, total: 0, cancelling: false };
+    try {
+      const written = framing && job !== null
+        ? await source.renderSequence(cuts, framing, job)
+        : await source.assembleSequence(cuts);
+      if (!written) {
+        notice = 'Render cancelled. Your edits are still open.';
+        return;
+      }
       editing = false;
       combineIds = [];
       await refresh();
@@ -579,6 +717,7 @@
     } catch (err) {
       error = errorMessage(err);
     } finally {
+      if (job !== null && transfer?.id === job) transfer = null;
       busy = false;
     }
   }
@@ -621,7 +760,7 @@
     if (combineIds.length < 2 || picked.some((item) => item.isScreenshot)) return;
     busy = true;
     try {
-      const written = await source.combineClips(combineIds);
+      const written = await source.combineClips(picked.map((clip) => [clip.id, clip.createdAtMs]));
       notice = describeCombine(combineIds.length, written);
       combineIds = [];
       await refresh();
@@ -634,10 +773,12 @@
     }
   }
 
-  async function exportClip(id: number, preset: string, audio?: ExportAudioMix) {
+  async function exportClip(
+    id: number, createdAtMs: number, preset: string, audio?: ExportAudioMix, video?: ExportVideoEdits,
+  ) {
     busy = true;
     try {
-      const outcome = await source.exportClip(id, preset, audio);
+      const outcome = await source.exportClip(id, createdAtMs, preset, audio, video);
       notice = describeExport(outcome);
     } catch (err) {
       error = errorMessage(err);
@@ -646,10 +787,10 @@
     }
   }
 
-  async function trimClip(id: number, range: TrimRange) {
+  async function trimClip(clip: ClipView, range: TrimRange) {
     busy = true;
     try {
-      const written = await source.trimClip(id, range.startMs, range.endMs);
+      const written = await source.trimClip(clip.id, clip.createdAtMs, range.startMs, range.endMs);
       notice = describeTrim(range, written);
       await refresh();
       // Show the clip that was just made, and fetch its thumbnail.
@@ -680,8 +821,10 @@
       notice = describeSettingsUpdate(outcome);
       await refresh();
       await refreshSettings();
+      return true;
     } catch (err) {
       error = errorMessage(err);
+      return false;
     } finally {
       busy = false;
     }
@@ -731,7 +874,7 @@
     if (session === null) return;
     busy = true;
     try {
-      const written = await source.extractClip(session.id, range.startMs, range.endMs);
+      const written = await source.extractClip(session.id, session.startedAtMs, range.startMs, range.endMs);
       notice = describeExtraction(session.title, written);
       await refresh();
       void loadThumbnails();
@@ -749,7 +892,7 @@
     if (session === null || busy) return;
     busy = true;
     try {
-      const written = await source.extractHighlights(session.id, index, kinds, before, after);
+      const written = await source.extractHighlights(session.id, session.startedAtMs, index, kinds, before, after);
       notice = `Saved highlight reel #${written.id} in the library.`;
       await refresh();
       void loadThumbnails();
@@ -765,7 +908,7 @@
     if (session === null) return;
     busy = true;
     try {
-      const written = await source.extractMatch(session.id, index);
+      const written = await source.extractMatch(session.id, session.startedAtMs, index);
       notice = describeExtraction(session.title, written);
       await refresh();
       void loadThumbnails();
@@ -776,10 +919,10 @@
     }
   }
 
-  async function toggleSessionFavourite(id: number, favourite: boolean) {
+  async function toggleSessionFavourite(id: number, startedAtMs: number, favourite: boolean) {
     busy = true;
     try {
-      await source.setSessionFavourite(id, favourite);
+      await source.setSessionFavourite(id, startedAtMs, favourite);
       notice = favourite
         ? 'Favourite: this session is protected from both retention rules.'
         : 'No longer a favourite: the retention rules may delete this session.';
@@ -791,11 +934,11 @@
     }
   }
 
-  async function deleteSession(id: number) {
-    const title = sessions.find((session) => session.id === id)?.title ?? `session #${id}`;
+  async function deleteSession(id: number, startedAtMs: number) {
+    const title = sessions.find((s) => s.id === id && s.startedAtMs === startedAtMs)?.title ?? `session #${id}`;
     busy = true;
     try {
-      const outcome = await source.deleteSession(id);
+      const outcome = await source.deleteSession(id, startedAtMs);
       notice = describeSessionDelete(outcome, title);
       await refresh();
     } catch (err) {
@@ -816,11 +959,24 @@
     const target = event.target;
     if (target instanceof HTMLElement && target.closest('input, textarea, select, [contenteditable]')) return;
     event.preventDefault();
-    if (editing) { if (!busy) editing = false; return; }
+    if (editing) { editor?.requestLeave(() => (editing = false)); return; }
     view = back(view);
   }
 
+  // A whole match can start and finish while the tray has suspended all polls.
+  // Refresh once when shown even when the visible recorder counters are unchanged.
+  let suspended = false;
+  function resumeReview() {
+    if (!suspended) return;
+    suspended = false;
+    void refresh().then(() => {
+      void loadThumbnails();
+      if (view.kind === 'session') void loadSessionMarkers(view.id);
+    });
+  }
+
   onMount(() => {
+    suspended = document.hidden;
     // Thumbnails are requested per clip, so they must wait for the list to arrive — which
     // is why this is one sequential step rather than three independent ones.
     void (async () => {
@@ -844,37 +1000,84 @@
   });
 </script>
 
-<svelte:window onkeydown={onKeydown} />
+<svelte:window onkeydown={onKeydown} onfocus={resumeReview} />
+<svelte:document onvisibilitychange={() => {
+  if (document.hidden) suspended = true;
+  else resumeReview();
+}} />
 
 <div class="shell">
   <NavRail
     active={railOf(view)}
     healthAttention={healthBadge(health)}
-    onNavigate={(rail: RailView) => { editing = false; view = navigate(view, rail); }}
+    onNavigate={goTo}
   />
 
   <div class="content">
     <RecorderBar
+      {source}
       status={recording}
       autoRecordEnabled={settings?.auto_record ?? false}
       {app}
-      busy={recordingBusy}
+      busy={recordingBusy || transfer?.operation === 'backup' || transfer?.operation === 'restore' || transfer?.operation === 'reconnect'}
+      {settings}
+      onStartScreen={startScreenRecording}
       onStart={startRecording}
       onStop={stopRecording}
       onClip={saveClip}
       onScreenshot={screenshotNow}
-      onOpenHealth={() => (view = navigate(view, 'health'))}
+      onOpenHealth={() => goTo('health')}
+    />
+
+    {#if transfer}
+      <section class="transfer" aria-label="Library transfer">
+        {#if transfer.operation === 'render'}
+          <strong>Rendering sequence</strong>
+          <progress aria-label="Rendering MP4"></progress>
+        {:else if importing}
+          <strong>Importing MP4</strong>
+          <progress aria-label="Checking video"></progress>
+        {:else}
+          <strong>{transfer.operation === 'backup' ? 'Backing up' : transfer.operation === 'reconnect' ? 'Reconnecting file' : 'Restoring library'}</strong>
+          <progress max={Math.max(1, transfer.total)} value={transfer.total ? transfer.written : undefined}
+            aria-label="Bytes copied"></progress>
+          <span class="num muted">{transfer.total ? formatBytes(transfer.written) + ' / ' + formatBytes(transfer.total) : 'Preparing…'}</span>
+        {/if}
+        <button type="button" class="ghost" disabled={transfer.cancelling} onclick={cancelTransfer}>
+          {transfer.cancelling ? 'Cancelling…' : transfer.operation === 'render' ? 'Cancel render' : importing ? 'Cancel import' : 'Cancel transfer'}
+        </button>
+      </section>
+    {/if}
+
+    <AutomaticReview
+      {source} {sessions}
+      ready={loaded && recording !== null && !recordingBusy && !busy && !transfer}
+      status={recording}
+      recording={recording?.running ?? false}
+      onChanged={(id, reel) => {
+        if (selectedSessionId === id) void loadSessionMarkers(id);
+        if (reel) void refresh().then(loadThumbnails);
+      }}
+      onNotice={(text) => (notice = text)}
     />
 
     <main class="view">
       {#if view.kind === 'library'}
         <section class="library" data-region="library">
           {#if editing}
-            <SequenceEditor clips={picked} {busy} onSave={assembleSequence} onCancel={() => (editing = false)} />
+            <SequenceEditor bind:this={editor} clips={picked} library={items} {busy}
+              onProtect={protectProjectClips} onSave={assembleSequence} onCancel={() => (editing = false)} />
           {:else}
             <div class="view-head">
               <h2>Library</h2>
-              <span class="muted">{visibleClips.length} {visibleClips.length === 1 ? 'item' : 'items'}</span>
+              <span class="muted count">{visibleClips.length} {visibleClips.length === 1 ? 'item' : 'items'}</span>
+              <button type="button" class="ghost" disabled={busy || importing}
+                title="Copy a local H.264 MP4 with up to one AAC track. Up to 4 GiB and two hours."
+                onclick={importClip}>{importing ? 'Checking MP4…' : 'Import MP4'}</button>
+              {#if hasProjects()}
+                <button type="button" class="ghost" disabled={busy}
+                  onclick={() => { combineIds = []; editing = true; }}>Projects</button>
+              {/if}
             </div>
             <ClipFilterBar
               {filter}
@@ -906,12 +1109,12 @@
                   {busy}
                   onSelect={(id) => (view = openClip(id))}
                   onFavourite={toggleFavourite}
-                  onDelete={(id) => libraryScope === 'deleted' ? deleteClip(id, clipName(id)) : setTrashed(id, true)}
-                  onRestore={(id) => setTrashed(id, false)}
-                  onCopy={(id) =>
-                    osAction(() => source.copyClipToClipboard(id), 'Clip file copied to the clipboard.')}
-                  onReveal={(id) => osAction(() => source.revealClip(id), null)}
-                  onDragOut={(id) => osAction(() => source.dragClipOut(id), null)}
+                  onDelete={(id, stamp) => libraryScope === 'deleted' ? deleteClip(id, stamp, clipName(id)) : setTrashed(id, stamp, true)}
+                  onRestore={(id, stamp) => setTrashed(id, stamp, false)}
+                  onCopy={(id, stamp) =>
+                    osAction(() => source.copyClipToClipboard(id, stamp), 'Clip file copied to the clipboard.')}
+                  onReveal={(id, stamp) => osAction(() => source.revealClip(id, stamp), null)}
+                  onDragOut={(id, stamp) => osAction(() => source.dragClipOut(id, stamp), null)}
                   {combineIds}
                   onToggleCombine={toggleCombine}
                   hotkey={app?.hotkey.chord ?? null}
@@ -929,19 +1132,20 @@
           </div>
           {#if selected !== null}
             {@const clip = selected}
-            {#key clip.id}
+            {#key clip.id + ':' + clip.createdAtMs}
               <ClipDetail
                 clip={clip}
+                {clips}
                 {busy}
-                onTrim={(range) => trimClip(clip.id, range)}
-                onFavourite={(favourite) => toggleFavourite(clip.id, favourite)}
-                onRename={(title) => renameClip(clip.id, title)}
-                onTags={(tags) => setClipTags(clip.id, tags)}
+                onTrim={(range) => trimClip(clip, range)}
+                onFavourite={(favourite) => toggleFavourite(clip.id, clip.createdAtMs, favourite)}
+                onRename={(title) => renameClip(clip, title)}
+                onTags={(tags) => setClipTags(clip, tags)}
                 onCopy={() =>
-                  osAction(() => source.copyClipToClipboard(clip.id), 'Clip file copied to the clipboard.')}
-                onReveal={() => osAction(() => source.revealClip(clip.id), null)}
-                onAudioLayout={(id) => source.clipAudioLayout(id)}
-                onExport={(preset, audio) => exportClip(clip.id, preset, audio)}
+                  osAction(() => source.copyClipToClipboard(clip.id, clip.createdAtMs), 'Clip file copied to the clipboard.')}
+                onReveal={() => osAction(() => source.revealClip(clip.id, clip.createdAtMs), null)}
+                onAudioLayout={(id) => source.clipAudioLayout(id, clip.createdAtMs)}
+                onExport={(preset, audio, video) => exportClip(clip.id, clip.createdAtMs, preset, audio, video)}
               />
             {/key}
           {/if}
@@ -956,6 +1160,7 @@
             <SessionList
               {sessions}
               selectedId={selectedSessionId}
+              activeSession={recording?.running ? recording.active_session ?? null : null}
               onSelect={selectSession}
               onFavourite={toggleSessionFavourite}
               onDelete={deleteSession}
@@ -964,17 +1169,19 @@
           <div class="detail" data-region="session-page">
             {#if selectedSession !== null}
               {@const session = selectedSession}
-              {#key session.id}
+              {#key session.id + '-' + session.startedAtMs}
                 <SessionDetail
                   {session}
+                  {source}
+                  onMarkersChanged={() => { if (selectedSessionId === session.id) void loadSessionMarkers(session.id); }}
                   events={sessionEvents}
                   matches={sessionMatches}
                   onExtractMatch={extractMatch}
                   onExtractHighlights={extractHighlights}
                   {busy}
                   onExtract={extractClip}
-                  onFavourite={(favourite) => toggleSessionFavourite(session.id, favourite)}
-                  onDelete={() => deleteSession(session.id)}
+                  onFavourite={(favourite) => toggleSessionFavourite(session.id, session.startedAtMs, favourite)}
+                  onDelete={() => deleteSession(session.id, session.startedAtMs)}
                 />
               {/key}
             {:else if loaded}
@@ -990,6 +1197,11 @@
           {#if stats !== null}
             <StoragePanel
               {stats}
+              canTransfer={!!recording && !recording.running && !recording.watching_games && !recordingBusy && !importing}
+              empty={!clips.length && !sessions.length && !stats.missing_count && !stats.missing_sessions}
+              onTransfer={transferLibrary}
+              onListMissing={() => source.listMissing()}
+              onReconnect={transferLibrary}
               {busy}
               onPruneMissing={pruneMissing}
               onOpenDataDir={() => osAction(() => source.openDataDir(), null)}
@@ -1013,7 +1225,7 @@
               onInstallGsi={installGsi}
               {settings}
               {recording}
-              {busy}
+              busy={busy || importing}
               onApply={updateSettings}
               onEncoderSaved={refreshSettings}
               onChooseClipsDir={() => source.chooseClipsDir()}
@@ -1023,17 +1235,28 @@
         </section>
       {/if}
     </main>
+    <Toasts
+      {error}
+      {notice}
+      onDismissError={() => (error = null)}
+      onDismissNotice={() => (notice = null)}
+    />
   </div>
-
-  <Toasts
-    {error}
-    {notice}
-    onDismissError={() => (error = null)}
-    onDismissNotice={() => (notice = null)}
-  />
 </div>
 
 <style>
+  .transfer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--s-2);
+    padding: var(--s-1) var(--s-4);
+    border-bottom: 1px solid var(--border);
+    font: var(--t-small);
+  }
+  .transfer progress { accent-color: var(--accent); }
+  .library .view-head { flex-wrap: wrap; align-items: center; }
+  .library .count { margin-right: auto; }
   .library-note {
     padding: 0 var(--s-5) var(--s-3);
     font: var(--t-small);

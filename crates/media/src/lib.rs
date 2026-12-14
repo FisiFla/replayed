@@ -11,6 +11,8 @@ pub mod binaries;
 pub mod edit;
 pub mod export;
 pub mod fragments;
+pub mod import;
+pub mod montage;
 pub mod probe;
 
 pub use binaries::{wait_with_deadline, FfmpegBinaries};

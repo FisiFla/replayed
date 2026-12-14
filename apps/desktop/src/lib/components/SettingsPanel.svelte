@@ -19,22 +19,26 @@
     WatchGame,
   } from '../types';
   import {
+    HOTKEY_FIELDS,
     QUALITY_OPTIONS,
     automaticUpdate,
-    chordProblem,
     automaticWarning,
     captureUpdate,
     defaultWatchName,
+    eventGames,
     deviceOptions,
+    hotkeyProblem,
+    hotkeyUpdate,
     monitorIndex,
-    normaliseChord,
     sameWatchList,
     watchListProblem,
+    type HotkeyDraft,
   } from '../settings';
-  import { tauriIpc, type ClipSource } from '../ipc';
+  import { tauriIpc, errorMessage, type ClipSource } from '../ipc';
   import GameProfile from './GameProfile.svelte';
   import EncoderPanel from './EncoderPanel.svelte';
   import UpdaterPanel from './UpdaterPanel.svelte';
+  import RecordingSetup from './RecordingSetup.svelte';
 
   interface Props {
     source?: ClipSource;
@@ -44,7 +48,7 @@
     recording: RecordingStatus | null;
     /** A command is in flight; the apply buttons are held while it is. */
     busy?: boolean;
-    onApply: (update: SettingsUpdate) => void;
+    onApply: (update: SettingsUpdate) => void | Promise<boolean>;
     /**
      * Open the OS folder picker for the clips directory, through the backend.
      *
@@ -93,15 +97,24 @@
   let fpsText = $state('60');
   let outputSize = $state('');
   let micEnabled = $state(false);
+  let micForceMono = $state(false);
   let saveSession = $state(false);
   let autoRecord = $state(false);
+  let watchOnLaunch = $state(false);
+  let choosingGame = $state(false);
+  let gamePickerError = $state('');
   let startWithSystem = $state(false);
-  let clipHotkey = $state('');
+  let clipNotifications = $state(true);
+  let eventNotifications = $state(false);
+  const hotkeys = $state<HotkeyDraft>({
+    clip_hotkey: '', toggle_recording_hotkey: '', bookmark_hotkey: '', screenshot_hotkey: '',
+  });
   let quality = $state('balanced');
   let monitorText = $state('0');
   let windowTitle = $state('');
   let micDevice = $state('');
   let outputDevice = $state('');
+  let audioMode = $state<'app' | 'system' | 'off'>('app');
   let applicationAudio = $state('');
   /** The watch list draft: the entries the panel would write. */
   let watchGames = $state<WatchGame[]>([]);
@@ -122,14 +135,23 @@
     if (previous?.fps !== settings.fps) fpsText = String(settings.fps);
     if (previous?.output_size !== settings.output_size) outputSize = settings.output_size;
     if (previous?.mic_enabled !== settings.mic_enabled) micEnabled = settings.mic_enabled;
+    if (previous?.mic_force_mono !== settings.mic_force_mono) micForceMono = settings.mic_force_mono;
     if (previous?.save_session !== settings.save_session) saveSession = settings.save_session;
     if (previous?.auto_record !== settings.auto_record) autoRecord = settings.auto_record;
+    if (previous?.watch_on_launch !== settings.watch_on_launch) watchOnLaunch = settings.watch_on_launch;
+    if (previous?.clip_notifications !== settings.clip_notifications) clipNotifications = settings.clip_notifications;
+    if (previous?.event_notifications !== settings.event_notifications) eventNotifications = settings.event_notifications;
     if (previous?.start_with_system !== settings.start_with_system) startWithSystem = settings.start_with_system;
-    if (previous?.clip_hotkey !== settings.clip_hotkey) clipHotkey = settings.clip_hotkey;
+    for (const { key } of HOTKEY_FIELDS) {
+      if (previous?.[key] !== settings[key]) hotkeys[key] = settings[key];
+    }
     if (previous?.quality !== settings.quality) quality = settings.quality;
     if (previous?.capture_monitor !== settings.capture_monitor) monitorText = String(settings.capture_monitor);
     if (previous?.capture_window !== settings.capture_window) windowTitle = settings.capture_window;
     if (previous?.mic_device !== settings.mic_device) micDevice = settings.mic_device;
+    if (previous?.game_audio !== settings.game_audio || previous?.audio_enabled !== settings.audio_enabled) {
+      audioMode = settings.audio_enabled ? settings.game_audio : 'off';
+    }
     if (previous?.output_device !== settings.output_device) outputDevice = settings.output_device;
     if (previous?.application_audio !== settings.application_audio) applicationAudio = settings.application_audio;
     if (!previous || !sameWatchList(previous.watch_games, settings.watch_games)) {
@@ -144,18 +166,22 @@
   const fpsValid = $derived(fps !== null && fps >= 1 && fps <= 240);
   const monitor = $derived(monitorIndex(monitorText));
   const appExe = $derived(applicationAudio.trim());
+  const audioConflict = $derived(
+    audioMode !== 'app' && appExe !== '' ? 'Clear the separate application or choose Game only.'
+    : audioMode === 'off' && micEnabled ? 'Turn off the microphone to record video only.'
+    : null,
+  );
   const invalidApp = $derived(appExe !== '' &&
     (appExe.length > 255 || !/^[^\\/:*?"<>|]+\.exe$/i.test(appExe)));
   const recorderActive = $derived(recording !== null && (recording.running || recording.watching_games));
   /** The watch list's own validity, stated as the sentence to fix (or `null`). */
   const watchProblem = $derived(watchListProblem(watchGames));
   /** Automatic recording on, nothing kept: the parity-tier half the user would otherwise miss. */
+  const availableGames = $derived(eventGames.filter((entry) => !watchGames.some((game) =>
+    game.exe.split(/[\\/]/).at(-1)?.toLowerCase() === entry.exe.toLowerCase())));
   const automaticNote = $derived(watchGames.some((g) => !g.capture)
     ? automaticWarning({ autoRecord, saveSession }) : null);
-  /** What is wrong with the typed chord, or `null`. The backend parses it again on the way in. */
-  const hotkeyProblem = $derived(chordProblem(clipHotkey));
-  /** The chord this process holds, for "what is in force now" beside the draft. */
-  const hotkeyNow = $derived(hotkeyInForce === null ? 'nothing' : hotkeyInForce);
+  const shortcutProblem = $derived(hotkeyProblem(hotkeys));
   const isDefault = $derived(
     (key: string) => settings?.defaulted.includes(key) ?? false,
   );
@@ -186,17 +212,19 @@
 
   function applyCapture() {
     if (!fpsValid || fps === null) return;
-    if (monitor === null || settings === null || invalidApp) return;
+    if (monitor === null || settings === null || invalidApp || audioConflict) return;
     onApply(
       captureUpdate(settings, {
         fps,
         outputSize,
         micEnabled,
+        micForceMono,
         quality,
         monitor,
         window: windowTitle,
         micDevice,
         outputDevice,
+        audioMode,
         applicationAudio,
       }),
     );
@@ -219,21 +247,31 @@
     onApply({ start_with_system: startWithSystem });
   }
 
-  /**
-   * Save the clip hotkey.
-   *
-   * The chord is registered once at startup and owned until the process exits, so this cannot
-   * make it live: the backend checks the chord is free (on Windows) before writing it, and the
-   * notice says which chord stays in force until a restart.
-   */
-  function applyHotkey() {
-    if (hotkeyProblem !== null) return;
-    onApply({ clip_hotkey: normaliseChord(clipHotkey) });
+  function applyHotkeys() {
+    if (!settings || shortcutProblem) return;
+    onApply(hotkeyUpdate(settings, hotkeys));
   }
 
   function applyAutomatic() {
     if (settings === null || watchProblem !== null) return;
-    onApply(automaticUpdate(settings, { autoRecord, saveSession, watch: watchGames }));
+    const changes = automaticUpdate(settings, { autoRecord, saveSession, watch: watchGames });
+    const arm = autoRecord && watchOnLaunch;
+    if (settings.watch_on_launch !== arm) changes.watch_on_launch = arm;
+    onApply(changes);
+  }
+
+  async function chooseGame() {
+    if (busy || choosingGame) return;
+    choosingGame = true;
+    gamePickerError = '';
+    try {
+      const file = await source.chooseGameExe();
+      if (file) newExe = file;
+    } catch (e) {
+      gamePickerError = errorMessage(e);
+    } finally {
+      choosingGame = false;
+    }
   }
 
   /**
@@ -269,40 +307,44 @@
   const SECTIONS = [
     { id: 'settings-library', label: 'Library' },
     { id: 'settings-startup', label: 'Startup' },
-    { id: 'settings-hotkey', label: 'Clip hotkey' },
+    { id: 'settings-hotkey', label: 'Hotkeys' },
     { id: 'settings-capture', label: 'Capture' },
     { id: 'settings-encoder', label: 'Encoder' },
     { id: 'settings-automatic', label: 'Automatic recording' },
     { id: 'settings-games', label: 'Game integrations' },
+    { id: 'settings-notifications', label: 'Notifications' },
+    { id: 'settings-setup', label: 'Settings backup' },
     { id: 'settings-updates', label: 'Updates' },
   ];
   let activeSection = $state('settings-library');
 
+  let subnav = $state<HTMLElement>();
+  let jumpPosition = -1;
+
   function jumpTo(id: string) {
     activeSection = id;
     document.getElementById(id)?.scrollIntoView({ block: 'start' });
+    // The last sections share the same clamped scroll position. Keep the
+    // requested button selected until the user actually scrolls away.
+    jumpPosition = subnav?.closest('.page')?.scrollTop ?? -1;
   }
 
-  /** Highlight the section nearest the top of the view as it scrolls (no-op without the API). */
   $effect(() => {
-    if (settings === null || typeof IntersectionObserver === 'undefined') return;
-    const seen = new Set<string>();
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) seen.add(entry.target.id);
-          else seen.delete(entry.target.id);
-        }
-        const first = SECTIONS.find((section) => seen.has(section.id));
-        if (first) activeSection = first.id;
-      },
-      { rootMargin: '0px 0px -60% 0px' },
-    );
-    for (const section of SECTIONS) {
-      const el = document.getElementById(section.id);
-      if (el) observer.observe(el);
+    if (settings === null) return;
+    const page = subnav?.closest('.page');
+    if (!page) return;
+    function followScroll() {
+      if (!page || page.scrollTop === jumpPosition) return;
+      jumpPosition = -1;
+      const top = page.getBoundingClientRect().top + 16;
+      const atEnd = page.scrollTop + page.clientHeight >= page.scrollHeight - 1;
+      activeSection = (atEnd ? SECTIONS.at(-1) : SECTIONS.find((section) => {
+        const element = document.getElementById(section.id);
+        return element && element.getBoundingClientRect().bottom > top;
+      }))?.id ?? 'settings-library';
     }
-    return () => observer.disconnect();
+    page.addEventListener('scroll', followScroll);
+    return () => page.removeEventListener('scroll', followScroll);
   });
 </script>
 
@@ -313,7 +355,7 @@
 
   {#if settings !== null}
     <div class="layout">
-    <nav class="subnav" aria-label="Settings sections">
+    <nav bind:this={subnav} class="subnav" aria-label="Settings sections">
       {#each SECTIONS as section (section.id)}
         <button
           type="button"
@@ -378,30 +420,38 @@
     </div>
 
     <div class="group" id="settings-hotkey">
-      <h3>Clip hotkey</h3>
-      <div class="row">
-        <label class="field">
-          <span>Chord {#if isDefault('hotkeys.clip')}<span class="muted">(default)</span>{/if}</span>
-          <input
-            type="text"
-            value={clipHotkey}
-            oninput={(event) => (clipHotkey = event.currentTarget.value)}
-            placeholder="Ctrl+F8"
-            aria-describedby="hotkey-now"
-            disabled={busy}
-          />
-        </label>
-      </div>
-      <p class="muted footnote" id="hotkey-now">
-        In force now: <kbd>{hotkeyNow}</kbd>. A saved chord is checked free before it is written —
-        another application, or another replayed, can hold it — and takes effect when replayed
-        restarts, because the chord is registered once at startup and owned until exit.
+      <h3>Global hotkeys</h3>
+      <p class="muted footnote" id="hotkey-help">
+        Type a shortcut like Ctrl+F8. Save clip needs a hotkey. Leave any other field blank to disable it.
       </p>
-      {#if hotkeyProblem !== null}
-        <p class="invalid">{hotkeyProblem}</p>
+      <div class="row hotkeys">
+        {#each HOTKEY_FIELDS as { key, label } (key)}
+          <label class="field">
+            <span>{label} {#if key === 'clip_hotkey' && isDefault('hotkeys.clip')}<span class="muted">(default)</span>{/if}</span>
+            <input
+              type="text"
+              bind:value={hotkeys[key]}
+              placeholder={key === 'clip_hotkey' ? 'Ctrl+F8' : 'Off'}
+              aria-describedby={shortcutProblem ? 'hotkey-help hotkey-error' : 'hotkey-help'}
+              required={key === 'clip_hotkey'}
+              disabled={busy}
+            />
+          </label>
+        {/each}
+      </div>
+      <p class="muted footnote">
+        {#if hotkeyInForce}
+          The current clip hotkey is <kbd>{hotkeyInForce}</kbd>.
+        {:else}
+          No clip hotkey is active.
+        {/if}
+        Replayed checks availability on Windows before saving. Quit and reopen replayed to apply changes.
+      </p>
+      {#if shortcutProblem !== null}
+        <p class="invalid" id="hotkey-error" role="status">{shortcutProblem}</p>
       {/if}
-      <button type="button" onclick={applyHotkey} disabled={busy || hotkeyProblem !== null}>
-        Apply hotkey
+      <button type="button" onclick={applyHotkeys} disabled={busy || shortcutProblem !== null}>
+        Apply hotkeys
       </button>
     </div>
 
@@ -480,15 +530,43 @@
         Monitor 0 is the primary. A window title records that window instead; no match refuses to
         start. Windows only.
       </p>
+      <label class="field">
+        <span>Recording audio</span>
+        <select bind:value={audioMode} disabled={busy} aria-describedby="audio-mode-help">
+          <option value="app">Game only</option>
+          <option value="system">All desktop sound</option>
+          <option value="off">Video only</option>
+        </select>
+      </label>
+      <p class="muted footnote" id="audio-mode-help">
+        {#if audioMode === 'app'}
+          Captures a watched game and its child processes. If the game is missing, its track stays silent.
+          Requires Windows build 20348 or later.
+        {:else if audioMode === 'system'}
+          Everything playing on the selected output will be recorded, including calls and notifications.
+        {:else}
+          No sound will be recorded.
+        {/if}
+      </p>
       <label class="check">
         <input
           type="checkbox"
           checked={micEnabled}
           onchange={(event) => (micEnabled = event.currentTarget.checked)}
-          disabled={busy}
+          disabled={busy || (audioMode === 'off' && !micEnabled)}
         />
         <span>Record microphone {#if isDefault('mic.enabled')}<span class="muted">(default)</span>{/if}</span>
       </label>
+      {#if micEnabled}
+        <label class="check">
+          <input type="checkbox" bind:checked={micForceMono} aria-describedby="mic-mono-help"
+            disabled={busy || audioMode === 'off'} />
+          <span>Force mono {#if isDefault('mic.force_mono')}<span class="muted">(default)</span>{/if}</span>
+        </label>
+        <p class="muted footnote" id="mic-mono-help">
+          Mix both microphone channels equally so your voice plays in both ears.
+        </p>
+      {/if}
       <div class="row">
         <label class="field">
           <span>Microphone device {#if isDefault('mic.device')}<span class="muted">(default)</span>{/if}</span>
@@ -509,7 +587,7 @@
             value={outputDevice}
             onchange={(event) => (outputDevice = event.currentTarget.value)}
             onfocus={onRefreshAudioDevices}
-            disabled={busy || appExe !== ''}
+            disabled={busy || audioMode !== 'system'}
           >
             {#each outputOptions as option (option.value)}
               <option value={option.value}>{option.label}</option>
@@ -521,11 +599,15 @@
         <label class="field">
           <span>Separate application audio</span>
           <input type="text" placeholder="Discord.exe (optional)" bind:value={applicationAudio}
-            aria-describedby="application-help" aria-invalid={invalidApp} disabled={busy} />
+            aria-describedby="application-help" aria-invalid={invalidApp} disabled={busy || (audioMode !== 'app' && appExe === '')} />
         </label>
       </div>
       <p class="muted footnote" id="application-help">
-        {#if appExe === ''}
+        {#if audioConflict}
+          <span class="invalid" role="alert">{audioConflict}</span>
+        {:else if audioMode !== 'app'}
+          Choose Game only to record a second application separately.
+        {:else if appExe === ''}
           Enter an executable name to record that app and its child processes on a separate track.
           Leave blank to keep this off. The desktop device applies only to whole-desktop audio.
         {:else}
@@ -540,7 +622,7 @@
       {#if recorderActive}
         <p class="muted footnote">Stop recording or watching and start again to apply changes.</p>
       {/if}
-      <button type="button" onclick={applyCapture} disabled={busy || !fpsValid || monitor === null || invalidApp}>
+      <button type="button" onclick={applyCapture} disabled={busy || !fpsValid || monitor === null || invalidApp || !!audioConflict}>
         Apply capture
       </button>
     </div>
@@ -548,24 +630,36 @@
     <EncoderPanel
       {source}
       onSaved={onEncoderSaved}
-      shared={{ fps: settings.fps, output_size: settings.output_size }}
+      shared={{ fps: settings.fps, output_size: settings.output_size, bitrate_kbps: settings.bitrate_kbps }}
     />
 
     <div class="group" id="settings-automatic">
       <h3>Automatic recording</h3>
       <p class="muted">
-        Choose a capture mode for each game. Turn on automatic recording, apply your changes,
-        then press Start recording to watch for games.
+        Pick a mode for each game, apply the changes and press Start recording to watch now.
       </p>
       <label class="check">
         <input
           type="checkbox"
           checked={autoRecord}
-          onchange={(event) => (autoRecord = event.currentTarget.checked)}
+          onchange={(event) => {
+            autoRecord = event.currentTarget.checked;
+            if (!autoRecord) watchOnLaunch = false;
+          }}
           disabled={busy}
         />
         <span>Record watched games automatically {#if isDefault('games.auto_record')}<span class="muted">(default)</span>{/if}</span>
       </label>
+      <label class="check">
+        <input type="checkbox" checked={autoRecord && watchOnLaunch} disabled={busy || !autoRecord}
+          onchange={(event) => (watchOnLaunch = event.currentTarget.checked)}
+          aria-describedby="launch-watcher-note" />
+        <span>Watch for games when replayed opens</span>
+      </label>
+      <p class="muted footnote" id="launch-watcher-note">
+        This can start recording a detected game with your saved audio settings, even from the tray.
+        To launch at sign-in, also enable Start with Windows under Startup.
+      </p>
       <label class="check">
         <input
           type="checkbox"
@@ -586,8 +680,19 @@
       <h4>Watched games</h4>
       <p class="muted footnote">
         Default mode saves highlights for League, CS2 and Dota 2 when events are available.
-        All titles support hotkey clips. For Rocket League events, add RocketLeague.exe by process name and choose a mode.
+        All titles support hotkey clips. Add a game and choose a mode to use its event feed.
       </p>
+      {#if availableGames.length}
+        <div class="presets" role="group" aria-label="Games with event support">
+          {#each availableGames as preset (preset.exe)}
+            <button type="button" class="ghost" disabled={busy}
+              aria-label={'Add ' + preset.name}
+              onclick={() => (watchGames = [...watchGames, { ...preset }])}>
+              + {preset.name}
+            </button>
+          {/each}
+        </div>
+      {/if}
       <ul class="watch">
         {#each watchGames as game, index}
           <li>
@@ -609,9 +714,11 @@
             value={newExe}
             oninput={(event) => (newExe = event.currentTarget.value)}
             placeholder="RainbowSix.exe"
-            disabled={busy}
+            disabled={busy || choosingGame}
           />
         </label>
+        <button type="button" disabled={busy || choosingGame} onclick={chooseGame}
+          title="Use only the executable name. The game will stay closed.">Browse for game…</button>
         <label class="field">
           <span>Name <span class="muted">(optional)</span></span>
           <input
@@ -633,10 +740,11 @@
             <option value="live_client_api">Live Client Data API</option>
           </select>
         </label>
-        <button type="button" onclick={addWatchGame} disabled={busy || newExe.trim() === ''}>
+        <button type="button" onclick={addWatchGame} disabled={busy || choosingGame || newExe.trim() === ''}>
           Add game
         </button>
       </div>
+      {#if gamePickerError}<p class="invalid" role="alert">{gamePickerError}</p>{/if}
       {#if watchProblem !== null}
         <p class="invalid">{watchProblem}</p>
       {/if}
@@ -667,6 +775,48 @@
           {/if}
         </div>
       {/each}
+      <h4>World of Warcraft Retail</h4>
+      <p class="muted footnote">
+        Enable combat logging in game and choose the Logs folder under _retail_.
+        A watched Wow.exe profile can read new boss encounter results. Character names stay out of markers.
+      </p>
+      <div class="gsi-row">
+        <span>{settings.warcraft_logs_enabled ? 'Logs folder selected' : 'No folder selected'}</span>
+        <button type="button" disabled={busy || recorderActive}
+          onclick={() => onApply({ warcraft_logs_enabled: !settings?.warcraft_logs_enabled })}>
+          {settings.warcraft_logs_enabled ? 'Disconnect logs' : 'Choose Logs folder'}
+        </button>
+      </div>
+      {#if recorderActive}<p class="muted footnote">Stop recording or watching to change the log folder.</p>{/if}
+    </div>
+
+    <div class="group" id="settings-notifications">
+      <h3>Notifications</h3>
+      <label class="check">
+        <input type="checkbox" bind:checked={clipNotifications} disabled={busy} />
+        <span>Show a notification when a clip is saved</span>
+      </label>
+      <label class="check">
+        <input type="checkbox" bind:checked={eventNotifications} disabled={busy} />
+        <span>Show captured game events</span>
+      </label>
+      <p class="muted footnote">
+        Windows notifications can appear in monitor recordings. A clip alert shows the file name.
+        Event alerts group nearby markers and omit player names.
+      </p>
+      <button type="button" disabled={busy} onclick={() => onApply({
+        clip_notifications: clipNotifications, event_notifications: eventNotifications,
+      })}>Apply notifications</button>
+    </div>
+
+    <div class="group" id="settings-setup">
+      <h3>Settings backup</h3>
+      <RecordingSetup {source} {settings} {busy} {onApply}
+        idle={recording !== null && !recorderActive}
+        dirty={settings.fps !== fps || settings.output_size !== outputSize || settings.quality !== quality
+          || HOTKEY_FIELDS.some(({ key }) => settings?.[key] !== hotkeys[key])
+          || !sameWatchList(settings.watch_games, watchGames) || autoRecord !== settings.auto_record
+          || watchOnLaunch !== settings.watch_on_launch} />
     </div>
 
     <UpdaterPanel {recording} />
@@ -676,6 +826,7 @@
 </section>
 
 <style>
+  .presets { display: flex; flex-wrap: wrap; gap: var(--s-2); }
   .gsi-row {
     display: flex;
     align-items: center;
@@ -768,6 +919,10 @@
     display: grid;
     grid-template-columns: 1fr auto;
     gap: 8px;
+  }
+
+  .hotkeys {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .dir-row input {

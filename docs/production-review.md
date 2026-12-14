@@ -1,9 +1,10 @@
 # Production review for replayed 0.3.0-rc.1
 
-**Hold the Windows release.** The local candidate passed the Mac checks below. It still
-needs native Windows testing and a signed release rehearsal. This review covers the changes
-on top of [4320c66](https://github.com/FisiFla/replayed/commit/4320c662973fe15b75158f0d4c55d97d91e75f91)
-as of 13 December 2026. No tag or release was created.
+**Hold the public release pending the checks below.** The 14 December 2026
+candidate passed local and native Windows tests with generated recordings.
+Installation, real game matches and a signed update still need operator testing.
+No tag or release was created. This review includes the changes on top of
+[4320c66](https://github.com/FisiFla/replayed/commit/4320c662973fe15b75158f0d4c55d97d91e75f91).
 
 The review covered the capture, encoder, events, replay, media, recorder and store crates,
 the CLI, the Svelte frontend and Tauri shell, vendored code checks, dependencies,
@@ -16,7 +17,11 @@ The [verification ledger](verification-status.md) records earlier Windows runs s
 covers game profiles, match boundaries, separate application audio, editing and library
 recovery. [Verification §59](verification-status.md#59-windows-cli-capture-2026-12-13)
 records a native 4K30 NVENC clip with default output audio. The process-only clip
-was effectively silent. Verify that path with a known audible source before release.
+was effectively silent. [Verification §60](verification-status.md#60-offline-recording-and-editing-2026-12-14)
+records a separate two-process audio test with known signals, native editor and
+desktop checks, the 4K60 results under load and the [local feature comparison](local-parity.md).
+Validate process audio with the games and voice applications you intend to use.
+
 The table below describes the earlier candidate. The new build upgrades the
 index to v8 on first open and writes v2 settings on save. Follow the
 [backup and rollback instructions](runbooks/release-checklist.md#rollback-of-a-test-library)
@@ -56,6 +61,20 @@ Use [CONTRIBUTING.md](../CONTRIBUTING.md) for the test commands. The synthetic r
 check is `cargo --locked xtask verify --dev-software-encoder --seconds 30`. Its hardware
 checks are explicitly unavailable. Rebuild the CLI without test features before using it
 outside the harness.
+
+## Offline feature review, 14 December
+
+The latest pass covered the changes since
+[249e120](https://github.com/FisiFla/replayed/commit/249e120958e4c7768ec50555c9944fd82a3bacaf).
+The app remains a Windows pre-alpha. The highest-impact findings were these.
+
+| Area | Finding and fix | Remaining check |
+|---|---|---|
+| Privacy | A missing game could open the entire audio endpoint. Game-only capture now stays silent or reports an unsupported backend. The camera must close before a new recording can start. | Verify real game and voice process boundaries and camera permission on the target PC. |
+| File safety | A recycled database ID or redirected output could change an unrelated recording. Desktop operations check row versions, render privately and publish without replacing a destination. | Exercise external drives and interrupted transfers. Keep an independent backup. |
+| Video | Concurrent Intel encoder discovery crashed a process. GPU frames could be reused while a consumer held them, and a stalled writer could leave playback behind. Discovery is serialized, texture leases survive outstanding references and the writer recovers its timing. | 4K60 dropped frames on a heavily loaded RTX 3090. Lower the rate or resolution if the drop count climbs. |
+| Audio and editing | Zero-time input seeks lost the opening AAC samples on Windows. Some cuts leaked neighbouring audio. Whole-file renders start without seeking and edited cuts isolate decoders. | Check long projects and variable-rate footage on real storage. |
+| Review | A match could close before the final selected highlight was admitted. Live labels could also outlast the recording. The end boundary now follows admission, and only the active ID and start time can mark a row as recording. | Test each game feed live with consent. Missing events can still leave incomplete sessions. |
 
 ## Release gates
 

@@ -36,6 +36,9 @@ pub struct EventsSection {
     /// `[events]` table that leaves a key out parses, as `config.example.toml` says it may.
     #[serde(default = "default_lol_poll_enabled")]
     pub lol_poll_enabled: bool,
+    /// Optional Retail Logs directory. Only read for an explicit Wow.exe profile.
+    #[serde(default)]
+    pub warcraft_logs: String,
     /// The port the CS2 / Dota 2 GSI listener binds on loopback, or `0` to leave it off.
     #[serde(default = "default_gsi_port")]
     pub gsi_port: u16,
@@ -97,6 +100,32 @@ fn default_gsi_port() -> u16 {
 }
 
 impl EventsSection {
+    /// Watching a process alone must never grant access to logs. Full session
+    /// without any event rules works with or without an associated directory.
+    fn warcraft_dir(&self, games: &GamesSection) -> Result<Option<&Path>> {
+        if !games.auto_record {
+            return Ok(None);
+        }
+        let Some(game) = games.watch.iter().find(|g| wants_warcraft(g)) else {
+            return Ok(None);
+        };
+        let dir = Path::new(&self.warcraft_logs);
+        if self.warcraft_logs.is_empty() {
+            if game
+                .capture
+                .as_ref()
+                .is_some_and(|p| p.mode == CaptureMode::FullSession && p.events.is_empty())
+            {
+                return Ok(None);
+            }
+            anyhow::bail!("Choose your World of Warcraft Logs folder under Game integrations before enabling encounter events.");
+        }
+        crate::warcraft::validate_directory(dir).context(
+            "Choose the local World of Warcraft Logs folder again under Game integrations",
+        )?;
+        Ok(Some(dir))
+    }
+
     /// Validate overrides before either front-end arms a watcher. A disabled source
     /// cannot produce highlights or tell the recorder when a GSI match starts.
     pub fn validate_profiles(&self, games: &GamesSection) -> Result<()> {
@@ -105,11 +134,12 @@ impl EventsSection {
             return Ok(());
         }
         require_sources(games, self.lol_poll_enabled, self.gsi_port != 0)?;
+        self.warcraft_dir(games)?;
         if !self.mute_clips.is_empty()
             && games
                 .watch
                 .iter()
-                .any(|g| g.capture_mode() == Some(CaptureMode::Highlights))
+                .any(|g| g.capture.as_ref().is_some_and(|p| !p.events.is_empty()))
         {
             let policy = Policy::new(self, 0)?;
             for game in &games.watch {
@@ -157,6 +187,8 @@ impl EventsSection {
 
 /// Check both the requested configuration and the sources that actually started.
 /// Match boundaries and metadata come from the corresponding event feed.
+/// Full Session follows game presence independently. Its optional highlights
+/// must never prevent the whole session from recording if a feed is missing.
 fn require_sources(games: &GamesSection, lol: bool, gsi: bool) -> Result<()> {
     if !games.auto_record {
         return Ok(());
@@ -217,9 +249,9 @@ impl Policy {
         match source {
             replayed_events::Source::Lol => self.lol,
             replayed_events::Source::Gsi => self.gsi,
-            replayed_events::Source::Manual | replayed_events::Source::RocketLeague => {
-                ClipWindow::default()
-            }
+            replayed_events::Source::Manual
+            | replayed_events::Source::RocketLeague
+            | replayed_events::Source::Warcraft => ClipWindow::default(),
         }
     }
 }
@@ -229,6 +261,7 @@ impl Default for EventsSection {
     fn default() -> Self {
         Self {
             lol_poll_enabled: true,
+            warcraft_logs: String::new(),
             gsi_port: DEFAULT_GSI_PORT,
             gsi_ephemeral_port: false,
             mute_clips: Vec::new(),
@@ -747,9 +780,11 @@ enum Action {
 }
 
 fn action(watched: Option<&WatchedGame>, policy: &Policy, event: &GameEvent) -> Action {
-    // This opt-in feed must never contribute to a different game's inherited policy.
-    if event.source == replayed_events::Source::RocketLeague
-        && !watched.is_some_and(wants_rocket_league)
+    // Opt-in feeds must never contribute to a different game's inherited policy.
+    if (event.source == replayed_events::Source::RocketLeague
+        && !watched.is_some_and(wants_rocket_league))
+        || (event.source == replayed_events::Source::Warcraft
+            && !watched.is_some_and(wants_warcraft))
     {
         return Action::Ignore;
     }
@@ -763,12 +798,12 @@ fn action(watched: Option<&WatchedGame>, policy: &Policy, event: &GameEvent) -> 
         }
     }
     if let Some(profile) = watched.and_then(|g| g.capture.as_ref()) {
-        if policy.clips(event) {
-            if let Some(rule) = profile
-                .events
-                .iter()
-                .find(|r| r.kind == event.kind.as_tag())
-            {
+        if let Some(rule) = profile
+            .events
+            .iter()
+            .find(|r| r.kind == event.kind.as_tag())
+        {
+            if event.can_highlight(true) && !policy.muted_kind(event.kind) {
                 return Action::Clip(ClipWindow::new(rule.pre_seconds, rule.post_seconds));
             }
         }
@@ -796,6 +831,16 @@ fn same_recording(a: &Option<Arc<WatchedGame>>, b: &Option<Arc<WatchedGame>>) ->
         (None, None) => true,
         _ => false,
     }
+}
+
+// A matching end (or a new start replacing an incomplete match) closes the
+// current command queue. Submit the last highlight before routing it.
+fn closes_match(game: Option<&WatchedGame>, event: &GameEvent) -> bool {
+    matches!(event.kind, EventKind::GameStart | EventKind::GameEnd)
+        && game.is_some_and(|game| {
+            game.capture_mode() == Some(CaptureMode::FullMatch)
+                && Integration::of(game) == Integration::source_of(event)
+        })
 }
 
 /// A full-match boundary goes to the supervisor before the running check:
@@ -935,18 +980,27 @@ pub fn act_on_burst_until(
     }
     let media_now = || recorder.media_now_ms();
     let recv = stamp_on_receipt(rx, &media_now);
+    let game = current_game(recorder);
+    let mut boundary = None;
     let next = |wait| {
         let timed = recv(wait)?;
+        if closes_match(game.as_deref(), &timed.event) {
+            boundary = Some(timed.event);
+            return Err(RecvTimeoutError::Disconnected);
+        }
         if route_boundary(recorder, &timed.event) {
             return Err(RecvTimeoutError::Timeout);
         }
         Ok(timed)
     };
-    let game = current_game(recorder);
     if recorder.is_armed() && game.is_none() {
         return Ok(None);
     }
-    submit_burst(recorder, &game, first, next, policy, stop, false)?
+    let submitted = submit_burst(recorder, &game, first, next, policy, stop, false);
+    if let Some(event) = boundary {
+        route_boundary(recorder, &event);
+    }
+    submitted?
         .map(|answer| recorder.await_clip(answer))
         .transpose()
 }
@@ -1038,6 +1092,7 @@ pub type ClipHook = Box<dyn Fn(&RecordedClip) + Send + 'static>;
 /// thread and then the sources.
 pub struct EventDriver {
     rocket: Option<rocket_league::Handle>,
+    warcraft: Option<crate::warcraft::Handle>,
     reports: Vec<SourceReport>,
     gsi_bindings: Vec<GsiBinding>,
     stop: Arc<AtomicBool>,
@@ -1045,7 +1100,15 @@ pub struct EventDriver {
 }
 
 fn wants_rocket_league(game: &WatchedGame) -> bool {
-    Integration::of(game) == Some(Integration::RocketLeague)
+    wants_feed(game, Integration::RocketLeague)
+}
+
+fn wants_warcraft(game: &WatchedGame) -> bool {
+    wants_feed(game, Integration::Warcraft)
+}
+
+fn wants_feed(game: &WatchedGame, integration: Integration) -> bool {
+    Integration::of(game) == Some(integration)
         && matches!(
             game.capture_mode(),
             Some(CaptureMode::FullMatch | CaptureMode::Highlights | CaptureMode::FullSession)
@@ -1063,6 +1126,11 @@ impl EventDriver {
         on_clip: ClipHook,
     ) -> Result<Self> {
         let (sources, sink) = start_sources(app_dir, events);
+        let warcraft = events
+            .warcraft_dir(games)?
+            .map(|dir| crate::warcraft::spawn(dir, sink.clone()))
+            .transpose()
+            .context("starting the World of Warcraft log reader")?;
         let rocket = if games.auto_record && games.watch.iter().any(wants_rocket_league) {
             Some(
                 rocket_league::spawn(sink)
@@ -1090,6 +1158,7 @@ impl EventDriver {
             .context("spawning the game-event thread")?;
         Ok(Self {
             rocket,
+            warcraft,
             reports,
             gsi_bindings,
             stop,
@@ -1110,6 +1179,21 @@ impl EventDriver {
             };
             reports.push(SourceReport {
                 source: "Rocket League",
+                state,
+                detail: detail.into(),
+                gsi_port: None,
+                gsi_games: Vec::new(),
+            });
+        }
+        if let Some(reader) = &self.warcraft {
+            use crate::warcraft::State;
+            let (state, detail) = match reader.state() {
+                State::Waiting => (SourceState::Running, "Waiting for Wow.exe"),
+                State::Unavailable => (SourceState::Failed, "Waiting for a local combat log. Check combat logging and the selected Logs folder."),
+                State::Ready => (SourceState::Running, "Watching the local combat log for encounter results"),
+            };
+            reports.push(SourceReport {
+                source: "World of Warcraft",
                 state,
                 detail: detail.into(),
                 gsi_port: None,
@@ -1147,6 +1231,11 @@ pub(crate) fn drive(
     policy: &Policy,
     on_clip: &ClipHook,
 ) {
+    enum Stamped {
+        Event(TimedEvent, Option<Arc<WatchedGame>>),
+        Flush(mpsc::Sender<()>),
+    }
+
     // Stamp on receipt. Burst coalescing, index writes and notifications may
     // block the driver, but match boundaries must still reach the supervisor.
     let (stamped_tx, stamped) = mpsc::channel();
@@ -1161,16 +1250,25 @@ pub(crate) fn drive(
             while !stop.load(Ordering::Acquire) {
                 match events.recv_timeout(DRIVER_POLL) {
                     Ok(event) => {
+                        let game = current_game(recorder);
+                        if closes_match(game.as_deref(), &event) {
+                            // Wake gather_burst immediately, even when both events came
+                            // from one packet. Don't wait for post-roll or let a stuck
+                            // notification hold up the match supervisor indefinitely.
+                            let (ready, submitted) = mpsc::channel();
+                            if stamped_tx.send(Stamped::Flush(ready)).is_ok() {
+                                let _ = submitted.recv_timeout(DRIVER_POLL);
+                            }
+                        }
                         if route_boundary(recorder, &event) || !recorder.is_running() {
                             continue;
                         }
-                        let game = current_game(recorder);
                         if recorder.is_armed() && game.is_none() {
                             continue;
                         }
                         let at_ms = recorder.media_now_ms();
                         if stamped_tx
-                            .send((TimedEvent { event, at_ms }, game))
+                            .send(Stamped::Event(TimedEvent { event, at_ms }, game))
                             .is_err()
                         {
                             break;
@@ -1212,18 +1310,21 @@ pub(crate) fn drive(
                 .map(Ok)
                 .unwrap_or_else(|| stamped.recv_timeout(DRIVER_POLL))
             {
-                Ok((first, game)) => {
+                Ok(Stamped::Flush(ready)) => {
+                    let _ = ready.send(());
+                }
+                Ok(Stamped::Event(first, game)) => {
                     if !recorder.is_running() || !same_recording(&game, &current_game(recorder)) {
                         continue;
                     }
                     // If the game changed during the quiet period, leave the first
                     // event of the new recording for the next burst.
-                    let next = |wait| {
-                        let (timed, source) = stamped.recv_timeout(wait)?;
-                        if same_recording(&game, &source) {
+                    let next = |wait| match stamped.recv_timeout(wait)? {
+                        Stamped::Event(timed, source) if same_recording(&game, &source) => {
                             Ok(timed)
-                        } else {
-                            pending = Some((timed, source));
+                        }
+                        other => {
+                            pending = Some(other);
                             Err(RecvTimeoutError::Disconnected)
                         }
                     };
@@ -1392,6 +1493,160 @@ mod tests {
     }
 
     #[test]
+    fn optional_full_session_rules_never_make_an_event_feed_a_start_requirement() {
+        use replayed_events::process::{CaptureProfile, HighlightRule};
+        for exe in ["cs2.exe", "dota2.exe", "League of Legends.exe"] {
+            let mut game = if exe == "League of Legends.exe" {
+                WatchedGame::by_live_client_api("Renamed", exe)
+            } else {
+                WatchedGame::by_process("Renamed", exe)
+            };
+            game.capture = Some(CaptureProfile {
+                mode: CaptureMode::FullSession,
+                events: vec![HighlightRule {
+                    kind: "kill".into(),
+                    pre_seconds: 1,
+                    post_seconds: 0,
+                }],
+            });
+            let mut games = GamesSection {
+                auto_record: true,
+                watch: vec![game],
+                ..GamesSection::default()
+            };
+            let mut events = EventsSection {
+                lol_poll_enabled: false,
+                gsi_port: 0,
+                ..EventsSection::default()
+            };
+            events.validate_profiles(&games).unwrap();
+            require_sources(&games, false, false).unwrap();
+            events.mute_clips.push("kill".into());
+            assert!(events
+                .validate_profiles(&games)
+                .unwrap_err()
+                .to_string()
+                .contains("muted"));
+            games.watch[0].capture.as_mut().unwrap().mode = CaptureMode::FullMatch;
+            assert!(require_sources(&games, false, false).is_err());
+            EventsSection::default().validate_profiles(&games).unwrap();
+            events.gsi_port = DEFAULT_GSI_PORT;
+            events.lol_poll_enabled = true;
+            assert!(events
+                .validate_profiles(&games)
+                .unwrap_err()
+                .to_string()
+                .contains("muted"));
+        }
+    }
+
+    #[test]
+    fn additional_feed_markers_take_clips_only_under_the_matching_explicit_rule() {
+        use replayed_events::process::{CaptureProfile, HighlightRule};
+        use replayed_events::Source;
+        use EventKind::{
+            Demolition, GoalAssist, Headshot, KillStreak, LevelUp, RoundLost, RoundMvp, RoundWon,
+            Save,
+        };
+        for (exe, source, tag, kinds) in [
+            (
+                "cs2.exe",
+                Source::Gsi,
+                "cs2",
+                &[Headshot, RoundWon, RoundLost, RoundMvp][..],
+            ),
+            (
+                "dota2.exe",
+                Source::Gsi,
+                "dota2",
+                &[LevelUp, KillStreak][..],
+            ),
+            (
+                "RocketLeague.exe",
+                Source::RocketLeague,
+                "rocket_league",
+                &[Save, Demolition, GoalAssist][..],
+            ),
+            (
+                "Wow.exe",
+                Source::Warcraft,
+                "warcraft",
+                &[EventKind::BossKill, EventKind::Wipe][..],
+            ),
+        ] {
+            for &kind in kinds {
+                let mut policy = quick();
+                let event = GameEvent::new(source, kind, serde_json::json!({"game":tag}));
+                assert!(!policy.clips(&event));
+                let mut game = WatchedGame::by_process("Renamed", exe);
+                game.capture = Some(CaptureProfile {
+                    mode: CaptureMode::Highlights,
+                    events: vec![HighlightRule {
+                        kind: kind.as_tag().into(),
+                        pre_seconds: 14,
+                        post_seconds: 5,
+                    }],
+                });
+                validate_watch_list(std::slice::from_ref(&game)).unwrap();
+                assert_eq!(
+                    action(Some(&game), &policy, &event),
+                    Action::Clip(ClipWindow::new(14, 5))
+                );
+                policy.muted.push(kind);
+                assert_eq!(action(Some(&game), &policy, &event), Action::Marker);
+                game.exe = "League of Legends.exe".into();
+                assert_eq!(action(Some(&game), &policy, &event), Action::Ignore);
+                assert!(validate_watch_list(&[game]).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn encounters_require_a_profile_and_an_explicit_log_directory() {
+        use replayed_events::process::CaptureProfile;
+        use replayed_events::Source;
+        let mut games = GamesSection {
+            auto_record: true,
+            watch: vec![WatchedGame::by_process("Renamed", "WoW.exe")],
+            ..Default::default()
+        };
+        let mut events = EventsSection::default();
+        let marker = GameEvent::bare(Source::Warcraft, EventKind::BossKill);
+        assert_eq!(action(None, &quick(), &marker), Action::Ignore);
+        assert_eq!(
+            action(Some(&games.watch[0]), &quick(), &marker),
+            Action::Ignore
+        );
+        assert!(events.warcraft_dir(&games).unwrap().is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().canonicalize().unwrap().join("Logs");
+        std::fs::create_dir(&logs).unwrap();
+        games.watch[0].capture = Some(CaptureProfile {
+            mode: CaptureMode::FullSession,
+            events: vec![],
+        });
+        assert!(events.warcraft_dir(&games).unwrap().is_none());
+        games.watch[0].capture.as_mut().unwrap().mode = CaptureMode::FullMatch;
+        assert!(events.validate_profiles(&games).is_err());
+        events.warcraft_logs = logs.to_string_lossy().into_owned();
+        events.validate_profiles(&games).unwrap();
+        assert_eq!(events.warcraft_dir(&games).unwrap(), Some(logs.as_path()));
+        assert_eq!(
+            action(Some(&games.watch[0]), &quick(), &marker),
+            Action::Marker
+        );
+        games.watch[0].capture.as_mut().unwrap().mode = CaptureMode::Manual;
+        assert!(events.warcraft_dir(&games).unwrap().is_none());
+        assert_eq!(
+            action(Some(&games.watch[0]), &quick(), &marker),
+            Action::Ignore
+        );
+        games.watch[0].capture.as_mut().unwrap().mode = CaptureMode::FullMatch;
+        games.auto_record = false;
+        assert!(events.warcraft_dir(&games).unwrap().is_none());
+    }
+
+    #[test]
     fn rocket_league_requires_a_profile_and_never_targets_another_game() {
         use replayed_events::process::{CaptureProfile, HighlightRule};
         use replayed_events::Source;
@@ -1431,6 +1686,18 @@ mod tests {
             Source::RocketLeague,
             EventKind::GameEnd,
             serde_json::json!({"game": "rocket_league", "interrupted": true}),
+        );
+        assert_eq!(action(Some(&game), &policy, &interruption), Action::Marker);
+        game.capture.as_mut().unwrap().mode = CaptureMode::FullSession;
+        validate_watch_list(std::slice::from_ref(&game)).unwrap();
+        let finished = GameEvent::new(
+            Source::RocketLeague,
+            EventKind::GameEnd,
+            serde_json::json!({"game": "rocket_league"}),
+        );
+        assert_eq!(
+            action(Some(&game), &policy, &finished),
+            Action::Clip(ClipWindow::new(5, 0))
         );
         assert_eq!(action(Some(&game), &policy, &interruption), Action::Marker);
         game.exe = "dota2.exe".into();
@@ -1603,6 +1870,7 @@ mod tests {
             EventsSection::default(),
             EventsSection {
                 lol_poll_enabled: true,
+                warcraft_logs: String::new(),
                 gsi_port: 45671,
                 gsi_ephemeral_port: false,
                 mute_clips: Vec::new(),

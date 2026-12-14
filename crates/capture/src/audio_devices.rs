@@ -27,6 +27,12 @@ pub struct AudioDevices {
     pub outputs: Vec<AudioDevice>,
 }
 
+/// An empty value selects the default. Windows accepts a NUL-terminated
+/// string, so an embedded terminator would silently select a different ID.
+pub fn valid_device_id(id: &str) -> bool {
+    !id.chars().any(char::is_control)
+}
+
 /// List the active endpoints. Off Windows there is nothing to choose between, so both lists are empty.
 pub fn list_audio_devices() -> anyhow::Result<AudioDevices> {
     #[cfg(windows)]
@@ -44,11 +50,11 @@ pub(crate) mod windows_impl {
     use super::{AudioDevice, AudioDevices};
     use crate::platform::init_com;
     use anyhow::{Context, Result};
-    use windows::core::{IUnknown, PCWSTR};
+    use windows::core::{IUnknown, Interface, PCWSTR};
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Media::Audio::{
         eCapture, eCommunications, eConsole, eRender, EDataFlow, IMMDevice, IMMDeviceEnumerator,
-        MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+        IMMEndpoint, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
     };
     use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ};
 
@@ -76,7 +82,12 @@ pub(crate) mod windows_impl {
     }
 
     /// The active endpoint with this id, or a message naming the id when it is gone.
-    pub(crate) fn device_by_id(enumerator: &IMMDeviceEnumerator, id: &str) -> Result<IMMDevice> {
+    pub(crate) fn device_by_id(
+        enumerator: &IMMDeviceEnumerator,
+        id: &str,
+        expected: EDataFlow,
+    ) -> Result<IMMDevice> {
+        anyhow::ensure!(super::valid_device_id(id), "invalid audio device ID");
         let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
         // SAFETY: `wide` is NUL-terminated and outlives the call.
         let device = unsafe { enumerator.GetDevice(PCWSTR(wide.as_ptr())) }.with_context(|| {
@@ -85,6 +96,15 @@ pub(crate) mod windows_impl {
                  disabled. Pick another device in Settings, or choose the Windows default"
             )
         })?;
+        // GetDevice looks up both inputs and outputs. A hand-edited file
+        // must not route an output into a microphone track or vice versa.
+        let endpoint: IMMEndpoint = device.cast().context("IMMDevice to IMMEndpoint")?;
+        // SAFETY: this is a live endpoint from the enumerator.
+        let flow = unsafe { endpoint.GetDataFlow() }.context("IMMEndpoint::GetDataFlow")?;
+        anyhow::ensure!(
+            flow == expected,
+            "the configured audio device {id:?} has the wrong direction for this track"
+        );
         // SAFETY: the device is alive.
         let state = unsafe { device.GetState() }.context("IMMDevice::GetState")?;
         anyhow::ensure!(
@@ -154,6 +174,15 @@ pub(crate) mod windows_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_id_cannot_be_truncated_to_another_endpoint() {
+        assert!(valid_device_id(""));
+        assert!(valid_device_id("{0.0.1.00000000}.{mic}"));
+        for id in ["mic\0suffix", "\0", "mic\n", "a\rb"] {
+            assert!(!valid_device_id(id));
+        }
+    }
 
     #[test]
     fn off_windows_there_is_nothing_to_choose_between() {

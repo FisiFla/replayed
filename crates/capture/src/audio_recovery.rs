@@ -95,11 +95,6 @@ impl<O: SourceOpener> RecoveringSource<O> {
         self.stream.as_ref().map(|(s, _)| s)
     }
 
-    #[cfg(test)]
-    pub fn opener(&self) -> &O {
-        &self.opener
-    }
-
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -111,6 +106,13 @@ impl<O: SourceOpener> RecoveringSource<O> {
     /// Take what the stream has, reopen it if it is lost or no longer wanted, and pad up to `now`
     /// when nothing is flowing. Only an error that is not a lost endpoint comes back.
     pub fn poll(&mut self, now: Duration) -> Result<()> {
+        // Check before draining. An old process tree or endpoint can still
+        // have packets queued after it stopped being the selected source.
+        if self.stream.is_some() && now >= self.next_switch_check {
+            self.next_switch_check = now + SWITCH_CHECK_INTERVAL;
+            self.check_switch();
+        }
+
         if let Some((stream, key)) = self.stream.as_mut() {
             match self.timeline.drain(stream, MAX_PACKETS_PER_POLL) {
                 Ok(true) => self.timeline.fill_to(now),
@@ -122,11 +124,6 @@ impl<O: SourceOpener> RecoveringSource<O> {
                 }
                 Err(e) => return Err(e),
             }
-        }
-
-        if self.stream.is_some() && now >= self.next_switch_check {
-            self.next_switch_check = now + SWITCH_CHECK_INTERVAL;
-            self.check_switch();
         }
 
         if self.stream.is_none() {
@@ -312,6 +309,20 @@ mod tests {
                 "block {i} sits on the timeline"
             );
         }
+    }
+
+    #[test]
+    fn a_detached_process_cannot_contribute_queued_audio_on_the_switch_poll() {
+        let stale = vec![Step::Packet(ms(990), 9)];
+        let opener = opener(vec![Some((stale, "process:123")), None], "waiting");
+        let mut source =
+            RecoveringSource::start(opener, AudioTimeline::new(FORMAT, ms(0)), ms(0)).unwrap();
+        source.poll(ms(1_000)).unwrap();
+        assert!(source.stream().is_none());
+        source.poll(ms(1_100)).unwrap(); // allow the timeline's 100 ms holdback
+        let samples = frames(&blocks(&mut source));
+        assert_eq!(samples.len(), 100 * BLOCK);
+        assert!(samples.iter().all(|sample| *sample == 0));
     }
 
     #[test]

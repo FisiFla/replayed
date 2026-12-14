@@ -16,12 +16,42 @@ import type {
   WatchGame,
 } from './types';
 
+// Match the setting names in the window, including in the recorder's restart instructions.
+const settingLabels: Record<string, string> = {
+  'storage.clips_dir': 'clips folder',
+  'encode.fps': 'frame rate',
+  'encode.output_size': 'output size',
+  'encode.bitrate_kbps': 'video quality',
+  'mic.enabled': 'microphone',
+  'mic.force_mono': 'mono microphone audio',
+  'mic.device': 'microphone device',
+  'capture.monitor': 'monitor',
+  'capture.window': 'window',
+  'capture.game_audio': 'game audio',
+  'audio.enabled': 'audio',
+  'capture.output_device': 'output device',
+  'capture.application_audio': 'application audio',
+  'events.warcraft_logs': 'World of Warcraft logs',
+  'recorder.save_session': 'full session video',
+  'games.auto_record': 'automatic recording',
+  'games.watch': 'watched games',
+  'app.start_with_system': 'start with Windows',
+  'app.watch_on_launch': 'watch on launch',
+  'app.clip_notifications': 'clip notifications',
+  'app.event_notifications': 'event notifications',
+};
+function displaySetting(key: string) {
+  if (key.startsWith('hotkeys.')) return 'hotkeys';
+  return settingLabels[key] ?? key.replaceAll(/[._]/g, ' ');
+}
+
 export function describeSettingsUpdate(outcome: UpdateSettingsOutcome): string {
-  const saved =
-    outcome.applied.length === 0
-      ? 'No changes.'
-      : `Saved ${outcome.applied.join(', ')}.`;
-  const restart = outcome.restart_reason === null ? '' : ` ${outcome.restart_reason}`;
+  const names = new Set(outcome.applied.map(displaySetting));
+  const saved = names.size === 0 ? 'No changes.' :
+    'Saved ' + new Intl.ListFormat('en').format(names) + '.';
+  const restart = outcome.restart_reason === null ? '' :
+    ' ' + outcome.restart_reason.replace(/\b[a-z_]+\.[a-z_]+\b/g, (key) =>
+      Object.hasOwn(settingLabels, key) ? displaySetting(key) : key);
   // The registry is a second truth: the setting can be saved while Windows was not changed, and
   // the notice is the only place that says so.
   const autostart = outcome.autostart === null ? '' : ` ${outcome.autostart.detail}`;
@@ -54,11 +84,13 @@ export function captureUpdate(
     fps: number;
     outputSize: string;
     micEnabled: boolean;
+    micForceMono: boolean;
     quality: string;
     monitor: number;
     window: string;
     micDevice: string;
     outputDevice: string;
+    audioMode: 'app' | 'system' | 'off';
     applicationAudio: string;
   },
 ): SettingsUpdate {
@@ -70,10 +102,16 @@ export function captureUpdate(
   if (draft.fps !== saved.fps) update.fps = draft.fps;
   if (draft.outputSize !== saved.output_size) update.output_size = draft.outputSize;
   if (draft.micEnabled !== saved.mic_enabled) update.mic_enabled = draft.micEnabled;
+  if (draft.micForceMono !== saved.mic_force_mono) update.mic_force_mono = draft.micForceMono;
   if (draft.quality !== saved.quality && draft.quality !== 'custom') update.quality = draft.quality;
   if (draft.monitor !== saved.capture_monitor) update.capture_monitor = draft.monitor;
   if (draft.window.trim() !== saved.capture_window) update.capture_window = draft.window.trim();
   if (draft.micDevice !== saved.mic_device) update.mic_device = draft.micDevice;
+  const audible = draft.audioMode !== 'off';
+  if (audible !== saved.audio_enabled) update.audio_enabled = audible;
+  if (draft.audioMode !== 'off' && draft.audioMode !== saved.game_audio) {
+    update.game_audio = draft.audioMode;
+  }
   if (draft.outputDevice !== saved.output_device) update.output_device = draft.outputDevice;
   if (draft.applicationAudio.trim() !== saved.application_audio) {
     update.application_audio = draft.applicationAudio.trim();
@@ -142,8 +180,8 @@ export function watchListProblem(games: WatchGame[]): string | null {
     if (game.signal === 'live_client_api' && key !== 'league of legends.exe') {
       return 'Only League of Legends can use the Live Client API.';
     }
-    if (profile?.mode === 'highlights') {
-      if (profile.events.length === 0) return game.name + ' needs at least one highlight event.';
+    if (profile) {
+      if (profile.mode === 'highlights' && profile.events.length === 0) return game.name + ' needs at least one highlight event.';
       for (const rule of profile.events) {
         if (!Number.isInteger(rule.pre_seconds) || rule.pre_seconds < 1 || rule.pre_seconds > 120 ||
             !Number.isInteger(rule.post_seconds) || rule.post_seconds < 0 || rule.post_seconds > 60) {
@@ -157,6 +195,15 @@ export function watchListProblem(games: WatchGame[]): string | null {
 
 const shared = ['kill', 'death', 'assist', 'game_end'];
 
+/** Known feeds are opt-in. Adding a preset only changes the unsaved watch list. */
+export const eventGames: readonly WatchGame[] = [
+  { name: 'League of Legends', exe: 'League of Legends.exe', signal: 'live_client_api' },
+  { name: 'Counter-Strike 2', exe: 'cs2.exe', signal: 'process' },
+  { name: 'Dota 2', exe: 'dota2.exe', signal: 'process' },
+  { name: 'Rocket League', exe: 'RocketLeague.exe', signal: 'process' },
+  { name: 'World of Warcraft', exe: 'Wow.exe', signal: 'process' },
+];
+
 /** Use the executable identity, independent of the label the player gave the watch. */
 export function highlightKinds(game: WatchGame): string[] {
   switch (basename(game.exe.trim()).toLowerCase()) {
@@ -164,12 +211,14 @@ export function highlightKinds(game: WatchGame): string[] {
       return [...shared, 'double_kill', 'triple_kill', 'quadra_kill', 'penta_kill', 'multikill',
         'first_blood', 'ace', 'dragon', 'baron', 'herald', 'void_grub', 'first_turret', 'turret',
         'inhibitor', 'objective'];
+    case 'wow.exe':
+      return ['boss_kill', 'wipe'];
     case 'rocketleague.exe':
-      return ['goal', 'crossbar_hit', 'game_end'];
+      return ['goal', 'crossbar_hit', 'game_end', 'save', 'demolition', 'goal_assist'];
     case 'cs2.exe':
-      return [...shared, 'bomb_planted', 'bomb_defused'];
+      return [...shared, 'bomb_planted', 'bomb_defused', 'headshot', 'round_won', 'round_lost', 'round_mvp'];
     case 'dota2.exe':
-      return [...shared];
+      return [...shared, 'kill_streak', 'level_up'];
     default:
       return [];
   }
@@ -229,7 +278,7 @@ export function automaticWarning(draft: { autoRecord: boolean; saveSession: bool
 /**
  * What is wrong with a chord the user typed, or `null` when the backend's parser would take it.
  *
- * A courtesy check, not the authority: `hotkeys.clip` is validated by
+ * A courtesy check, not the authority: the hotkeys are validated by
  * `replayed_events::hotkey::Hotkey::parse` on the way in, and this mirrors its vocabulary so a
  * typo is answered before a round trip. The shape is modifiers in any order (Ctrl, Alt, Shift),
  * then exactly one key: `F1`–`F24` or a single letter or digit.
@@ -251,6 +300,7 @@ export function chordProblem(chord: string): string | null {
       return `"${modifier}" is not a modifier: use Ctrl, Alt or Shift.`;
     }
   }
+  if (new Set(parts).size !== parts.length) return 'Use each modifier only once.';
   if (key === '' || (parts.length === 0 && ['ctrl', 'alt', 'shift'].includes(key))) {
     // A bare modifier (`Ctrl`, `Ctrl+`) is a chord with no key: it would register nothing.
     return 'A chord needs a keypress too, like Ctrl+F8.';
@@ -285,4 +335,37 @@ export function normaliseChord(chord: string): string {
     .filter((modifier) => modifiers.has(modifier))
     .map((modifier) => modifier.charAt(0).toUpperCase() + modifier.slice(1));
   return [...ordered, key.toUpperCase()].join('+');
+}
+
+export const HOTKEY_FIELDS = [
+  { key: 'clip_hotkey', label: 'Save clip' },
+  { key: 'toggle_recording_hotkey', label: 'Start or stop recording' },
+  { key: 'bookmark_hotkey', label: 'Add bookmark' },
+  { key: 'screenshot_hotkey', label: 'Take screenshot' },
+] as const;
+
+export type HotkeyDraft = Pick<SettingsDto, (typeof HOTKEY_FIELDS)[number]['key']>;
+
+/** Validate the final set, so a swap can be applied as one edit. */
+export function hotkeyProblem(draft: HotkeyDraft): string | null {
+  const assigned = new Map<string, string>();
+  for (const { key, label } of HOTKEY_FIELDS) {
+    const text = draft[key].trim();
+    if (text === '' && key !== 'clip_hotkey') continue;
+    const problem = chordProblem(text);
+    if (problem) return `${label} — ${problem}`;
+    const chord = normaliseChord(text);
+    const other = assigned.get(chord);
+    if (other) return `${other} and ${label} both use ${chord}. Choose distinct hotkeys.`;
+    assigned.set(chord, label);
+  }
+  return null;
+}
+
+export function hotkeyUpdate(saved: HotkeyDraft, draft: HotkeyDraft): SettingsUpdate {
+  const changes: SettingsUpdate = {};
+  for (const { key } of HOTKEY_FIELDS) {
+    if (draft[key] !== saved[key]) changes[key] = normaliseChord(draft[key]);
+  }
+  return changes;
 }

@@ -1,20 +1,19 @@
 //! Which audio the game track records: the game process alone, or everything the speakers play.
 //!
-//! Per-application capture (WASAPI process loopback) keeps Discord, music and notifications out
-//! of the clip. It needs a running game to target, so with none found, or where the OS cannot do
-//! it, the standard game track can use the default output. An explicitly isolated track
-//! has no endpoint factory and remains silent while its target is absent.
+//! A process input has no endpoint factory. Only an explicit system selection can open
+//! a render endpoint. A missing process, a failed activation or a lost stream leaves
+//! timed silence on that input until the process can be captured.
 
 use crate::audio_recovery::{SourceAbsent, SourceOpener};
 use crate::audio_timeline::PacketSource;
-use anyhow::Result;
-use serde::Deserialize;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 
 /// `[capture] game_audio`: what the game-audio track records.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GameAudioSource {
-    /// Only the running watched game and its child processes; the whole output when none is running.
+    /// Only the watched game and its child processes. Silent while unavailable.
     #[default]
     App,
     /// Everything the default output device plays.
@@ -24,23 +23,47 @@ pub enum GameAudioSource {
 /// Finds the process id of the game to capture, or `None` when no watched game is running.
 pub type GameFinder = Box<dyn FnMut() -> Option<u32> + Send>;
 
-/// Opens the two kinds of loopback stream; the WASAPI implementation, or a fake in tests.
-pub(crate) trait LoopbackFactory {
+/// Opens an output endpoint, or a fake in tests.
+pub(crate) trait EndpointFactory {
     type Stream: PacketSource;
-    fn open_process(&mut self, pid: u32) -> Result<Self::Stream>;
     /// The default output, with its key (see [`SourceOpener::wanted`]).
     fn open_system(&mut self) -> Result<(Self::Stream, String)>;
     fn system_key(&mut self) -> Result<String>;
 }
 
-/// Only the standard path owns a factory that can open the system output.
+/// Only the system path owns a factory that can open an output endpoint.
 /// The isolated path gets one capability, opening a single process tree by PID.
-pub(crate) enum LoopbackOpener<F: LoopbackFactory> {
-    Standard(GameAudioOpener<F>),
+pub(crate) enum LoopbackOpener<F: EndpointFactory> {
+    System {
+        factory: F,
+        announced: bool,
+    },
     Isolated {
         find: GameFinder,
         open_process: fn(u32) -> Result<F::Stream>,
     },
+}
+
+impl<F: EndpointFactory> LoopbackOpener<F> {
+    /// Build the endpoint factory lazily. Isolated capture works without an endpoint
+    /// and never acquires the ability to open one, even when activation fails.
+    pub fn select(
+        source: GameAudioSource,
+        find: Option<GameFinder>,
+        open_process: fn(u32) -> Result<F::Stream>,
+        endpoint: impl FnOnce() -> Result<F>,
+    ) -> Result<Self> {
+        match source {
+            GameAudioSource::App => Ok(Self::Isolated {
+                find: find.context("isolated audio needs a fresh process finder")?,
+                open_process,
+            }),
+            GameAudioSource::System => Ok(Self::System {
+                factory: endpoint()?,
+                announced: false,
+            }),
+        }
+    }
 }
 
 fn isolated_target(find: &mut GameFinder) -> Option<u32> {
@@ -48,12 +71,22 @@ fn isolated_target(find: &mut GameFinder) -> Option<u32> {
     find().filter(|pid| !matches!(*pid, 0 | 4 | u32::MAX))
 }
 
-impl<F: LoopbackFactory> SourceOpener for LoopbackOpener<F> {
+impl<F: EndpointFactory> SourceOpener for LoopbackOpener<F> {
     type Stream = F::Stream;
 
     fn open(&mut self) -> Result<(Self::Stream, String)> {
         match self {
-            Self::Standard(opener) => opener.open(),
+            Self::System { factory, announced } => {
+                // Log before the first potentially blocking call. Retries after a device
+                // loss can arrive twice a second and should not flood the normal log.
+                if !std::mem::replace(announced, true) {
+                    tracing::info!("game audio: opening the audio source: output endpoint (Windows default output unless configured)");
+                } else {
+                    tracing::debug!("game audio: reopening the output endpoint");
+                }
+                let (stream, key) = factory.open_system()?;
+                Ok((stream, format!("system:{key}")))
+            }
             Self::Isolated { find, open_process } => {
                 let pid = isolated_target(find).ok_or(SourceAbsent)?;
                 tracing::debug!(pid, "opening isolated application audio");
@@ -70,53 +103,10 @@ impl<F: LoopbackFactory> SourceOpener for LoopbackOpener<F> {
 
     fn wanted(&mut self) -> Result<String> {
         match self {
-            Self::Standard(opener) => opener.wanted(),
+            Self::System { factory, .. } => Ok(format!("system:{}", factory.system_key()?)),
             Self::Isolated { find, .. } => Ok(isolated_target(find)
                 .map(process_key)
                 .unwrap_or_else(|| "waiting".into())),
-        }
-    }
-}
-
-/// Opens the game's own audio when there is a game to target, and the whole output otherwise.
-pub(crate) struct GameAudioOpener<F> {
-    factory: F,
-    find_game: Option<GameFinder>,
-    /// A process whose activation failed, so it is not retried every check while it runs.
-    refused_pid: Option<u32>,
-    /// Whether an attempt has already been announced. The first one of a session is a line the
-    /// user reads; the retries that follow a lost device are debug lines, because they arrive
-    /// twice a second for as long as the device stays away.
-    announced: bool,
-}
-
-impl<F: LoopbackFactory> GameAudioOpener<F> {
-    /// `find_game` is `None` for whole-output capture.
-    pub fn new(factory: F, find_game: Option<GameFinder>) -> Self {
-        Self {
-            factory,
-            find_game,
-            refused_pid: None,
-            announced: false,
-        }
-    }
-
-    fn target(&mut self) -> Option<u32> {
-        let pid = (self.find_game.as_mut()?)()?;
-        (Some(pid) != self.refused_pid).then_some(pid)
-    }
-
-    /// Say what is about to be opened, before it is opened.
-    ///
-    /// The line is the point of the exercise: an open that hangs or fails must be visible in
-    /// the log *while* it is being waited for, because a backend that never comes up is
-    /// otherwise a silence with nothing to explain it. `first_attempt` separates the one
-    /// attempt a user reads from the retries a lost device produces.
-    fn announce(&self, what: &str, first_attempt: bool) {
-        if first_attempt {
-            tracing::info!("game audio: opening the audio source: {what}");
-        } else {
-            tracing::debug!(source = what, "game audio: opening the audio source");
         }
     }
 }
@@ -125,61 +115,12 @@ fn process_key(pid: u32) -> String {
     format!("process:{pid}")
 }
 
-impl<F: LoopbackFactory> SourceOpener for GameAudioOpener<F> {
-    type Stream = F::Stream;
-
-    fn open(&mut self) -> Result<(F::Stream, String)> {
-        // The first attempt of a session is the one a user reads; the retries a lost device
-        // produces are debug lines. Which one this is is decided before the first attempt,
-        // because the attempt itself is what may never return.
-        let first_attempt = !self.announced;
-        self.announced = true;
-        if let Some(pid) = self.target() {
-            self.announce(
-                &format!("the game process {pid} (process loopback)"),
-                first_attempt,
-            );
-            match self.factory.open_process(pid) {
-                Ok(stream) => {
-                    tracing::info!(
-                        pid,
-                        "game audio: capturing the game process only (process loopback)"
-                    );
-                    return Ok((stream, process_key(pid)));
-                }
-                Err(e) => {
-                    tracing::warn!(pid, error = %format!("{e:#}"), "game audio: per-application capture failed; capturing the whole output instead");
-                    self.refused_pid = Some(pid);
-                }
-            }
-        }
-        self.announce(
-            "everything the default output plays (endpoint loopback)",
-            first_attempt,
-        );
-        let (stream, key) = self.factory.open_system()?;
-        tracing::info!(
-            per_app = self.find_game.is_some(),
-            "game audio: capturing everything the default output plays (endpoint loopback)"
-        );
-        Ok((stream, format!("system:{key}")))
-    }
-
-    fn wanted(&mut self) -> Result<String> {
-        match self.target() {
-            Some(pid) => Ok(process_key(pid)),
-            None => Ok(format!("system:{}", self.factory.system_key()?)),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::audio_recovery::{RecoveringSource, SourceGone};
     use crate::audio_timeline::{AudioTimeline, PacketInfo};
     use crate::AudioFormat;
-    use anyhow::anyhow;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -205,27 +146,16 @@ mod tests {
 
     #[derive(Default)]
     struct Fake {
-        refuse_process: bool,
-        opened: Vec<String>,
         /// The log as it stood when the factory was asked to open: the proof that the
         /// attempt was announced before it was made.
         log_at_open: Vec<String>,
         logs: Log,
     }
 
-    impl LoopbackFactory for Fake {
+    impl EndpointFactory for Fake {
         type Stream = Tagged;
-        fn open_process(&mut self, pid: u32) -> Result<Tagged> {
-            if self.refuse_process {
-                return Err(anyhow!("activation refused"));
-            }
-            self.log_at_open = self.logs.lines();
-            self.opened.push(process_key(pid));
-            Ok(Tagged(2, true))
-        }
         fn open_system(&mut self) -> Result<(Tagged, String)> {
             self.log_at_open = self.logs.lines();
-            self.opened.push("system".into());
             Ok((Tagged(1, true), "speakers".into()))
         }
         fn system_key(&mut self) -> Result<String> {
@@ -363,42 +293,29 @@ mod tests {
     }
 
     #[test]
-    fn the_game_is_captured_alone_once_it_runs_and_the_output_again_after_it_exits() {
-        let (pid, find) = finder();
-        let opener = GameAudioOpener::new(Fake::default(), Some(find));
-        let format = AudioFormat {
-            sample_rate: 48_000,
-            channels: 2,
-        };
-        let ms = Duration::from_millis;
-        let mut source =
-            RecoveringSource::start(opener, AudioTimeline::new(format, ms(0)), ms(0)).unwrap();
-
-        *pid.lock().unwrap() = Some(42);
-        source.poll(ms(1_000)).unwrap();
-        *pid.lock().unwrap() = None;
-        source.poll(ms(2_000)).unwrap();
-        source.poll(ms(2_010)).unwrap();
-
-        let opened = &source_factory(&source).opened;
-        assert_eq!(opened, &["system", "process:42", "system"]);
-        assert_eq!(source.generation(), 3);
-    }
-
-    fn source_factory(source: &RecoveringSource<GameAudioOpener<Fake>>) -> &Fake {
-        &source.opener().factory
+    fn the_default_requires_a_target_finder_instead_of_opening_an_endpoint() {
+        let result = LoopbackOpener::<Fake>::select(
+            GameAudioSource::default(),
+            None,
+            |_| panic!("no finder"),
+            || panic!("implicit system output"),
+        );
+        assert!(result.is_err());
     }
 
     fn isolated(find: GameFinder) -> RecoveringSource<LoopbackOpener<Fake>> {
-        let opener = LoopbackOpener::Isolated {
-            find,
-            open_process: |pid| match pid {
-                7 => Err(anyhow!("activation refused")),
+        let opener = LoopbackOpener::select(
+            GameAudioSource::App,
+            Some(find),
+            |pid| match pid {
+                7 => anyhow::bail!("activation refused"),
                 42 | 43 => Ok(Tagged(pid as u8, true)),
                 44 => Ok(Tagged(0, false)),
                 _ => panic!("unexpected process {pid}"),
             },
-        };
+            || panic!("isolated capture must never acquire a system endpoint"),
+        )
+        .unwrap();
         RecoveringSource::waiting(
             opener,
             AudioTimeline::new(AudioFormat::default(), Duration::ZERO),
@@ -486,33 +403,26 @@ mod tests {
         assert!(source.stream().is_none(), "the app quit during activation");
     }
 
-    #[test]
-    fn a_refused_activation_falls_back_to_the_output_and_is_not_retried() {
-        let (pid, find) = finder();
-        *pid.lock().unwrap() = Some(7);
-        let mut opener = GameAudioOpener::new(
-            Fake {
-                refuse_process: true,
-                ..Fake::default()
+    fn system(logs: Log) -> LoopbackOpener<Fake> {
+        LoopbackOpener::select(
+            GameAudioSource::System,
+            Some(Box::new(|| {
+                panic!("system capture must not search for games")
+            })),
+            |_| panic!("system capture must not open a process"),
+            || {
+                Ok(Fake {
+                    logs,
+                    ..Fake::default()
+                })
             },
-            Some(find),
-        );
-        let (_, key) = opener.open().unwrap();
-        assert_eq!(key, "system:speakers");
-        assert_eq!(
-            opener.wanted().unwrap(),
-            key,
-            "so the open stream is kept, not reopened every second"
-        );
-
-        // A new game process is tried again.
-        *pid.lock().unwrap() = Some(8);
-        assert_eq!(opener.wanted().unwrap(), "process:8");
+        )
+        .unwrap()
     }
 
     #[test]
     fn whole_output_mode_never_looks_for_the_game() {
-        let mut opener = GameAudioOpener::new(Fake::default(), None);
+        let mut opener = system(Log::default());
         assert_eq!(opener.open().unwrap().1, "system:speakers");
         assert_eq!(opener.wanted().unwrap(), "system:speakers");
     }
@@ -525,17 +435,14 @@ mod tests {
     #[test]
     fn the_source_is_announced_before_the_open_is_attempted() {
         let logs = Log::default();
-        let mut opener = GameAudioOpener::new(
-            Fake {
-                logs: logs.clone(),
-                ..Fake::default()
-            },
-            None,
-        );
+        let mut opener = system(logs.clone());
         let opened = capture(&logs, || opener.open().expect("the fake opens"));
         assert_eq!(opened.1, "system:speakers");
 
-        let at_open = &opener.factory.log_at_open;
+        let LoopbackOpener::System { factory, .. } = opener else {
+            panic!("expected system capture");
+        };
+        let at_open = &factory.log_at_open;
         assert!(
             at_open
                 .iter()
@@ -553,13 +460,7 @@ mod tests {
     #[test]
     fn a_retry_after_a_lost_device_is_not_announced_again() {
         let logs = Log::default();
-        let mut opener = GameAudioOpener::new(
-            Fake {
-                logs: logs.clone(),
-                ..Fake::default()
-            },
-            None,
-        );
+        let mut opener = system(logs.clone());
         capture(&logs, || {
             opener.open().expect("the fake opens");
             opener.open().expect("the fake opens again");
@@ -588,5 +489,13 @@ mod tests {
         assert_eq!(parse("app").unwrap(), GameAudioSource::App);
         assert_eq!(parse("system").unwrap(), GameAudioSource::System);
         assert!(parse("discord").is_err());
+        assert_eq!(
+            serde_json::to_string(&GameAudioSource::App).unwrap(),
+            r#""app""#
+        );
+        assert_eq!(
+            serde_json::to_string(&GameAudioSource::System).unwrap(),
+            r#""system""#
+        );
     }
 }

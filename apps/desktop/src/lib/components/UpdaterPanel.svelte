@@ -234,10 +234,9 @@
       <p class="saved" role="status">You are on the latest version.</p>
     {/if}
     <p class="muted footnote">
-      Nothing here checks for updates on its own. Pressing the button makes one request, to
-      this project's own release page on GitHub, and nothing else in replayed ever talks to the
-      network. What it downloads is checked against the signing key this build was made with,
-      and a file that does not match is refused.
+      Replayed contacts GitHub for updates only when you choose to check.
+      You decide whether to download an update. Replayed verifies the signature
+      before installation.
     </p>
     <button type="button" onclick={() => void check()} disabled={busy}>
       Check for updates

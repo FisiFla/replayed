@@ -17,6 +17,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(async () => ({})),
+  Channel: class { constructor(public onmessage: (n: number) => void) {} },
   convertFileSrc: vi.fn((path: string) => `asset://localhost/${encodeURIComponent(path)}`),
 }));
 
@@ -57,7 +58,9 @@ function registeredCommands(): string[] {
  * runtime injects: `State` (the application state) and `AppHandle` (for the asset
  * scope) are not sent over `invoke`, so the frontend must not send them either. */
 function rustParameters(command: string): string[] {
-  const body = new RegExp(`fn ${command}\\(([\\s\\S]*?)\\)\\s*->`).exec(LIB_RS)?.[1] ?? '';
+  // A command returning unit can end its signature at the opening brace.
+  const body = new RegExp(`fn ${command}\\(([\\s\\S]*?)\\)\\s*(?:->|\\{)`).exec(LIB_RS)?.[1];
+  if (body === undefined) throw new Error(`Missing Rust signature for ${command}`);
   // `:[^:]` — a path like `commands::SettingsUpdate` must not read as a parameter
   // named `commands`.
   return [...body.matchAll(/(\w+)\s*:(?!:)/g)]
@@ -90,30 +93,30 @@ describe('the command names', () => {
   it('calls each command by the name the Rust side registers', async () => {
     expect(await wireName(() => tauriIpc.listClips())).toBe('list_clips');
     expect(await wireName(() => tauriIpc.storageStats())).toBe('storage_stats');
-    expect(await wireName(() => tauriIpc.setFavourite(1, true))).toBe('set_favourite');
-    expect(await wireName(() => tauriIpc.setClipTitle(1, 'x'))).toBe('set_clip_title');
-    expect(await wireName(() => tauriIpc.setClipTags(1, ['x']))).toBe('set_clip_tags');
-    expect(await wireName(() => tauriIpc.copyClipToClipboard(1))).toBe('copy_clip_to_clipboard');
-    expect(await wireName(() => tauriIpc.revealClip(1))).toBe('reveal_clip');
-    expect(await wireName(() => tauriIpc.dragClipOut(1))).toBe('drag_clip_out');
-    expect(await wireName(() => tauriIpc.trimClip(1, 0, 100))).toBe('trim_clip');
+    expect(await wireName(() => tauriIpc.setFavourite(1, 1500, true))).toBe('set_favourite');
+    expect(await wireName(() => tauriIpc.setClipTitle(1, 1500, 'x'))).toBe('set_clip_title');
+    expect(await wireName(() => tauriIpc.setClipTags(1, 1500, ['x']))).toBe('set_clip_tags');
+    expect(await wireName(() => tauriIpc.copyClipToClipboard(1, 1500))).toBe('copy_clip_to_clipboard');
+    expect(await wireName(() => tauriIpc.revealClip(1, 1500))).toBe('reveal_clip');
+    expect(await wireName(() => tauriIpc.dragClipOut(1, 1500))).toBe('drag_clip_out');
+    expect(await wireName(() => tauriIpc.trimClip(1, 1500, 0, 100))).toBe('trim_clip');
     expect(await wireName(() => tauriIpc.thumbnail(1, 0))).toBe('thumbnail');
-    expect(await wireName(() => tauriIpc.deleteClip(1))).toBe('delete_clip');
+    expect(await wireName(() => tauriIpc.deleteClip(1, 1500))).toBe('delete_clip');
     expect(await wireName(() => tauriIpc.pruneMissing())).toBe('prune_missing');
-    expect(await wireName(() => tauriIpc.combineClips([1, 2]))).toBe('combine_clips');
-    expect(await wireName(() => tauriIpc.exportClip(1, 'gif'))).toBe('export_clip');
+    expect(await wireName(() => tauriIpc.combineClips([[1, 1500], [2, 1600]]))).toBe('combine_clips');
+    expect(await wireName(() => tauriIpc.exportClip(1, 123, 'gif'))).toBe('export_clip');
     expect(await wireName(() => tauriIpc.openDataDir())).toBe('open_data_dir');
     expect(await wireName(() => tauriIpc.screenshotNow())).toBe('screenshot_now');
     expect(await wireName(() => tauriIpc.listSessions())).toBe('list_sessions');
     expect(await wireName(() => tauriIpc.sessionDetail(1))).toBe('session_detail');
     expect(await wireName(() => tauriIpc.sessionEvents(1))).toBe('session_events');
     expect(await wireName(() => tauriIpc.sessionMatches(1))).toBe('session_matches');
-    expect(await wireName(() => tauriIpc.extractMatch(1, 0))).toBe('extract_match');
-    expect(await wireName(() => tauriIpc.setSessionFavourite(1, true))).toBe(
+    expect(await wireName(() => tauriIpc.extractMatch(1, 50, 0))).toBe('extract_match');
+    expect(await wireName(() => tauriIpc.setSessionFavourite(1, 50, true))).toBe(
       'set_session_favourite',
     );
-    expect(await wireName(() => tauriIpc.deleteSession(1))).toBe('delete_session');
-    expect(await wireName(() => tauriIpc.extractClip(1, 0, 1_000))).toBe('extract_clip');
+    expect(await wireName(() => tauriIpc.deleteSession(1, 50))).toBe('delete_session');
+    expect(await wireName(() => tauriIpc.extractClip(1, 50, 0, 1_000))).toBe('extract_clip');
     expect(await wireName(() => tauriIpc.startRecording())).toBe('start_recording');
     expect(await wireName(() => tauriIpc.stopRecording())).toBe('stop_recording');
     expect(await wireName(() => tauriIpc.recordingStatus())).toBe('recording_status');
@@ -142,43 +145,66 @@ describe('the command names', () => {
     // in src-tauri/src/lib.rs. A command added on one side and not the other fails here
     // rather than as "Command not found" in a window.
     const reached = [
+      await wireName(() => tauriIpc.overlayOptions()),
+      await wireName(() => tauriIpc.setOverlay(null)),
+      await wireName(() => tauriIpc.dashboardInfo()),
+      await wireName(() => tauriIpc.dashboardAction(1, 'bookmark')),
+      await wireName(() => tauriIpc.cameraOverlayReady()),
+      await wireName(() => tauriIpc.cameraOverlayLost()),
       await wireName(() => tauriIpc.listClips()),
-      await wireName(() => tauriIpc.setClipTrashed(1, true)),
-      await wireName(() => tauriIpc.updateCollection([1], 'Finals', true)),
-      await wireName(() => tauriIpc.assembleSequence([{ id: 1, start_ms: 0, end_ms: 10 }])),
+      await wireName(() => tauriIpc.listMissing()),
+      await wireName(() => tauriIpc.reconnectRecording({ id: 3, kind: 'clip', name: 'local.mp4', size_bytes: 123, stamp_ms: 75 }, 6, vi.fn())),
+      await wireName(() => tauriIpc.setClipTrashed(1, 1500, true)),
+      await wireName(() => tauriIpc.updateCollection([[1, 1500]], 'Finals', true)),
+      await wireName(() => tauriIpc.assembleSequence([{ id: 1, created_at_ms: 123, gain_bps: 10_000, start_ms: 0, end_ms: 10 }])),
+      await wireName(() => tauriIpc.renderSequence([], { aspect: 'square', fill: [] }, 5)),
       await wireName(() => tauriIpc.storageStats()),
-      await wireName(() => tauriIpc.setFavourite(1, true)),
-      await wireName(() => tauriIpc.setClipTitle(1, 'x')),
-      await wireName(() => tauriIpc.setClipTags(1, ['x'])),
-      await wireName(() => tauriIpc.copyClipToClipboard(1)),
-      await wireName(() => tauriIpc.revealClip(1)),
-      await wireName(() => tauriIpc.dragClipOut(1)),
-      await wireName(() => tauriIpc.trimClip(1, 0, 100)),
+      await wireName(() => tauriIpc.setFavourite(1, 1500, true)),
+      await wireName(() => tauriIpc.protectProjectSources([[1, 200]])),
+      await wireName(() => tauriIpc.importClip(7)),
+      await wireName(() => tauriIpc.transferLibrary('backup', 2, vi.fn())),
+      await wireName(() => tauriIpc.cancelTransfer(2)),
+      await wireName(() => tauriIpc.setClipTitle(1, 1500, 'x')),
+      await wireName(() => tauriIpc.setClipTags(1, 1500, ['x'])),
+      await wireName(() => tauriIpc.copyClipToClipboard(1, 1500)),
+      await wireName(() => tauriIpc.revealClip(1, 1500)),
+      await wireName(() => tauriIpc.dragClipOut(1, 1500)),
+      await wireName(() => tauriIpc.trimClip(1, 1500, 0, 100)),
       await wireName(() => tauriIpc.thumbnail(1, 0)),
-      await wireName(() => tauriIpc.deleteClip(1)),
+      await wireName(() => tauriIpc.deleteClip(1, 1500)),
       await wireName(() => tauriIpc.pruneMissing()),
-      await wireName(() => tauriIpc.combineClips([1, 2])),
-      await wireName(() => tauriIpc.exportClip(1, 'gif')),
+      await wireName(() => tauriIpc.combineClips([[1, 1500], [2, 1600]])),
+      await wireName(() => tauriIpc.exportClip(1, 123, 'gif')),
       await wireName(() => tauriIpc.openDataDir()),
       await wireName(() => tauriIpc.screenshotNow()),
       await wireName(() => tauriIpc.listSessions()),
       await wireName(() => tauriIpc.sessionDetail(1)),
       await wireName(() => tauriIpc.sessionEvents(1)),
       await wireName(() => tauriIpc.sessionMatches(1)),
-      await wireName(() => tauriIpc.extractMatch(1, 0)),
-      await wireName(() => tauriIpc.extractHighlights(1, null, ['kill'], 10, 5)),
-      await wireName(() => tauriIpc.clipAudioLayout(1)),
-      await wireName(() => tauriIpc.setSessionFavourite(1, true)),
-      await wireName(() => tauriIpc.deleteSession(1)),
-      await wireName(() => tauriIpc.extractClip(1, 0, 1_000)),
+      await wireName(() => tauriIpc.sessionVideo(1, 1000)),
+      await wireName(() => tauriIpc.sessionFrame(1, 50, 0)),
+      await wireName(() => tauriIpc.sampleVisual(1, 50, 0, { x: 0, y: 0, width: 100, height: 100 })),
+      await wireName(() => tauriIpc.scanVisual(1, 50, 7, [], 90, 2000, vi.fn())),
+      await wireName(() => tauriIpc.cancelVisual(7)),
+      await wireName(() => tauriIpc.editMarkers(1, 50, [], [])),
+      await wireName(() => tauriIpc.extractMatch(1, 50, 0)),
+      await wireName(() => tauriIpc.extractHighlights(1, 50, null, ['kill'], 10, 5)),
+      await wireName(() => tauriIpc.clipAudioLayout(1, 123)),
+      await wireName(() => tauriIpc.setSessionFavourite(1, 50, true)),
+      await wireName(() => tauriIpc.deleteSession(1, 50)),
+      await wireName(() => tauriIpc.extractClip(1, 50, 0, 1_000)),
       await wireName(() => tauriIpc.startRecording()),
+      await wireName(() => tauriIpc.startScreenRecording(false)),
       await wireName(() => tauriIpc.stopRecording()),
       await wireName(() => tauriIpc.recordingStatus()),
       await wireName(() => tauriIpc.clipNow()),
       await wireName(() => tauriIpc.appStatus()),
       await wireName(() => tauriIpc.getSettings()),
+      await wireName(() => tauriIpc.exportSetup()),
+      await wireName(() => tauriIpc.previewSetup()),
       await wireName(() => tauriIpc.updateSettings({ fps: 30 })),
       await wireName(() => tauriIpc.chooseClipsDir()),
+      await wireName(() => tauriIpc.chooseGameExe()),
       await wireName(() => tauriIpc.health()),
       await wireName(() => tauriIpc.gsiTargets()),
       await wireName(() => tauriIpc.listAudioDevices()),
@@ -207,8 +233,9 @@ describe('the argument keys', () => {
     // Tauri's default is camelCase for command arguments; these commands opt out of it, so
     // `start_ms` — not `startMs` — is what the Rust side expects. This is exactly the kind
     // of mismatch that no compiler catches.
-    expect(await wireArgs(() => tauriIpc.trimClip(3, 1_000, 2_000))).toEqual({
+    expect(await wireArgs(() => tauriIpc.trimClip(3, 1500, 1_000, 2_000))).toEqual({
       id: 3,
+      created_at_ms: 1500,
       start_ms: 1_000,
       end_ms: 2_000,
     });
@@ -235,29 +262,49 @@ describe('the argument keys', () => {
     // state, so their arguments are the empty set and the Rust side must declare no
     // parameters either.
     const sent = {
-      set_favourite: await wireArgs(() => tauriIpc.setFavourite(3, true)),
-      set_clip_title: await wireArgs(() => tauriIpc.setClipTitle(3, 'x')),
-      set_clip_tags: await wireArgs(() => tauriIpc.setClipTags(3, ['x'])),
-      set_clip_trashed: await wireArgs(() => tauriIpc.setClipTrashed(3, true)),
-      update_collection: await wireArgs(() => tauriIpc.updateCollection([3], 'Finals', false)),
-      assemble_sequence: await wireArgs(() => tauriIpc.assembleSequence([{ id: 3, start_ms: 0, end_ms: 300 }])),
-      copy_clip_to_clipboard: await wireArgs(() => tauriIpc.copyClipToClipboard(3)),
-      reveal_clip: await wireArgs(() => tauriIpc.revealClip(3)),
-      drag_clip_out: await wireArgs(() => tauriIpc.dragClipOut(3)),
-      trim_clip: await wireArgs(() => tauriIpc.trimClip(3, 1_000, 2_000)),
+      overlay_options: await wireArgs(() => tauriIpc.overlayOptions()),
+      set_overlay: await wireArgs(() => tauriIpc.setOverlay({ mode: 'status', corner: 'top_right', display: 0 })),
+      dashboard_info: await wireArgs(() => tauriIpc.dashboardInfo()),
+      dashboard_action: await wireArgs(() => tauriIpc.dashboardAction(2, 'clip')),
+      camera_overlay_ready: await wireArgs(() => tauriIpc.cameraOverlayReady()),
+      camera_overlay_lost: await wireArgs(() => tauriIpc.cameraOverlayLost()),
+      set_favourite: await wireArgs(() => tauriIpc.setFavourite(3, 1500, true)),
+      protect_project_sources: await wireArgs(() => tauriIpc.protectProjectSources([[3, 100]])),
+      transfer_library: await wireArgs(() => tauriIpc.transferLibrary('restore', 7, vi.fn())),
+      list_missing: await wireArgs(() => tauriIpc.listMissing()),
+      reconnect_recording: await wireArgs(() => tauriIpc.reconnectRecording({ id: 3, kind: 'clip', name: 'local.mp4', size_bytes: 123, stamp_ms: 75 }, 6, vi.fn())),
+      cancel_transfer: await wireArgs(() => tauriIpc.cancelTransfer(7)),
+      session_video: await wireArgs(() => tauriIpc.sessionVideo(3, 1000)),
+      start_screen_recording: await wireArgs(() => tauriIpc.startScreenRecording(true)),
+      set_clip_title: await wireArgs(() => tauriIpc.setClipTitle(3, 1500, 'x')),
+      set_clip_tags: await wireArgs(() => tauriIpc.setClipTags(3, 1500, ['x'])),
+      set_clip_trashed: await wireArgs(() => tauriIpc.setClipTrashed(3, 1500, true)),
+      update_collection: await wireArgs(() => tauriIpc.updateCollection([[3, 1500]], 'Finals', false)),
+      assemble_sequence: await wireArgs(() => tauriIpc.assembleSequence([{ id: 3, created_at_ms: 123, gain_bps: 10_000, start_ms: 0, end_ms: 300 }])),
+      render_sequence: await wireArgs(() => tauriIpc.renderSequence([], { aspect: 'portrait', fill: [] }, 6)),
+      copy_clip_to_clipboard: await wireArgs(() => tauriIpc.copyClipToClipboard(3, 1500)),
+      reveal_clip: await wireArgs(() => tauriIpc.revealClip(3, 1500)),
+      drag_clip_out: await wireArgs(() => tauriIpc.dragClipOut(3, 1500)),
+      trim_clip: await wireArgs(() => tauriIpc.trimClip(3, 1500, 1_000, 2_000)),
       thumbnail: await wireArgs(() => tauriIpc.thumbnail(3, 1_000)),
-      delete_clip: await wireArgs(() => tauriIpc.deleteClip(3)),
+      delete_clip: await wireArgs(() => tauriIpc.deleteClip(3, 1500)),
+      import_clip: await wireArgs(() => tauriIpc.importClip(7)),
       list_sessions: await wireArgs(() => tauriIpc.listSessions()),
       session_detail: await wireArgs(() => tauriIpc.sessionDetail(3)),
       session_events: await wireArgs(() => tauriIpc.sessionEvents(3)),
       session_matches: await wireArgs(() => tauriIpc.sessionMatches(3)),
-      extract_match: await wireArgs(() => tauriIpc.extractMatch(3, 0)),
-      extract_highlights: await wireArgs(() => tauriIpc.extractHighlights(3, null, ['kill'], 10, 5)),
-      clip_audio_layout: await wireArgs(() => tauriIpc.clipAudioLayout(3)),
-      export_clip: await wireArgs(() => tauriIpc.exportClip(3, 'original', { game: 100, mic: 0 })),
-      set_session_favourite: await wireArgs(() => tauriIpc.setSessionFavourite(3, true)),
-      delete_session: await wireArgs(() => tauriIpc.deleteSession(3)),
-      extract_clip: await wireArgs(() => tauriIpc.extractClip(3, 1_000, 2_000)),
+      session_frame: await wireArgs(() => tauriIpc.sessionFrame(3, 50, 0)),
+      sample_visual: await wireArgs(() => tauriIpc.sampleVisual(3, 50, 5, { x: 0, y: 0, width: 100, height: 100 })),
+      scan_visual: await wireArgs(() => tauriIpc.scanVisual(3, 50, 7, [], 90, 2000, vi.fn())),
+      cancel_visual: await wireArgs(() => tauriIpc.cancelVisual(7)),
+      edit_markers: await wireArgs(() => tauriIpc.editMarkers(3, 50, [], [])),
+      extract_match: await wireArgs(() => tauriIpc.extractMatch(3, 50, 0)),
+      extract_highlights: await wireArgs(() => tauriIpc.extractHighlights(3, 50, null, ['kill'], 10, 5)),
+      clip_audio_layout: await wireArgs(() => tauriIpc.clipAudioLayout(3, 123)),
+      export_clip: await wireArgs(() => tauriIpc.exportClip(3, 123, 'original', { game: 100, mic: 0 })),
+      set_session_favourite: await wireArgs(() => tauriIpc.setSessionFavourite(3, 50, true)),
+      delete_session: await wireArgs(() => tauriIpc.deleteSession(3, 50)),
+      extract_clip: await wireArgs(() => tauriIpc.extractClip(3, 50, 1_000, 2_000)),
       start_recording: await wireArgs(() => tauriIpc.startRecording()),
       stop_recording: await wireArgs(() => tauriIpc.stopRecording()),
       recording_status: await wireArgs(() => tauriIpc.recordingStatus()),
@@ -277,6 +324,34 @@ describe('the argument keys', () => {
       const declared = rustParameters(command);
       expect(Object.keys(args).sort(), `arguments for ${command}`).toEqual(declared.sort());
     }
+  });
+
+  it('binds cuts, favourites and deletion to the original session start', async () => {
+    const identity = { session_id: 8, started_at_ms: 1700000000000 };
+    expect(await wireArgs(() => tauriIpc.extractClip(8, identity.started_at_ms, 15, 60))).toEqual({
+      ...identity, start_ms: 15, end_ms: 60,
+    });
+    expect(await wireArgs(() => tauriIpc.extractMatch(8, identity.started_at_ms, 2))).toEqual({
+      ...identity, match_index: 2,
+    });
+    expect(await wireArgs(() => tauriIpc.setSessionFavourite(8, identity.started_at_ms, true))).toEqual({
+      ...identity, favourite: true,
+    });
+    expect(await wireArgs(() => tauriIpc.deleteSession(8, identity.started_at_ms))).toEqual(identity);
+  });
+
+  it('binds probes, video edits and the inset to their original library rows', async () => {
+    const video = {
+      zoom: 150, pan_x: 70, pan_y: 35, speed: 75, look: 'mono', fade_ms: 500,
+      overlay: { clip_id: 7, created_at_ms: 456, corner: 'bottom_left', width: 25 },
+    } as const;
+    expect(await wireArgs(() => tauriIpc.clipAudioLayout(3, 123))).toEqual({ id: 3, created_at_ms: 123 });
+    expect(await wireArgs(() => tauriIpc.exportClip(3, 123, 'vertical', undefined, video))).toEqual({
+      id: 3, created_at_ms: 123, preset: 'vertical', audio: null, video,
+    });
+    expect(await wireArgs(() => tauriIpc.exportClip(3, 123, 'original'))).toEqual({
+      id: 3, created_at_ms: 123, preset: 'original', audio: null, video: null,
+    });
   });
 
   it('sends stop_recording to prepare_for_update, as the flag the user agreed to', async () => {
@@ -359,7 +434,7 @@ describe('a command that fails', () => {
   it('keeps every other command’s invalid input an error', async () => {
     mockedInvoke.mockRejectedValueOnce({ code: 'invalid_input', message: 'start is after end' });
 
-    await expect(tauriIpc.trimClip(1, 5, 2)).rejects.toBeDefined();
+    await expect(tauriIpc.trimClip(1, 1500, 5, 2)).rejects.toBeDefined();
 
     expect(mockedInvoke).toHaveBeenLastCalledWith('log_from_frontend', {
       level: 'error',

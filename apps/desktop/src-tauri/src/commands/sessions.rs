@@ -1,9 +1,7 @@
 //! Session commands: timeline, matches, extraction and deletion.
 
-use super::clips::{
-    discard_partial, free_output_path, index_new_clip, inherit_metadata, session_artifact_ok,
-    validate_range,
-};
+use super::clips::{index_new_clip, inherit_metadata, session_artifact_ok, validate_range};
+use super::staging::Stage;
 use super::*;
 use replayed_media::edit::trim_clip_lossless;
 use replayed_media::probe::MediaInfo;
@@ -12,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 mod highlights;
+pub mod visual;
 pub use highlights::extract_highlights;
 
 // ---------------------------------------------------------------------------------------
@@ -34,6 +33,16 @@ fn load_session(deps: &Deps<'_>, id: i64) -> Result<Session, CommandError> {
         .get_session(id)
         .map_err(|e| CommandError::store("reading the session", e))?
         .ok_or_else(|| CommandError::session_not_found(id))
+}
+
+fn check_start(session: &Session, started_at_ms: i64) -> Result<(), CommandError> {
+    if session.started_at_ms != started_at_ms {
+        return Err(CommandError::new(
+            ErrorCode::InvalidInput,
+            "This session changed. Select the recording again.",
+        ));
+    }
+    Ok(())
 }
 
 /// Every session the index knows whose footage is on disk, newest first.
@@ -163,8 +172,11 @@ pub fn session_matches(deps: &Deps<'_>, session_id: i64) -> Result<Vec<MatchDto>
 pub fn extract_match(
     deps: &Deps<'_>,
     session_id: i64,
+    started_at_ms: i64,
     match_index: usize,
 ) -> Result<ClipDto, CommandError> {
+    let session = load_session(deps, session_id)?;
+    check_start(&session, started_at_ms)?;
     let matches = session_matches(deps, session_id)?;
     let Some(m) = matches.get(match_index) else {
         return Err(CommandError::new(
@@ -175,13 +187,12 @@ pub fn extract_match(
             ),
         ));
     };
-    let session = load_session(deps, session_id)?;
     let start = m.start_ms.max(0) as u64;
     let mut end = m.end_ms.max(0) as u64;
     if session.duration_ms > 0 {
         end = end.min(session.duration_ms as u64);
     }
-    extract_clip(deps, session_id, start, end)
+    extract_clip(deps, session_id, started_at_ms, start, end)
 }
 
 /// Mark a session as a favourite, or clear it: the user's only way to protect one from the
@@ -189,15 +200,18 @@ pub fn extract_match(
 pub fn set_session_favourite(
     deps: &Deps<'_>,
     session_id: i64,
+    started_at_ms: i64,
     favourite: bool,
 ) -> Result<SessionDto, CommandError> {
     // Checked first so a bogus id is a `session_not_found` rather than the store's own "nothing was
     // favourited", which carries no code the frontend can switch on.
-    load_session(deps, session_id)?;
+    check_start(&load_session(deps, session_id)?, started_at_ms)?;
     deps.store
-        .set_session_favourite(session_id, favourite)
+        .set_session_favourite_if_current(session_id, started_at_ms, favourite)
         .map_err(|e| CommandError::store("setting the session's favourite flag", e))?;
-    session_detail(deps, session_id)
+    let current = load_session(deps, session_id)?;
+    check_start(&current, started_at_ms)?;
+    Ok(SessionDto::from(&current))
 }
 
 /// What deleting a session actually did.
@@ -231,6 +245,7 @@ pub struct DeleteSessionOutcome {
 pub fn delete_session(
     deps: &Deps<'_>,
     session_id: i64,
+    started_at_ms: i64,
 ) -> Result<DeleteSessionOutcome, CommandError> {
     // The row is read first so a running session is refused with a code the frontend can switch
     // on. A missing row is not an error but `row_deleted: false`, as `delete_clip` answers, so a UI
@@ -249,6 +264,7 @@ pub fn delete_session(
             orphaned: Vec::new(),
         });
     };
+    check_start(&session, started_at_ms)?;
     if session.ended_at_ms.is_none() {
         return Err(CommandError::new(
             ErrorCode::SessionStillRecording,
@@ -263,7 +279,7 @@ pub fn delete_session(
     // named (the store's own contract).
     let paths = deps
         .store
-        .delete_session_returning_paths(session_id)
+        .delete_session_if_current(session_id, started_at_ms)
         .map_err(|e| CommandError::store("deleting the session's row", e))?;
     let Some(paths) = paths else {
         // Raced away between the read above and this delete. Nothing is unlinked, because no committed
@@ -366,62 +382,81 @@ pub fn delete_session(
     Ok(outcome)
 }
 
-/// A finished, trusted session file. Cuts use the duration on disk, which may
+/// Resolve only a completed local session selected by its original row identity.
+/// No folder, scratch segment or arbitrary caller-supplied path can be approved.
+pub fn session_video_path(
+    deps: &Deps<'_>,
+    id: i64,
+    started_at_ms: i64,
+) -> Result<PathBuf, CommandError> {
+    Ok(review_source(deps, id, started_at_ms)?.src)
+}
+
+/// Playback, previews, sampling, scans and reels must all resolve the same
+/// recording. SQLite can reuse a deleted session ID. Check it before any probe.
+fn review_source(deps: &Deps<'_>, id: i64, started_at_ms: i64) -> Result<CutSource, CommandError> {
+    let row = load_session(deps, id)?;
+    let invalid = || {
+        CommandError::new(
+            ErrorCode::InvalidInput,
+            "Choose a finished recording with its original local video file.",
+        )
+    };
+    check_start(&row, started_at_ms)?;
+    if row.ended_at_ms.is_none() {
+        return Err(CommandError::new(
+            ErrorCode::SessionStillRecording,
+            "This session is still recording. Stop it before reviewing it.",
+        ));
+    }
+    if row.mode != replayed_store::SESSION_MODE_SESSION {
+        return Err(CommandError::new(
+            ErrorCode::InvalidInput,
+            "A replay buffer has no finished session video.",
+        ));
+    }
+    let path = PathBuf::from(row.final_path.as_deref().ok_or_else(invalid)?);
+    if !replayed_store::archive::is_local_path(&path) {
+        return Err(invalid());
+    }
+    session_artifact_ok(&path, true, deps.paths).map_err(|_| invalid())?;
+    // Reject links (including a second name for a non-recording file).
+    let file = replayed_store::archive::open_local_file(&path).map_err(|_| invalid())?;
+    let size = file.metadata().map_err(|_| invalid())?.len();
+    if size == 0 || i64::try_from(size).ok() != Some(row.size_bytes) {
+        return Err(invalid());
+    }
+    let source = probe_source(deps, row, path, Some(file))?;
+    if source.duration_ms == 0 {
+        return Err(invalid());
+    }
+    Ok(source)
+}
+
+/// A finished, trusted local session file. Cuts use the duration on disk, which may
 /// differ from the stored duration after a recovery.
 struct CutSource {
     session: Session,
     src: PathBuf,
+    // Keep the checked read-only handle through decoding. On Windows this
+    // prevents another process replacing the recording between the two opens.
+    _review_file: Option<std::fs::File>,
     duration_ms: u64,
     codec: String,
+    frame_size: (u32, u32),
+    video_duration_ms: Option<u64>,
 }
 
-fn cut_source(deps: &Deps<'_>, session_id: i64) -> Result<CutSource, CommandError> {
-    let session = load_session(deps, session_id)?;
-    if session.ended_at_ms.is_none() {
-        return Err(CommandError::new(
-            ErrorCode::SessionStillRecording,
-            format!(
-                "session #{session_id} is still recording, so there is no finished file to cut \
-                 from. Stop the recording, then extract the clip."
-            ),
-        ));
-    }
-    let Some(final_path) = session.final_path.as_deref() else {
-        return Err(CommandError::new(
-            ErrorCode::InvalidInput,
-            format!(
-                "session #{session_id} has no concatenated file: it was recorded in buffer \
-                 mode, which keeps a rolling ring rather than one session file. Use the clip \
-                 hotkey while it is running."
-            ),
-        ));
-    };
-    let src = PathBuf::from(final_path);
-    session_artifact_ok(&src, true, deps.paths).map_err(|why| {
-        CommandError::new(
-            ErrorCode::InvalidInput,
-            format!(
-                "session #{session_id} names {} as its recorded file, but {why}, so nothing \
-                 will be cut from it",
-                src.display()
-            ),
-        )
-    })?;
-    if !src.is_file() {
-        return Err(CommandError::new(
-            ErrorCode::Io,
-            format!(
-                "session #{session_id} names {} as its recorded file, but that is not on disk, \
-                 so there is nothing to cut from",
-                src.display()
-            ),
-        ));
-    }
-
+fn probe_source(
+    deps: &Deps<'_>,
+    session: Session,
+    src: PathBuf,
+    review_file: Option<std::fs::File>,
+) -> Result<CutSource, CommandError> {
     let bins = deps.binaries()?;
     // The range is validated against the file's own probed duration, not a stored number: the only
     // duration that matters is the one in the file about to be cut.
-    let info = MediaInfo::probe(bins, &src)
+    let info = MediaInfo::probe_recording(bins, &src)
         .map_err(|e| CommandError::media("reading the session file's duration", e))?;
     let Some(video) = info.video else {
         return Err(CommandError::new(
@@ -435,8 +470,11 @@ fn cut_source(deps: &Deps<'_>, session_id: i64) -> Result<CutSource, CommandErro
     Ok(CutSource {
         session,
         src,
+        _review_file: review_file,
         duration_ms: info.duration_ms,
         codec: video.codec,
+        frame_size: (video.width, video.height),
+        video_duration_ms: video.duration_ms,
     })
 }
 
@@ -452,16 +490,12 @@ fn cut_source(deps: &Deps<'_>, session_id: i64) -> Result<CutSource, CommandErro
 pub fn extract_clip(
     deps: &Deps<'_>,
     session_id: i64,
+    started_at_ms: i64,
     start_ms: u64,
     end_ms: u64,
 ) -> Result<ClipDto, CommandError> {
-    let CutSource {
-        session,
-        src,
-        duration_ms,
-        codec,
-    } = cut_source(deps, session_id)?;
-    validate_range("session", session_id, duration_ms, start_ms, end_ms)?;
+    let source = review_source(deps, session_id, started_at_ms)?;
+    validate_range("session", session_id, source.duration_ms, start_ms, end_ms)?;
     let bins = deps.binaries()?;
 
     // In the **clips directory**, not beside the session file. The two are the same place only in the
@@ -469,17 +503,33 @@ pub fn extract_clip(
     // outside the library, so the window could neither play it (the asset scope is the clips
     // directory) nor delete it (the delete refuses a file outside the library, after removing the
     // row), and the storage policy never saw it.
-    let named = trim_output_path(&src, start_ms, end_ms);
-    let dst = free_output_path(
-        deps.store,
-        deps.paths
-            .clips_dir
-            .join(named.file_name().unwrap_or_default()),
-    )?;
-
-    trim_clip_lossless(bins, &src, &dst, start_ms, end_ms).map_err(|e| {
-        discard_partial(&dst);
-        CommandError::media("extracting the clip from the session", e)
+    let named = trim_output_path(&source.src, start_ms, end_ms);
+    let candidate = deps
+        .paths
+        .clips_dir
+        .join(named.file_name().unwrap_or_default());
+    let changed = || {
+        CommandError::new(
+            ErrorCode::InvalidInput,
+            "The session changed during extraction.",
+        )
+    };
+    let stamp = replayed_store::archive::LocalFileStamp::capture(
+        source._review_file.as_ref().ok_or_else(changed)?,
+    )
+    .map_err(|_| changed())?;
+    let session = &source.session;
+    let (dst, _owned) = Stage::render(deps.store, candidate, |staged| {
+        trim_clip_lossless(bins, &source.src, staged, start_ms, end_ms)
+            .map_err(|e| CommandError::media("extracting the clip from the session", e))?;
+        // A long cut can outlive the session row or its original recording.
+        // The favourite flag alone is independent of the media and timeline.
+        let mut current = load_session(deps, session_id)?;
+        current.favourite = session.favourite;
+        if current != *session || stamp.open(&source.src).is_err() {
+            return Err(changed());
+        }
+        Ok(())
     })?;
 
     // The new row's `started_at` is the clip's position on the session's media timeline, which the
@@ -492,7 +542,7 @@ pub fn extract_clip(
         deps,
         &format!("session #{session_id}"),
         parent_started_at_ms,
-        &codec,
+        &source.codec,
         &dst,
         start_ms,
         end_ms,
@@ -505,6 +555,40 @@ mod tests {
     use super::*;
     use crate::commands::test_support::*;
     use std::path::Path;
+
+    // Index custom video fixtures only after encoding so the length on disk
+    // is the one the recorder would have recorded in the store.
+    pub(super) fn review_fixture(
+        f: &Fixture,
+        seconds: i64,
+        epoch: i64,
+        write: impl FnOnce(&Path),
+    ) -> (i64, PathBuf) {
+        let dir = f.paths.sessions_dir.join("session-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.with_extension("mp4");
+        write(&path);
+        let id = f
+            .store
+            .start_session(
+                Some("Dota 2"),
+                replayed_store::SESSION_MODE_SESSION,
+                WALL_START_MS,
+                &dir.to_string_lossy(),
+                epoch,
+            )
+            .unwrap();
+        f.store
+            .end_session(
+                id,
+                WALL_START_MS + seconds * 1_000,
+                Some(&path.to_string_lossy()),
+                path.metadata().unwrap().len() as i64,
+                seconds * 1_000,
+            )
+            .unwrap();
+        (id, path)
+    }
 
     // -- sessions ------------------------------------------------------------------------
 
@@ -565,7 +649,7 @@ mod tests {
         keys.sort();
         assert_eq!(keys, ["clip_id", "id", "kind", "offset_ms", "payload"]);
 
-        let outcome = delete_session(&f.deps(), session_id).unwrap();
+        let outcome = delete_session(&f.deps(), session_id, WALL_START_MS).unwrap();
         let value = serde_json::to_value(&outcome).unwrap();
         let mut keys: Vec<&str> = value
             .as_object()
@@ -712,9 +796,41 @@ mod tests {
         let (session_id, _) = f.add_finished_session(1, 0);
         assert!(session_matches(&f.deps(), session_id).unwrap().is_empty());
         assert_eq!(
-            extract_match(&f.deps(), session_id, 0).unwrap_err().code,
+            extract_match(&f.deps(), session_id, WALL_START_MS, 0)
+                .unwrap_err()
+                .code,
             ErrorCode::InvalidInput
         );
+    }
+
+    #[test]
+    fn stale_session_actions_cannot_target_a_reused_id() {
+        let f = Fixture::new();
+        let old_start = WALL_START_MS - 4_000;
+        let old = f
+            .store
+            .start_session(None, replayed_store::SESSION_MODE_BUFFER, old_start, "", 0)
+            .unwrap();
+        f.store
+            .end_session(old, old_start + 1_000, None, 0, 0)
+            .unwrap();
+        f.store.delete_session_returning_paths(old).unwrap();
+        let (id, path) = f.add_finished_session(2, 0);
+        assert_eq!(id, old);
+        add_event(&f, id, "game_start", 0, None);
+        add_event(&f, id, "game_end", 1_000, None);
+        let deps = f.deps();
+        let failed = [
+            extract_clip(&deps, old, old_start, 0, 1_000).is_err(),
+            extract_match(&deps, old, old_start, 0).is_err(),
+            set_session_favourite(&deps, old, old_start, true).is_err(),
+            delete_session(&deps, old, old_start).is_err(),
+        ];
+        assert_eq!(failed, [true; 4]);
+        assert!(path.is_file());
+        assert!(f.store.list_clips().unwrap().is_empty());
+        assert!(!load_session(&deps, id).unwrap().favourite);
+        assert_eq!(session_events(&deps, id).unwrap().len(), 2);
     }
 
     #[test]
@@ -723,7 +839,8 @@ mod tests {
         let (session_id, _) = f.add_finished_session(4, 0);
         add_event(&f, session_id, "game_start", 1_000, None);
         add_event(&f, session_id, "game_end", 3_000, None);
-        let clip = extract_match(&f.deps(), session_id, 0).expect("the match is extracted");
+        let clip =
+            extract_match(&f.deps(), session_id, WALL_START_MS, 0).expect("the match is extracted");
         assert!(PathBuf::from(&clip.path).is_file());
         assert!(
             (1_000..=3_000).contains(&clip.duration_ms),
@@ -747,7 +864,7 @@ mod tests {
             ErrorCode::SessionNotFound
         );
         assert_eq!(
-            set_session_favourite(&f.deps(), 9_999, true)
+            set_session_favourite(&f.deps(), 9_999, WALL_START_MS, true)
                 .unwrap_err()
                 .code,
             ErrorCode::SessionNotFound
@@ -829,7 +946,7 @@ mod tests {
         assert!(!list_sessions(&f.deps()).unwrap()[0].favourite);
 
         assert!(
-            set_session_favourite(&f.deps(), session_id, true)
+            set_session_favourite(&f.deps(), session_id, WALL_START_MS, true)
                 .unwrap()
                 .favourite
         );
@@ -839,7 +956,7 @@ mod tests {
         );
 
         assert!(
-            !set_session_favourite(&f.deps(), session_id, false)
+            !set_session_favourite(&f.deps(), session_id, WALL_START_MS, false)
                 .unwrap()
                 .favourite
         );
@@ -852,12 +969,14 @@ mod tests {
         let f = Fixture::new();
         let (id, _) = f.add_running_session(replayed_store::SESSION_MODE_SESSION);
 
-        let err = extract_clip(&f.deps(), id, 0, 500).expect_err("a running session has no file");
+        let err = extract_clip(&f.deps(), id, WALL_START_MS, 0, 500)
+            .expect_err("a running session has no file");
         assert_eq!(err.code, ErrorCode::SessionStillRecording);
         assert!(err.message.contains("still recording"), "{}", err.message);
 
         // Deleting it is refused for the same reason, and by the same code.
-        let err = delete_session(&f.deps(), id).expect_err("a running session is not deletable");
+        let err = delete_session(&f.deps(), id, WALL_START_MS)
+            .expect_err("a running session is not deletable");
         assert_eq!(err.code, ErrorCode::SessionStillRecording);
         assert!(
             f.store.get_session(id).unwrap().is_some(),
@@ -875,7 +994,8 @@ mod tests {
             .end_session(id, WALL_START_MS + 1_000, None, 0, 0)
             .unwrap();
 
-        let err = extract_clip(&f.deps(), id, 0, 500).expect_err("no concatenated file");
+        let err =
+            extract_clip(&f.deps(), id, WALL_START_MS, 0, 500).expect_err("no concatenated file");
         assert_eq!(err.code, ErrorCode::InvalidInput);
         assert!(err.message.contains("buffer"), "{}", err.message);
         assert!(dir.exists(), "the refusal changes nothing on disk");
@@ -886,7 +1006,8 @@ mod tests {
         let f = Fixture::new();
         let (session_id, _) = f.add_finished_session(4, 1_000);
 
-        let clip = extract_clip(&f.deps(), session_id, 1_000, 2_000).expect("the extract");
+        let clip =
+            extract_clip(&f.deps(), session_id, WALL_START_MS, 1_000, 2_000).expect("the extract");
         assert!(
             PathBuf::from(&clip.path).is_file(),
             "the clip is on disk: {}",
@@ -926,8 +1047,8 @@ mod tests {
         let mut f = Fixture::new();
         // The session's recorded file lives outside the library, as a configured sessions_dir allows.
         let elsewhere = tempfile::tempdir().unwrap();
-        f.paths.sessions_dir = elsewhere.path().to_owned();
-        let src = elsewhere.path().join("session-7.mp4");
+        f.paths.sessions_dir = elsewhere.path().canonicalize().unwrap();
+        let src = f.paths.sessions_dir.join("session-7.mp4");
         write_test_video(&f.bins, &src, 4);
         let id = f
             .store
@@ -935,7 +1056,7 @@ mod tests {
                 Some("Dota 2"),
                 replayed_store::SESSION_MODE_SESSION,
                 WALL_START_MS,
-                &elsewhere.path().join("session-7").to_string_lossy(),
+                &f.paths.sessions_dir.join("session-7").to_string_lossy(),
                 0,
             )
             .unwrap();
@@ -949,7 +1070,7 @@ mod tests {
             )
             .unwrap();
 
-        let clip = extract_clip(&f.deps(), id, 1_000, 2_000).expect("the extract");
+        let clip = extract_clip(&f.deps(), id, WALL_START_MS, 1_000, 2_000).expect("the extract");
 
         let path = PathBuf::from(&clip.path);
         assert_eq!(
@@ -965,7 +1086,8 @@ mod tests {
             "nothing was written next to the session file"
         );
         f.store.set_clip_trashed(clip.id, true).unwrap();
-        let outcome = delete_clip(&f.deps(), clip.id).expect("the clip can be deleted");
+        let outcome =
+            delete_clip(&f.deps(), clip.id, clip.created_at_ms).expect("the clip can be deleted");
         assert!(outcome.row_deleted && outcome.file_removed, "{outcome:?}");
         assert!(!path.exists());
     }
@@ -975,7 +1097,8 @@ mod tests {
         let f = Fixture::new();
         let (session_id, _) = f.add_finished_session(2, 0);
 
-        let err = extract_clip(&f.deps(), session_id, 500, 500).expect_err("an empty range");
+        let err = extract_clip(&f.deps(), session_id, WALL_START_MS, 500, 500)
+            .expect_err("an empty range");
         assert_eq!(err.code, ErrorCode::InvalidRange);
         assert!(
             err.message.contains("session #"),
@@ -983,8 +1106,28 @@ mod tests {
             err.message
         );
 
-        let err = extract_clip(&f.deps(), session_id, 1_500, 900_000).expect_err("past the end");
+        let err = extract_clip(&f.deps(), session_id, WALL_START_MS, 1_500, 900_000)
+            .expect_err("past the end");
         assert_eq!(err.code, ErrorCode::OutOfRange);
+    }
+
+    #[test]
+    fn playback_is_limited_to_the_selected_complete_session_and_its_original_file() {
+        let f = Fixture::new();
+        let (id, path) = f.add_finished_session(1, 0);
+        let deps = f.deps();
+        let resolve = |key, start| session_video_path(&deps, key, start);
+        assert_eq!(resolve(id, WALL_START_MS).unwrap(), path);
+        assert!(resolve(id, WALL_START_MS + 1).is_err());
+        assert!(resolve(id + 100, WALL_START_MS).is_err());
+        let (running, _) = f.add_running_session(replayed_store::SESSION_MODE_SESSION);
+        assert!(resolve(running, WALL_START_MS).is_err());
+        let other = path.with_file_name("backup.mp4");
+        std::fs::hard_link(&path, &other).unwrap();
+        assert!(resolve(id, WALL_START_MS).is_err());
+        std::fs::remove_file(other).unwrap();
+        std::fs::write(&path, b"wrong contents").unwrap();
+        assert!(resolve(id, WALL_START_MS).is_err());
     }
 
     #[test]
@@ -995,7 +1138,7 @@ mod tests {
         let scratch = PathBuf::from(&f.store.get_session(id).unwrap().unwrap().scratch_dir);
         std::fs::write(scratch.join("seg-000001.mp4"), b"pretend segment").unwrap();
 
-        let outcome = delete_session(&f.deps(), id).unwrap();
+        let outcome = delete_session(&f.deps(), id, WALL_START_MS).unwrap();
         assert!(outcome.row_deleted);
         assert!(outcome.scratch_removed, "the segments go");
         assert!(outcome.final_file_removed, "and the recorded file");
@@ -1017,7 +1160,7 @@ mod tests {
 
         // A second delete is not an error: it says nothing was deleted, so a UI racing a retention
         // pass can refresh truthfully (as `delete_clip`).
-        let again = delete_session(&f.deps(), id).unwrap();
+        let again = delete_session(&f.deps(), id, WALL_START_MS).unwrap();
         assert!(!again.row_deleted);
         assert_eq!(again.bytes_reclaimed, 0);
     }
@@ -1060,7 +1203,7 @@ mod tests {
         std::fs::write(&precious_file, b"x").unwrap();
         let id = add_session_row(&f, &precious_dir, Some(&precious_file));
 
-        let outcome = delete_session(&f.deps(), id).unwrap();
+        let outcome = delete_session(&f.deps(), id, WALL_START_MS).unwrap();
         assert!(outcome.row_deleted);
         assert!(!outcome.scratch_removed && !outcome.final_file_removed);
         assert_eq!(
@@ -1079,7 +1222,7 @@ mod tests {
         let app_data = f.paths.db_path.parent().unwrap().to_path_buf();
         let id = add_session_row(&f, &app_data, Some(&f.paths.db_path));
 
-        let outcome = delete_session(&f.deps(), id).unwrap();
+        let outcome = delete_session(&f.deps(), id, WALL_START_MS).unwrap();
         assert!(!outcome.scratch_removed);
         assert!(f.paths.db_path.is_file(), "the index itself is protected");
         assert!(
@@ -1099,10 +1242,12 @@ mod tests {
         let id = add_session_row(&f, &scratch, Some(&file));
 
         assert_eq!(
-            extract_clip(&f.deps(), id, 0, 500).unwrap_err().code,
+            extract_clip(&f.deps(), id, WALL_START_MS, 0, 500)
+                .unwrap_err()
+                .code,
             ErrorCode::InvalidInput
         );
-        let outcome = delete_session(&f.deps(), id).unwrap();
+        let outcome = delete_session(&f.deps(), id, WALL_START_MS).unwrap();
         assert!(outcome.row_deleted);
         assert_eq!(outcome.orphaned.len(), 2);
         assert!(scratch.is_dir() && file.is_file());
@@ -1115,7 +1260,7 @@ mod tests {
         f.store
             .end_session(id, WALL_START_MS + 1000, None, 0, 0)
             .unwrap();
-        let outcome = delete_session(&f.deps(), id).unwrap();
+        let outcome = delete_session(&f.deps(), id, WALL_START_MS).unwrap();
         assert!(outcome.row_deleted && !outcome.scratch_removed);
         assert!(outcome.orphaned.is_empty());
         assert!(dir.is_dir());
@@ -1131,7 +1276,7 @@ mod tests {
         std::fs::write(dir.join("seg-000000.mp4"), b"recorded").unwrap();
         let id = add_session_row(&f, &dir, None);
 
-        let outcome = delete_session(&f.deps(), id).unwrap();
+        let outcome = delete_session(&f.deps(), id, WALL_START_MS).unwrap();
         assert!(outcome.row_deleted && !outcome.scratch_removed);
         assert_eq!(outcome.orphaned, vec![dir.to_string_lossy()]);
         assert_eq!(outcome.bytes_reclaimed, 0);
@@ -1149,7 +1294,7 @@ mod tests {
         std::fs::write(scratch.join("seg-000001.mp4"), b"x").unwrap();
         let id = add_session_row(&f, &scratch, None);
 
-        let outcome = delete_session(&f.deps(), id).unwrap();
+        let outcome = delete_session(&f.deps(), id, WALL_START_MS).unwrap();
         assert!(
             outcome.scratch_removed,
             "a configured sessions_dir keeps working"
@@ -1167,7 +1312,8 @@ mod tests {
         std::fs::create_dir_all(&scratch).unwrap();
         let id = add_session_row(&f, &scratch, Some(&stranger));
 
-        let err = extract_clip(&f.deps(), id, 0, 500).expect_err("not a session artifact");
+        let err =
+            extract_clip(&f.deps(), id, WALL_START_MS, 0, 500).expect_err("not a session artifact");
         assert_eq!(err.code, ErrorCode::InvalidInput);
         assert!(!elsewhere.path().join("movie.trim-0-500.mp4").exists());
     }

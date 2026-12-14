@@ -1,17 +1,31 @@
-//! Lossless media edits. Only the optional playback mix is encoded.
+//! Lossless media edits, with optional audio mixing or level changes.
 
 pub use crate::audio::{APPLICATION_TITLE, GAME_AUDIO_TITLE, MICROPHONE_TITLE, MIX_TITLE};
 use crate::AudioLayout;
 
 use crate::binaries::{run_with_stdin, run_with_timeout, FfmpegBinaries};
-use crate::probe::{stream_layout, StreamLayout};
+use crate::probe::{stream_layout, StreamLayout, CLIP_INPUT, PROBE_FIELDS};
 use anyhow::{bail, Context, Result};
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 const EDIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+// Only our generated list requires the concat demuxer. Its absolute paths
+// require safe=0, so restrict the protocol and each segment's format too.
+const CONCAT_INPUT: [&str; 8] = [
+    "-protocol_whitelist",
+    "file",
+    "-format_whitelist",
+    "concat,mov,matroska",
+    "-f",
+    "concat",
+    "-safe",
+    "0",
+];
 
 /// The floor a lossless copy is given, on top of the time its own size implies.
 pub const COPY_FLOOR: Duration = Duration::from_secs(60);
@@ -104,6 +118,7 @@ fn trim(
     let mut cmd = crate::sidecar_command(&bin.ffmpeg);
     cmd.args(["-v", "error", "-y", "-ss"])
         .arg(format!("{:.3}", start_ms as f64 / 1000.0))
+        .args(CLIP_INPUT)
         .arg("-i")
         .arg(src)
         .arg("-t")
@@ -117,14 +132,16 @@ fn trim(
     expect_success(cmd, "trim", dst, copy_budget(file_len(src)))
 }
 
-/// Single-frame JPEG at `at_ms`, for timelines.
+/// Single-frame JPEG at `at_ms`, for timelines. The output must be new.
 pub fn thumbnail(bin: &FfmpegBinaries, src: &Path, at_ms: u64, dst: &Path) -> Result<()> {
+    std::fs::File::create_new(dst).with_context(|| format!("claiming {}", dst.display()))?;
     let mut cmd = crate::sidecar_command(&bin.ffmpeg);
     cmd.args(["-v", "error", "-y", "-ss"])
         .arg(format!("{:.3}", at_ms as f64 / 1000.0))
+        .args(CLIP_INPUT)
         .arg("-i")
         .arg(src)
-        .args(["-frames:v", "1", "-q:v", "4"])
+        .args(["-frames:v", "1", "-q:v", "4", "-update", "1"])
         .arg(dst);
     expect_success(cmd, "thumbnail", dst, EDIT_TIMEOUT)
 }
@@ -167,23 +184,17 @@ pub fn screenshot_png(
     .arg(format!("{width}x{height}"))
     .args(["-i", "pipe:0", "-frames:v", "1"])
     .arg(dst);
-    let out = crate::binaries::run_with_stdin(cmd, bgra.to_vec(), EDIT_TIMEOUT)
-        .inspect_err(|_| remove_partial(dst))?;
-    if !out.status.success() {
-        remove_partial(dst);
-        bail!(
-            "writing the screenshot {} failed: {}",
-            dst.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    if !dst.is_file() {
-        bail!(
-            "ffmpeg reported success but the screenshot {} does not exist",
-            dst.display()
-        );
-    }
-    Ok(())
+    with_output(dst, || {
+        let out = crate::binaries::run_with_stdin(cmd, bgra.to_vec(), EDIT_TIMEOUT)?;
+        if !out.status.success() {
+            bail!(
+                "writing the screenshot {} failed: {}",
+                dst.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(())
+    })
 }
 
 /// Concatenate segments into one file with `-c copy`.
@@ -197,19 +208,10 @@ pub fn screenshot_png(
 /// (measured on ffmpeg 9.0.2).
 pub fn concat_lossless(bin: &FfmpegBinaries, list_file: &Path, dst: &Path) -> Result<()> {
     let mut cmd = crate::sidecar_command(&bin.ffprobe);
-    cmd.args([
-        "-v",
-        "error",
-        "-f",
-        "concat",
-        "-safe",
-        "0",
-        "-show_streams",
-        "-of",
-        "json",
-        "-i",
-    ])
-    .arg(list_file);
+    cmd.args(["-v", "error", "-show_entries", PROBE_FIELDS, "-of", "json"])
+        .args(CONCAT_INPUT)
+        .arg("-i")
+        .arg(list_file);
     let probe = run_with_timeout(cmd, EDIT_TIMEOUT)?;
     if !probe.status.success() {
         bail!(
@@ -250,7 +252,17 @@ pub fn remux_stream_lossless(
     // pipe.
     let budget = copy_budget(bytes.len() as u64);
     let mut cmd = crate::sidecar_command(&bin.ffmpeg);
-    cmd.args(["-v", "error", "-y", "-i", "pipe:0"]);
+    cmd.args([
+        "-v",
+        "error",
+        "-y",
+        "-protocol_whitelist",
+        "pipe",
+        "-f",
+        "mov",
+        "-i",
+        "pipe:0",
+    ]);
     map_clip_streams(&mut cmd, audio);
     cmd.args(["-movflags", "+faststart"]).arg(dst);
 
@@ -298,7 +310,10 @@ pub fn remux_file_lossless_titled(
         );
     }
     let mut cmd = crate::sidecar_command(&bin.ffmpeg);
-    cmd.args(["-v", "error", "-y", "-i"]).arg(src);
+    cmd.args(["-v", "error", "-y"])
+        .args(CLIP_INPUT)
+        .arg("-i")
+        .arg(src);
     map_originals(&mut cmd, audio);
     cmd.args(["-movflags", "+faststart"]).arg(dst);
     expect_success(cmd, "remux", dst, copy_budget(bytes))
@@ -378,33 +393,199 @@ pub fn add_chapters(
     chapters: &[Chapter],
     duration_ms: u64,
 ) -> Result<()> {
+    write_chapters(bin, path, chapters, duration_ms, None)
+}
+
+/// A staged trim can cover several touching cuts without repeating a keyframe.
+/// Each level is (offset in this piece in ms, cut percent × project percent).
+pub struct SequencePiece {
+    pub path: PathBuf,
+    pub duration_ms: u64,
+    pub levels: Vec<(u64, u16)>,
+}
+
+/// Mark a staged sequence and apply one volume per chapter to every existing role.
+pub fn finish_sequence(
+    bin: &FfmpegBinaries,
+    path: &Path,
+    chapters: &[Chapter],
+    duration_ms: u64,
+    pieces: &[SequencePiece],
+    delay_ms: u64,
+) -> Result<()> {
+    if !(1..=64).contains(&chapters.len())
+        || pieces.iter().map(|p| p.levels.len()).sum::<usize>() != chapters.len()
+        || chapters[0].start_ms != 0
+        || chapters.iter().any(|c| c.start_ms >= duration_ms)
+        || delay_ms >= duration_ms
+        || chapters
+            .windows(2)
+            .any(|pair| pair[0].start_ms >= pair[1].start_ms)
+        || pieces.iter().any(|p| {
+            !matches!(p.levels.first(), Some((0, _)))
+                || p.levels.windows(2).any(|l| l[0].0 >= l[1].0)
+                || p.levels
+                    .iter()
+                    .any(|&(at, gain)| at >= p.duration_ms || gain > 10_000)
+        })
+    {
+        bail!("invalid sequence chapter times or volumes");
+    }
+    let edited = pieces
+        .iter()
+        .any(|p| p.levels.iter().any(|&(_, g)| g != 10_000));
+    write_chapters(
+        bin,
+        path,
+        chapters,
+        duration_ms,
+        edited.then_some((pieces, delay_ms)),
+    )
+}
+
+/// A split can fall inside an audio packet. Choose a level per sample, with at
+/// most six comparisons for 64 cuts. Only validated integer values enter FFmpeg.
+fn gain_expression(levels: &[(u64, u16)]) -> String {
+    if levels.len() == 1 {
+        return levels[0].1.to_string();
+    }
+    let midpoint = levels.len() / 2;
+    let at = levels[midpoint].0;
+    let before = gain_expression(&levels[..midpoint]);
+    let after = gain_expression(&levels[midpoint..]);
+    format!("if(lt(t,{}.{:03}),{before},{after})", at / 1000, at % 1000)
+}
+
+/// Decode each trim separately. The concat demuxer can expose negative-PTS
+/// AAC preroll before the video chapter, and a shared decoder can carry audio
+/// across the boundary. Apply levels before joining samples and encode once.
+fn sequence_audio(
+    cmd: &mut Command,
+    pieces: &[SequencePiece],
+    delay_ms: u64,
+    audio: AudioLayout,
+) -> String {
+    let roles = audio.titles().len();
+    let mut graph = String::new();
+    let mut inputs = String::new();
+    for (i, piece) in pieces.iter().enumerate() {
+        cmd.args([
+            "-vn",
+            "-threads",
+            "1",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            "mov",
+            "-i",
+        ])
+        .arg(&piece.path);
+        let level = piece.levels[0].1;
+        let gain = if piece.levels.iter().all(|&(_, g)| g == level) {
+            format!("volume={level}/10000")
+        } else {
+            format!(
+                "aeval=exprs='val(ch)*{}/10000':c=same",
+                gain_expression(&piece.levels)
+            )
+        };
+        let ms = piece.duration_ms;
+        for role in 0..roles {
+            // Inputs 0 and 1 are the joined video and chapter metadata.
+            let label = format!("[p{i}_{role}]");
+            graph.push_str(&format!("[{}:a:{role}]aresample=async=1:first_pts=0,apad=whole_dur={ms}ms,atrim=duration={ms}ms,{gain}{label};\n", i+2));
+            inputs.push_str(&label);
+        }
+    }
+    graph.push_str(&format!("{inputs}concat=n={}:v=0:a={roles}", pieces.len()));
+    for role in 0..roles {
+        graph.push_str(&format!("[a{role}]"));
+    }
+    cmd.args(["-map", "0:v:0"]);
+    for role in 0..roles {
+        let output = if delay_ms == 0 {
+            format!("[a{role}]")
+        } else {
+            graph.push_str(&format!(";\n[a{role}]adelay={delay_ms}:all=1[o{role}]"));
+            format!("[o{role}]")
+        };
+        cmd.arg("-map").arg(output);
+    }
+    graph
+}
+
+// The sibling may belong to a prior recording or recovery attempt. Only
+// remove files this operation actually created, including on an early error.
+fn write_new(path: &Path, contents: &[u8]) -> Result<File> {
+    let mut file = working_file(path, true)?;
+    if let Err(error) = file.write_all(contents) {
+        discard_owned(path, file);
+        return Err(error).with_context(|| format!("writing {}", path.display()));
+    }
+    Ok(file)
+}
+
+struct ScratchFile(PathBuf);
+
+impl ScratchFile {
+    fn write(path: PathBuf, contents: &str) -> Result<Self> {
+        write_new(&path, contents.as_bytes())?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for ScratchFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn write_chapters(
+    bin: &FfmpegBinaries,
+    path: &Path,
+    chapters: &[Chapter],
+    duration_ms: u64,
+    levels: Option<(&[SequencePiece], u64)>,
+) -> Result<()> {
     if !chapters.iter().any(|c| c.start_ms < duration_ms) {
         return Ok(());
     }
     let audio = stream_layout(bin, path)?.audio_layout()?;
-    let meta = path.with_extension("chapters.txt");
+    let meta = ScratchFile::write(
+        path.with_extension("chapters.txt"),
+        &ffmetadata(chapters, duration_ms),
+    )?;
     let tmp = path.with_extension("chapters.mp4");
-    std::fs::write(&meta, ffmetadata(chapters, duration_ms))
-        .with_context(|| format!("writing {}", meta.display()))?;
 
     let mut cmd = crate::sidecar_command(&bin.ffmpeg);
-    cmd.args(["-v", "error", "-y", "-i"])
-        .arg(path)
+    cmd.args(["-v", "error", "-y"])
+        .args(CLIP_INPUT)
         .arg("-i")
-        .arg(&meta)
-        .args(["-map_chapters", "1"]);
-    map_originals(&mut cmd, audio);
-    cmd.args(["-movflags", "+faststart"]).arg(&tmp);
-    let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let remuxed = expect_success(cmd, "adding chapters", &tmp, copy_budget(bytes)).and_then(|()| {
-        std::fs::rename(&tmp, path)
-            .with_context(|| format!("replacing {} with its chaptered copy", path.display()))
-    });
-    let _ = std::fs::remove_file(&meta);
-    if remuxed.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    remuxed
+        .arg(path)
+        .args(["-protocol_whitelist", "file", "-f", "ffmetadata", "-i"])
+        .arg(&meta.0);
+    let edited = levels.filter(|_| audio != AudioLayout::Silent);
+    let filters;
+    let budget = if let Some((pieces, delay_ms)) = edited {
+        // A 64-piece, four-role graph alone approaches the Windows command line limit.
+        let graph = sequence_audio(&mut cmd, pieces, delay_ms, audio);
+        filters = ScratchFile::write(path.with_extension("levels.txt"), &graph)?;
+        cmd.args(["-filter_complex_threads", "1", "-/filter_complex"])
+            .arg(&filters.0)
+            .args(["-c:v", "copy", "-c:a", "aac", "-b:a", MIX_BITRATE]);
+        name_tracks(&mut cmd, audio);
+        crate::export::export_budget(duration_ms)
+    } else {
+        map_originals(&mut cmd, audio);
+        copy_budget(std::fs::metadata(path).map(|m| m.len()).unwrap_or(0))
+    };
+    cmd.args(["-map_chapters", "1", "-movflags", "+faststart"])
+        .arg(&tmp);
+    std::fs::File::create_new(&tmp).with_context(|| format!("claiming {}", tmp.display()))?;
+    expect_success(cmd, "adding chapters", &tmp, budget)?;
+    std::fs::rename(&tmp, path)
+        .inspect_err(|_| remove_partial(&tmp))
+        .with_context(|| format!("replacing {} with its chaptered copy", path.display()))
 }
 
 /// The mix's bitrate: what the game-audio track records by default (`[audio] bitrate_kbps`).
@@ -483,7 +664,9 @@ pub fn concat_lossless_sized(
     audio: AudioLayout,
 ) -> Result<()> {
     let mut cmd = crate::sidecar_command(&bin.ffmpeg);
-    cmd.args(["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i"])
+    cmd.args(["-v", "error", "-y"])
+        .args(CONCAT_INPUT)
+        .arg("-i")
         .arg(list_file);
     map_originals(&mut cmd, audio);
     cmd.args(["-movflags", "+faststart"]).arg(dst);
@@ -499,7 +682,9 @@ pub fn concat_clip_sized(
     audio: AudioLayout,
 ) -> Result<()> {
     let mut cmd = crate::sidecar_command(&bin.ffmpeg);
-    cmd.args(["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i"])
+    cmd.args(["-v", "error", "-y"])
+        .args(CONCAT_INPUT)
+        .arg("-i")
         .arg(list_file);
     map_clip_streams(&mut cmd, audio);
     cmd.args(["-movflags", "+faststart"]).arg(dst);
@@ -530,23 +715,21 @@ pub fn combine_lossless(bin: &FfmpegBinaries, sources: &[PathBuf], dst: &Path) -
     }
     let audio = check_concat_layout(bin, sources)?.audio_layout()?;
     let list = dst.with_extension("concat.txt");
-    let total_bytes = write_concat_list(sources, &list)?;
+    let (total_bytes, claim) = create_concat_list(sources, &list)?;
     let concat = concat_lossless_sized(bin, &list, dst, total_bytes, audio);
-    let _ = std::fs::remove_file(&list);
-    if let Err(err) = concat {
-        // A partial file is not a clip: it occupies the space the retry needs and no row names it.
-        let _ = std::fs::remove_file(dst);
-        return Err(err);
-    }
-    Ok(())
+    discard_owned(&list, claim);
+    concat
 }
 
 /// Write a concat list naming `segments` in order; returns their total size in bytes. The size
 /// is returned because this list is the authoritative statement of what will be read, and
 /// [`concat_lossless_sized`] needs it for the budget.
 pub fn write_concat_list(segments: &[PathBuf], list: &Path) -> Result<u64> {
-    let mut file =
-        std::fs::File::create(list).with_context(|| format!("creating {}", list.display()))?;
+    create_concat_list(segments, list).map(|(bytes, _)| bytes)
+}
+
+fn create_concat_list(segments: &[PathBuf], list: &Path) -> Result<(u64, File)> {
+    let mut entries = Vec::new();
     let mut total = 0u64;
     for seg in segments {
         // Absolute, so the list does not depend on the working directory.
@@ -555,10 +738,14 @@ pub fn write_concat_list(segments: &[PathBuf], list: &Path) -> Result<u64> {
         // The total is the budget the copy will be given, so it saturates rather than
         // overflowing: a list of segments cannot hold more bytes than a `u64` can say.
         total = total.saturating_add(std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0));
-        writeln!(file, "file '{}'", concat_list_path(&path))
-            .with_context(|| format!("writing {}", list.display()))?;
+        let name = path.to_str().context("segment path must be UTF-8")?;
+        if name.chars().any(char::is_control) || (cfg!(unix) && name.contains('\\')) {
+            bail!("segment path cannot be represented safely in a concat list");
+        }
+        writeln!(entries, "file '{}'", concat_list_path(&path))?;
+        writeln!(entries, "option format_whitelist mov,matroska")?;
     }
-    Ok(total)
+    Ok((total, write_new(list, &entries)?))
 }
 
 /// Refuse a concatenation whose inputs do not all share one stream layout.
@@ -699,9 +886,79 @@ fn describe(layout: &StreamLayout) -> String {
 /// would otherwise occupy the disk unaccounted for until the user found it. A failure is the
 /// only time this deletes, and only the path the caller asked ffmpeg to write.
 fn expect_success(cmd: Command, what: &str, dst: &Path, budget: Duration) -> Result<()> {
-    let result = run_expecting_file(cmd, what, dst, budget);
+    with_output(dst, || run_expecting_file(cmd, what, dst, budget))
+}
+
+/// Keep the actual reservation alive while FFmpeg runs. A name alone is
+/// insufficient authority to remove a partial file after a timeout.
+fn working_file(path: &Path, create: bool) -> Result<File> {
+    let mut options = File::options();
+    options.read(true).write(create).create_new(create);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ | FILE_SHARE_WRITE allows FFmpeg to write and
+        // reopen for faststart. Withhold FILE_SHARE_DELETE until it exits.
+        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.share_mode(1 | 2).custom_flags(OPEN_REPARSE_POINT);
+    }
+    options
+        .open(path)
+        .with_context(|| format!("claiming {}", path.display()))
+}
+
+fn still_owned(path: &Path, handle: &File) -> bool {
+    let (Ok(named), Ok(own)) = (path.symlink_metadata(), handle.metadata()) else {
+        return false;
+    };
+    if !named.is_file() || !own.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        own.nlink() == 1 && (own.dev(), own.ino()) == (named.dev(), named.ino())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const REPARSE_POINT: u32 = 0x400;
+        // The live handle denies replacement. Refuse any reparse point too.
+        (own.file_attributes() | named.file_attributes()) & REPARSE_POINT == 0
+            && own.creation_time() == named.creation_time()
+    }
+    #[cfg(not(any(unix, windows)))]
+    false
+}
+
+fn discard_owned(path: &Path, handle: File) {
+    if still_owned(path, &handle) {
+        drop(handle);
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+pub(crate) fn with_output(path: &Path, render: impl FnOnce() -> Result<()>) -> Result<()> {
+    // The caller can supply its own empty reservation. Otherwise reserve
+    // exclusively, including for direct users of the media crate.
+    let create = match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(m) if m.is_file() && m.len() == 0 => false,
+        _ => bail!("expected a new output file at {}", path.display()),
+    };
+    let file = working_file(path, create)?;
+    if !still_owned(path, &file) || file.metadata()?.len() != 0 {
+        bail!("the output reservation changed");
+    }
+    let result = render().and_then(|_| {
+        anyhow::ensure!(
+            still_owned(path, &file) && file.metadata()?.len() > 0,
+            "the output is empty or changed"
+        );
+        Ok(())
+    });
     if result.is_err() {
-        remove_partial(dst);
+        discard_owned(path, file);
     }
     result
 }
@@ -722,9 +979,10 @@ fn run_expecting_file(cmd: Command, what: &str, dst: &Path, budget: Duration) ->
             dst.display()
         );
     }
-    dst.metadata()
-        .map(|_| ())
-        .with_context(|| format!("statting {}", dst.display()))
+    if dst.metadata()?.len() == 0 {
+        bail!("{what} produced an empty file at {}", dst.display());
+    }
+    Ok(())
 }
 
 /// Best-effort removal of a half-written output; the error being reported is the one that matters.
@@ -783,6 +1041,60 @@ mod tests {
     };
     use std::path::Path;
     use std::time::Duration;
+
+    #[test]
+    fn a_partial_output_is_cleaned_only_when_the_reservation_is_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("clip.mp4");
+        std::fs::File::create_new(&dst).unwrap();
+        assert!(super::with_output(&dst, || {
+            std::fs::write(&dst, b"partial")?;
+            anyhow::bail!("cancelled")
+        })
+        .is_err());
+        assert!(!dst.exists());
+        std::fs::write(&dst, b"saved").unwrap();
+        assert!(
+            super::with_output(&dst, || panic!("existing media must not be overwritten")).is_err()
+        );
+        assert_eq!(std::fs::read(&dst).unwrap(), b"saved");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_outputs_and_concat_lists_survive_failure_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("clip.mp4");
+        let list = dst.with_extension("concat.txt");
+        let guard = super::write_new(&list, b"generated").unwrap();
+        assert!(super::with_output(&dst, || {
+            for path in [&dst, &list] {
+                std::fs::rename(path, path.with_added_extension("moved"))?;
+                std::fs::write(path, b"saved")?;
+            }
+            anyhow::bail!("cancelled")
+        })
+        .is_err());
+        super::discard_owned(&list, guard);
+        assert_eq!(std::fs::read(dst).unwrap(), b"saved");
+        assert_eq!(std::fs::read(list).unwrap(), b"saved");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_link_is_not_an_output_reservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original");
+        std::fs::File::create_new(&original).unwrap();
+        let hard = dir.path().join("hard");
+        let soft = dir.path().join("soft");
+        std::fs::hard_link(&original, &hard).unwrap();
+        std::os::unix::fs::symlink(&original, &soft).unwrap();
+        for path in [&hard, &soft] {
+            assert!(super::with_output(path, || panic!("links are not writable outputs")).is_err());
+            assert!(path.exists());
+        }
+    }
 
     // These paths are never canonicalised here: on the Unix host a Windows path is just a string,
     // which makes the prefix and backslash handling (the part that breaks on Windows) testable off

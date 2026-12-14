@@ -111,6 +111,9 @@ impl std::str::FromStr for RecordingMode {
 pub struct MicSection {
     /// Record a microphone track alongside the game audio. Default `false`.
     pub enabled: bool,
+    /// Average both input channels into both sides of the microphone track.
+    /// This setting alone never opens the microphone.
+    pub force_mono: bool,
     /// The capture endpoint id to record; empty is the default communications microphone.
     pub device: String,
 }
@@ -226,14 +229,11 @@ pub struct CaptureSection {
     /// A window title (case-insensitive; exact beats substring) to capture instead of a monitor.
     /// Empty captures the monitor; no match refuses to start.
     pub window: String,
-    /// `"app"`: only the running watched game (the whole output while none runs); `"system"`:
-    /// everything the default output plays.
+    /// `"app"` isolates the watched game. Only `"system"` records the full output.
     pub game_audio: replayed_capture::GameAudioSource,
-    /// Optional second process tree on an independent track. Selecting one
-    /// makes both process inputs strict, with no whole-device fallback.
+    /// Optional second process tree on an independent track. Requires `"app"`.
     pub application_audio: String,
-    /// The output endpoint id whose audio is recorded when the whole output is captured (`"system"`,
-    /// or `"app"` with no game running). Empty is the Windows default output. A game's own process
+    /// The endpoint used for `"system"`. Empty is the Windows default output. A game's own process
     /// audio follows the game whatever device it plays on, so this does not apply to it.
     pub output_device: String,
 }
@@ -601,10 +601,15 @@ output_size = \"\"
         }
         let absent: File = toml::from_str("nothing = 1\n").expect("no [mic]");
         assert!(!absent.mic.enabled, "the microphone is off by default");
+        assert!(!absent.mic.force_mono);
         let empty: File = toml::from_str("[mic]\n").expect("[mic] with nothing in it");
         assert!(!empty.mic.enabled);
         let on: File = toml::from_str("[mic]\nenabled = true\n").expect("the opt-in");
         assert!(on.mic.enabled);
+        assert!(!on.mic.force_mono);
+        let mono: File = toml::from_str("[mic]\nforce_mono = true\n").unwrap();
+        assert!(mono.mic.force_mono && !mono.mic.enabled);
+        assert!(toml::from_str::<File>("[mic]\nforce_mono = 'yes'\n").is_err());
     }
 
     /// An older `[storage]` table still parses, keeps its values and gets the default session rules.

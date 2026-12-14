@@ -9,10 +9,12 @@ use replayed_capture::stub::StubConfig;
 use replayed_media::FfmpegBinaries;
 use replayed_recorder::event_driver::{EventDriver, Policy};
 use replayed_recorder::{
-    GsiBinding, RecordedClip, Recorder, RecorderConfig, RecorderStatus, Sources,
+    GsiBinding, RecordedClip, Recorder, RecorderConfig, RecorderOptions, RecorderStatus,
+    RecordingMode, Sources,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 // ---------------------------------------------------------------------------------------
@@ -37,6 +39,30 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 //   event driver: it is taken out of its lock before it is dropped, because dropping it joins
 //   its thread.
 
+/// A manual screen recording uses the configured capture target and encoder once.
+/// Only a configured start can arm a watcher or start automatic event sources.
+enum Start {
+    Configured { with_events: bool, watch_only: bool },
+    Screen { desktop_audio: bool },
+}
+
+fn screen_options(cfg: &mut RecorderConfig, desktop_audio: bool) -> RecorderOptions {
+    use replayed_capture::GameAudioSource;
+    cfg.capture.application_audio.clear();
+    cfg.audio_enabled = Some(desktop_audio);
+    cfg.capture.game_audio = if desktop_audio {
+        GameAudioSource::System
+    } else {
+        GameAudioSource::App
+    };
+    let mut options = RecorderOptions {
+        mode: RecordingMode::FullSession,
+        ..RecorderOptions::default()
+    };
+    options.games.watch.clear();
+    options
+}
+
 /// The live recording status, as the frontend sees it.
 ///
 /// Mirrored by hand in `src/lib/types.ts`, and pinned by a test below that asserts the exact
@@ -45,6 +71,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 pub struct RecordingStatusDto {
     /// Whether a recording is running. `false` also means "never started".
     pub running: bool,
+    /// Session ID and start time, for distinguishing an active row from an unfinished one.
+    pub active_session: Option<(i64, i64)>,
     /// Video frames submitted to the encoder this session.
     pub frames: u64,
     /// Completed segments in the scratch ring.
@@ -53,7 +81,7 @@ pub struct RecordingStatusDto {
     pub bytes: u64,
     /// Media time on disk, in ms: how much footage a clip can be cut from.
     pub span_ms: u64,
-    /// Encoder frames dropped because its queue was full (the machine cannot keep up).
+    /// Frames lost when all GPU handover slots or encoder queue slots were busy.
     pub dropped: u64,
     /// The same for audio blocks.
     pub dropped_audio: u64,
@@ -74,6 +102,7 @@ pub struct RecordingStatusDto {
     pub drift_ms: i64,
     /// Clips this session has written.
     pub clips: u64,
+    pub recent_events: Vec<replayed_recorder::RecentEvent>,
     /// Includes both post-roll and the write to disk.
     pub pending_clips: u64,
     pub missed_highlights: u64,
@@ -92,6 +121,8 @@ pub struct RecordingStatusDto {
     /// Whether this recording carries a microphone track (`[mic] enabled`).
     pub mic_enabled: bool,
     pub app_audio: bool,
+    pub game_audio_silent: bool,
+    pub app_audio_silent: bool,
     pub dropped_app_audio: u64,
     /// Why the recording ended on its own without failing (the captured window was closed, or a
     /// resize this mode cannot follow). Kept apart from `error` so the window does not report a
@@ -105,6 +136,7 @@ impl From<RecorderStatus> for RecordingStatusDto {
     fn from(status: RecorderStatus) -> Self {
         Self {
             running: status.running,
+            active_session: status.active_session,
             frames: status.frames,
             segments: status.segments,
             bytes: status.bytes,
@@ -117,6 +149,7 @@ impl From<RecorderStatus> for RecordingStatusDto {
             effective_fps: status.effective_fps,
             drift_ms: status.drift_ms,
             clips: status.clips,
+            recent_events: status.recent_events,
             pending_clips: status.pending_clips,
             missed_highlights: status.missed_highlights,
             saving_session: status.saving_session,
@@ -126,6 +159,8 @@ impl From<RecorderStatus> for RecordingStatusDto {
             recorder_mode: status.mode.as_str().to_string(),
             mic_enabled: status.mic,
             app_audio: status.app_audio,
+            game_audio_silent: status.game_audio_silent,
+            app_audio_silent: status.app_audio_silent,
             dropped_app_audio: status.dropped_app_audio,
             ended: status.ended,
             stalled_for_ms: status.stalled_for_ms,
@@ -181,11 +216,15 @@ pub struct RecorderHost {
     /// held across either froze the whole app, because the callers were on the UI thread.
     /// What serialises a start against a stop is [`Self::transition`], not this.
     current: Mutex<Option<Arc<Recorder>>>,
+    /// Outlives a stopped engine and any camera window still being destroyed.
+    pub(crate) camera: Arc<crate::overlay::CameraGate>,
     /// Held for the whole of a start or a stop, so "stop then start" is a sequence rather than a
     /// race between a closing and an opening capture session, and so a start cannot finish
-    /// wiring the game-event sources onto a recorder a stop has already taken. Nothing reads
-    /// through it: it guards no data, which is why it is separate from [`Self::current`].
-    transition: Mutex<()>,
+    /// wiring the game-event sources onto a recorder a stop has already taken. Its counter
+    /// invalidates queued hotkeys on each transition, including a capture target edit.
+    transition: Mutex<u64>,
+    /// Once the exit flush begins, no queued tray or hotkey request may reopen capture.
+    exiting: AtomicBool,
     /// The game-event sources and the thread that turns their events into clips, alive for exactly
     /// as long as the recording they serve.
     events: Mutex<Option<EventDriver>>,
@@ -207,6 +246,14 @@ pub struct RecorderHost {
 
 /// What the shell does when a clip is saved (a toast and a sound, in the app).
 pub type ClipSavedHook = Box<dyn Fn(&RecordedClipDto) + Send + Sync>;
+
+/// Snapshot at native hotkey receipt. No key data or strong recorder handle.
+pub(crate) struct HotkeyTarget {
+    received: std::time::Instant,
+    transition: u64,
+    run: Option<u64>,
+    armed: bool,
+}
 
 /// **TEST-ONLY.** The hooks a test hangs on a stop.
 ///
@@ -246,7 +293,9 @@ impl RecorderHost {
             app_data_dir,
             bins,
             current: Mutex::new(None),
-            transition: Mutex::new(()),
+            camera: Arc::default(),
+            transition: Mutex::new(0),
+            exiting: AtomicBool::new(false),
             events: Mutex::new(None),
             clip_hook: Arc::new(OnceLock::new()),
             installed_gsi,
@@ -433,6 +482,45 @@ impl RecorderHost {
         Ok(self.slot()?.as_ref().map(Arc::clone))
     }
 
+    pub(crate) fn active_run_id(&self) -> Option<u64> {
+        self.handle().ok().flatten()?.active_run_id()
+    }
+
+    pub(crate) fn hotkey_target(&self) -> Result<HotkeyTarget, CommandError> {
+        let received = std::time::Instant::now();
+        // A stop removes the slot before the encoder is done. Treating that
+        // instant as idle could turn a second toggle into a delayed restart.
+        let turn = self
+            .transition
+            .try_lock()
+            .map_err(|_| CommandError::new(ErrorCode::Recording, "Recorder busy. Press again."))?;
+        let handle = self.handle()?;
+        Ok(HotkeyTarget {
+            received,
+            transition: *turn,
+            run: handle.as_ref().and_then(|r| r.active_run_id()),
+            armed: handle.is_some_and(|r| r.is_armed()),
+        })
+    }
+
+    pub(crate) fn check_hotkey(&self, target: &HotkeyTarget) -> Result<Option<u64>, CommandError> {
+        let current = self.hotkey_target()?;
+        // A slow frame grab or a stop can take seconds. Never replay a
+        // screenshot or turn the next recording on or off after that wait.
+        if self.exiting.load(Ordering::Acquire)
+            || target.received.elapsed() >= std::time::Duration::from_secs(1)
+            || target.transition != current.transition
+            || target.run != current.run
+            || target.armed != current.armed
+        {
+            return Err(CommandError::new(
+                ErrorCode::Recording,
+                "Shortcut expired or the recording changed. Press again.",
+            ));
+        }
+        Ok(current.run)
+    }
+
     /// What the recorder is doing right now — never blocks the recording loop, and answers
     /// "not running" before anything has been started.
     pub fn status(&self) -> Result<RecordingStatusDto, CommandError> {
@@ -447,8 +535,16 @@ impl RecorderHost {
     /// Everything the engine decides at startup (encoder smoke test, capture backend, ring, ffmpeg)
     /// happens here on the caller's thread, so a machine that cannot record says so now instead of
     /// failing inside a background thread.
-    pub fn start(&self, settings: &RecordingConfig) -> Result<RecordingStatusDto, CommandError> {
-        self.start_with(settings, Sources::Platform, false, true)
+    fn start(&self, start: Start) -> Result<RecordingStatusDto, CommandError> {
+        self.start_inner(start, |text| {
+            Ok((RecordingConfig::from_toml(text)?, Sources::Platform, false))
+        })
+    }
+
+    /// Record the selected monitor or window until Stop. The choice to include the selected
+    /// output applies only to this session. The microphone stays off.
+    pub fn start_screen(&self, desktop_audio: bool) -> Result<RecordingStatusDto, CommandError> {
+        self.start(Start::Screen { desktop_audio })
     }
 
     /// Start from the `config.toml` this host reads, as the window's Start button does.
@@ -457,8 +553,19 @@ impl RecorderHost {
     /// there is one place that decides what a start means, including that the file is re-read at
     /// start time and not at window-open time (see `config.rs`).
     pub fn start_from_config(&self) -> Result<RecordingStatusDto, CommandError> {
-        let settings = RecordingConfig::load(&self.config_path())?;
-        self.start(&settings)
+        self.start(Start::Configured {
+            with_events: true,
+            watch_only: false,
+        })
+    }
+
+    /// Called only after an explicit startup opt-in. The same snapshot used
+    /// to start the engine must also require game detection.
+    pub fn watch_at_launch(&self) -> Result<RecordingStatusDto, CommandError> {
+        self.start(Start::Configured {
+            with_events: true,
+            watch_only: true,
+        })
     }
 
     /// The engine's configuration, built from the file's settings.
@@ -490,15 +597,23 @@ impl RecorderHost {
         }
     }
 
-    /// The body of a start. `sources` and `dev_software_encoder` are the engine's own choices,
-    /// passed through unchanged: shipping code takes [`Self::start`], which is exactly
-    /// [`Sources::Platform`] with the software encoder off.
+    #[cfg(test)]
     fn start_with(
         &self,
         settings: &RecordingConfig,
         sources: Sources,
         dev_software_encoder: bool,
-        with_events: bool,
+        start: Start,
+    ) -> Result<RecordingStatusDto, CommandError> {
+        self.start_inner(start, |_| {
+            Ok((settings.clone(), sources, dev_software_encoder))
+        })
+    }
+
+    fn start_inner(
+        &self,
+        start: Start,
+        configure: impl FnOnce(&str) -> Result<(RecordingConfig, Sources, bool), CommandError>,
     ) -> Result<RecordingStatusDto, CommandError> {
         let bins = self.bins.as_ref().ok_or_else(|| {
             CommandError::new(
@@ -514,6 +629,12 @@ impl RecorderHost {
         // start is a handshake with the encoder (a one-frame smoke test at most), and the status
         // poll must answer while it runs.
         let _turn = self.turn();
+        if self.exiting.load(Ordering::Acquire) {
+            return Err(CommandError::new(
+                ErrorCode::Recording,
+                "Replayed is closing. A new recording cannot start.",
+            ));
+        }
         // A poisoned slot is refused up front, before anything is started: refusing afterwards would
         // leave a recorder running that nothing could stop.
         if self.is_active()? {
@@ -523,30 +644,54 @@ impl RecorderHost {
             ));
         }
 
+        // A save and a start share the transition lock. Read *one* snapshot after
+        // acquiring it so the selected audio devices, microphone, watcher and
+        // consent to watch at launch cannot come from different versions.
+        let (text, _) = crate::config::read_config(&self.config_path())?;
+        let (settings, sources, dev_software_encoder) = configure(&text)?;
+        let mut cfg = self.engine_config(&settings, sources, dev_software_encoder, bins);
+        // Validate every requested source and clip policy before starting capture. Screen
+        // recording never loads a microphone, watch list, game profile or event driver.
+        let (options, events) = match start {
+            Start::Screen { desktop_audio } => (screen_options(&mut cfg, desktop_audio), None),
+            Start::Configured {
+                with_events,
+                watch_only,
+            } => {
+                let engine = EngineOptionsConfig::from_toml(&text)?;
+                if watch_only
+                    && (!engine.games.watching()
+                        || engine.games.watch.is_empty()
+                        || !crate::config::BackgroundConfig::from_toml(&text)?.watch_on_launch)
+                {
+                    return Err(CommandError::new(
+                        ErrorCode::InvalidInput,
+                        "Watching at launch needs automatic recording, a game and launch consent.",
+                    ));
+                }
+                let options = recorder_options(&engine);
+                let events = if with_events {
+                    let policy = Policy::new(&engine.events, settings.buffer.pre_seconds).map_err(
+                        |err| CommandError::new(ErrorCode::InvalidInput, format!("{err:#}")),
+                    )?;
+                    Some((engine, policy))
+                } else {
+                    None
+                };
+                (options, events)
+            }
+        };
+
         super::prepare_clips_dir(&self.app_data_dir, &settings.storage.clips_dir)?;
-        let cfg = self.engine_config(settings, sources, dev_software_encoder, bins);
-
-        // The file's [mic] and [games], not defaults: a start that ignored them would record without
-        // the configured microphone and watcher. Malformed sections refuse the start, like the capture
-        // sections: a typo'd mic flag must not record silently without it.
-        let engine = EngineOptionsConfig::load(&self.config_path())?;
-        // **Everything the file can refuse is refused before the recorder exists.** The clip policy
-        // used to be built after the start, so a typo in `[events] mute_clips` returned an error with
-        // the capture session already running and no handle anyone held to stop it: the user was told
-        // the start failed while the screen was being recorded.
-        let policy = with_events
-            .then(|| Policy::new(&engine.events, settings.buffer.pre_seconds))
-            .transpose()
-            .map_err(|err| CommandError::new(ErrorCode::InvalidInput, format!("{err:#}")))?;
-
         // A driver left over from the previous recording (its engine died on its own, or its stop
         // failed) still holds the GSI port. It goes *before* the new one is spawned: the new
         // listener binds the same configured port, and it cannot while the old one is alive, which
         // left CS2 and Dota 2 auto-clips dead for the whole session with only a log line to say why.
         self.retire_events();
 
-        let recorder =
-            Recorder::start_with_options(cfg, recorder_options(&engine)).map_err(|err| {
+        let camera = Arc::clone(&self.camera);
+        let recorder = Recorder::start_guarded(cfg, options, move || camera.before_capture())
+            .map_err(|err| {
                 CommandError::new(
                     ErrorCode::Recording,
                     format!("could not start recording: {err:#}"),
@@ -556,7 +701,7 @@ impl RecorderHost {
         let recorder = Arc::new(recorder);
         // A profile may require a running source. Publish the handle only after
         // the driver starts so a failed start cannot leave an invisible watcher.
-        if let Some(policy) = policy {
+        if let Some((engine, policy)) = events {
             let driver = EventDriver::spawn(
                 Arc::clone(&recorder),
                 &self.app_data_dir,
@@ -600,7 +745,15 @@ impl RecorderHost {
             height: 720,
             fps: settings.encode.fps,
         };
-        self.start_with(settings, Sources::Stub(stub), true, false)
+        self.start_with(
+            settings,
+            Sources::Stub(stub),
+            true,
+            Start::Configured {
+                with_events: false,
+                watch_only: false,
+            },
+        )
     }
 
     /// **TEST-ONLY.** [`Self::start_for_test_with_stub_sources`] with the game-event sources
@@ -616,7 +769,15 @@ impl RecorderHost {
             height: 720,
             fps: settings.encode.fps,
         };
-        self.start_with(settings, Sources::Stub(stub), true, true)
+        self.start_with(
+            settings,
+            Sources::Stub(stub),
+            true,
+            Start::Configured {
+                with_events: true,
+                watch_only: false,
+            },
+        )
     }
 
     /// Stop the recording, flush the encoder and return the final status.
@@ -732,18 +893,27 @@ impl RecorderHost {
     /// Blocking (seconds, for the concatenation), so the caller keeps it off the UI thread. A
     /// stop that fails is an error for the caller to log, not a reason to refuse to exit.
     pub fn stop_for_exit(&self) -> Result<bool, CommandError> {
+        self.exiting.store(true, Ordering::Release);
         let _turn = self.turn();
         let was_recording = self.handle()?.is_some_and(|recorder| recorder.is_running());
         self.stop_in_turn()?;
         Ok(was_recording)
     }
 
-    /// The transition lock: one start or stop at a time. It guards no data, so poisoning is not
-    /// an error worth refusing over.
-    fn turn(&self) -> MutexGuard<'_, ()> {
-        self.transition
+    /// A failed transition also invalidates actions queued before it.
+    fn turn(&self) -> MutexGuard<'_, u64> {
+        let mut turn = self
+            .transition
             .lock()
-            .unwrap_or_else(|err| err.into_inner())
+            .unwrap_or_else(|err| err.into_inner());
+        *turn = turn.wrapping_add(1);
+        turn
+    }
+
+    /// Settings saves take this before checking activity and acquiring the
+    /// file writer lock. A start cannot use half an edit or miss a restart notice.
+    pub(crate) fn settings_transition(&self) -> MutexGuard<'_, u64> {
+        self.turn()
     }
 
     /// Stop the game-event sources, if there are any.
@@ -765,44 +935,66 @@ impl RecorderHost {
     /// Blocks for the post-roll (seconds), so the caller must be off the UI thread: the footage is
     /// on disk before this returns.
     pub fn clip_now(&self) -> Result<RecordedClipDto, CommandError> {
+        self.request_clip_now(None)?()
+    }
+
+    pub fn dashboard_clip(&self, expected_run: u64) -> Result<(), CommandError> {
+        let finish = self.request_clip_now(Some(expected_run))?;
+        finish().map(drop)
+    }
+
+    pub fn dashboard_bookmark(&self, expected_run: u64) -> Result<(), CommandError> {
+        self.bookmark_in(Some(expected_run))
+    }
+
+    /// The press loop submits in order and waits elsewhere. Neither a recorder
+    /// handle nor a command sender is held by the returned completion.
+    pub(crate) fn request_clip_now(
+        &self,
+        expected_run: Option<u64>,
+    ) -> Result<impl FnOnce() -> Result<RecordedClipDto, CommandError> + Send + 'static, CommandError>
+    {
         let recorder = self.handle()?.ok_or_else(|| {
             CommandError::new(
                 ErrorCode::Recording,
                 "nothing is recording, so there is no buffer to take a clip from",
             )
         })?;
-        let clip = recorder.clip_now().map_err(|err| {
+        let failed = |err: anyhow::Error| {
             CommandError::new(
                 ErrorCode::Recording,
                 format!("taking a clip failed: {err:#}"),
             )
-        })?;
-        let dto = RecordedClipDto::from_clip(&clip);
-        Self::announce(&self.clip_hook, &dto);
-        Ok(dto)
+        };
+        let finish = recorder.request_clip_now(expected_run).map_err(failed)?;
+        let hook = Arc::clone(&self.clip_hook);
+        Ok(move || {
+            let clip = finish().map_err(failed)?;
+            let dto = RecordedClipDto::from_clip(&clip);
+            Self::announce(&hook, &dto);
+            Ok(dto)
+        })
     }
 
     /// Drop a marker on the running session's timeline (the bookmark hotkey). No clip is cut: it is
     /// a note recorded where a game event would be.
     pub fn bookmark(&self) -> Result<(), CommandError> {
+        self.bookmark_in(None)
+    }
+
+    pub(crate) fn bookmark_in(&self, expected_run: Option<u64>) -> Result<(), CommandError> {
         let recorder = self.handle()?.ok_or_else(|| {
             CommandError::new(
                 ErrorCode::Recording,
                 "nothing is recording, so there is no timeline to bookmark",
             )
         })?;
-        recorder
-            .note_event(replayed_events::GameEvent::bare(
-                replayed_events::Source::Manual,
-                replayed_events::EventKind::Bookmark,
-            ))
-            .map(|_| ())
-            .map_err(|err| {
-                CommandError::new(
-                    ErrorCode::Recording,
-                    format!("the bookmark was not saved: {err:#}"),
-                )
-            })
+        recorder.bookmark(expected_run).map(|_| ()).map_err(|err| {
+            CommandError::new(
+                ErrorCode::Recording,
+                format!("the bookmark was not saved: {err:#}"),
+            )
+        })
     }
 
     /// Whether a recording currently holds the slot (and the engine says it is running).
@@ -845,6 +1037,116 @@ mod tests {
         )
     }
 
+    fn stub_screen(
+        host: &RecorderHost,
+        settings: &RecordingConfig,
+        desktop_audio: bool,
+    ) -> Result<RecordingStatusDto, CommandError> {
+        host.start_with(
+            settings,
+            Sources::Stub(StubConfig {
+                width: 320,
+                height: 240,
+                fps: settings.encode.fps,
+            }),
+            true,
+            Start::Screen { desktop_audio },
+        )
+    }
+
+    #[test]
+    fn screen_recording_refuses_an_unconfirmed_camera_close() {
+        let f = Fixture::new();
+        let host = host(&f, true);
+        host.camera.reserve(|| true).unwrap();
+        let err = stub_screen(&host, &stub_settings(), false).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Recording);
+        assert!(err.message.contains("previous camera overlay"), "{err:?}");
+        assert!(!host.is_active().unwrap());
+        assert!(host.active_run_id().is_none());
+    }
+
+    #[test]
+    fn screen_recording_preserves_the_target_encoder_and_output_device() {
+        let f = Fixture::new();
+        let host = host(&f, true);
+        let mut settings = stub_settings();
+        settings.capture.monitor = 2;
+        settings.capture.window = "Editor".into();
+        settings.capture.output_device = "selected-output".into();
+        settings.capture.application_audio = "Chat.exe".into();
+        for desktop_audio in [false, true] {
+            settings.audio.enabled = Some(!desktop_audio);
+            let mut cfg = host.engine_config(&settings, Sources::Platform, false, &f.bins);
+            let options = screen_options(&mut cfg, desktop_audio);
+            assert_eq!(cfg.capture.target(), settings.capture.target());
+            assert_eq!(cfg.capture.output_device, "selected-output");
+            assert_eq!(cfg.encode, settings.encode);
+            assert_eq!(cfg.audio_enabled, Some(desktop_audio));
+            assert_eq!(
+                cfg.capture.game_audio == replayed_capture::GameAudioSource::System,
+                desktop_audio
+            );
+            assert!(cfg.capture.application_audio.is_empty());
+            assert_eq!(options.mode, RecordingMode::FullSession);
+            assert!(!options.mic.enabled && !options.games.watching());
+            assert!(options.games.watch.is_empty() && options.game.is_none());
+            assert_eq!(settings.capture.application_audio, "Chat.exe");
+        }
+    }
+
+    #[test]
+    fn screen_recording_saves_one_session_without_starting_game_sources_or_changing_settings() {
+        for desktop_audio in [false, true] {
+            let f = Fixture::new();
+            let host = host(&f, true);
+            let mut saved = crate::config::EXAMPLE_CONFIG
+                .parse::<toml_edit::DocumentMut>()
+                .unwrap();
+            saved["games"]["auto_record"] = toml_edit::value(true);
+            saved["mic"]["enabled"] = toml_edit::value(true);
+            saved["capture"]["application_audio"] = toml_edit::value("Chat.exe");
+            saved["encode"]["fps"] = toml_edit::value(10);
+            saved["encode"]["output_size"] = toml_edit::value("");
+            let saved = saved.to_string();
+            std::fs::write(host.config_path(), &saved).unwrap();
+            let settings = RecordingConfig::load(&host.config_path()).unwrap();
+
+            let status = stub_screen(&host, &settings, desktop_audio).unwrap();
+            assert!(status.running && status.saving_session);
+            assert_eq!(status.recorder_mode, "session");
+            assert!(!status.watching_games && !status.mic_enabled && !status.app_audio);
+            assert!(status.matched_game.is_none());
+            assert!(host.events.lock().unwrap().is_none());
+            assert_eq!(
+                stub_screen(&host, &settings, !desktop_audio)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::Recording
+            );
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while host.status().unwrap().segments == 0 {
+                assert!(
+                    host.is_running().unwrap() && Instant::now() < deadline,
+                    "the synthetic recorder must produce a segment"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(!host.stop().unwrap().running);
+            let sessions = f.store.list_sessions().unwrap();
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].mode, replayed_store::SESSION_MODE_SESSION);
+            assert!(sessions[0].game.is_none() && sessions[0].ended_at_ms.is_some());
+            let path = PathBuf::from(sessions[0].final_path.as_ref().unwrap());
+            let info = MediaInfo::probe(&f.bins, &path).expect("a playable session");
+            assert!(info.video.is_some());
+            assert_eq!(info.audio.is_some(), desktop_audio);
+            assert_eq!(std::fs::read_to_string(host.config_path()).unwrap(), saved);
+            let next = EngineOptionsConfig::load(&host.config_path()).unwrap();
+            assert!(next.mic.enabled && next.games.watching());
+        }
+    }
+
     #[test]
     fn recording_status_is_the_idle_status_before_anything_is_started() {
         let f = Fixture::new();
@@ -858,6 +1160,99 @@ mod tests {
         assert_eq!(status.configured_fps, 0, "and claims no configured rate");
         assert_eq!(status.effective_fps, 0, "nor a rate in use");
         assert_eq!(status.error, None);
+    }
+
+    #[test]
+    fn a_start_reads_the_snapshot_after_an_in_flight_settings_save() {
+        let f = Fixture::new();
+        let host = host(&f, true);
+        // Both snapshots are invalid so neither path can open capture or audio.
+        // A start must observe the edit that already owns the transition.
+        for screen in [true, false] {
+            let edit = host.settings_transition();
+            std::fs::write(host.config_path(), "[encode]\nfps = 'old'\n").unwrap();
+            std::thread::scope(|scope| {
+                let (send, receive) = std::sync::mpsc::channel();
+                let pending = &host;
+                scope.spawn(move || {
+                    let result = if screen {
+                        pending.start_screen(false)
+                    } else {
+                        pending.start_from_config()
+                    };
+                    send.send(result).unwrap();
+                });
+                let early = receive.recv_timeout(Duration::from_millis(100));
+                let mut next = crate::config::EXAMPLE_CONFIG
+                    .parse::<toml_edit::DocumentMut>()
+                    .unwrap();
+                next["audio"]["source"] = toml_edit::value("invalid");
+                std::fs::write(host.config_path(), next.to_string()).unwrap();
+                drop(edit);
+                assert!(matches!(
+                    early,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ));
+                let err = receive
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap_err();
+                assert!(err.message.contains("audio.source"), "{err:?}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_launch_request_can_only_arm_a_watcher_and_never_start_direct_capture() {
+        let f = Fixture::new();
+        let host = host(&f, true);
+        let settings = stub_settings();
+        let arm = || {
+            host.start_with(
+                &settings,
+                Sources::Stub(StubConfig {
+                    width: 320,
+                    height: 240,
+                    fps: settings.encode.fps,
+                }),
+                true,
+                Start::Configured {
+                    with_events: false,
+                    watch_only: true,
+                },
+            )
+        };
+        for contents in [
+            "",
+            "[games]\nauto_record = false",
+            "[games]\nauto_record = 'oops'",
+            "[games]\nauto_record = true\nwatch = []\n[app]\nwatch_on_launch = true",
+        ] {
+            std::fs::write(host.config_path(), contents).unwrap();
+            assert!(arm().is_err());
+            assert!(!host.is_active().unwrap());
+        }
+        let watch = "[games]\nauto_record = true\n[[games.watch]]\nname = 'Test'\nexe = 'replayed-absent-fixture.exe'\nsignal = 'process'\n";
+        // A launch queued while the tray was being installed must not arm
+        // after consent has been removed or the setting has become invalid.
+        for app in [
+            "",
+            "[app]\nwatch_on_launch = false",
+            "[app]\nwatch_on_launch = 1",
+        ] {
+            std::fs::write(host.config_path(), format!("{watch}{app}")).unwrap();
+            assert!(arm().is_err(), "{app:?} must not arm a watcher");
+            assert!(!host.is_active().unwrap());
+        }
+        std::fs::write(
+            host.config_path(),
+            format!("{watch}[app]\nwatch_on_launch = true"),
+        )
+        .unwrap();
+        let status = arm().unwrap();
+        assert!(status.watching_games && !status.running);
+        host.stop().unwrap();
+        assert!(!host.is_active().unwrap());
     }
 
     #[test]
@@ -882,6 +1277,10 @@ mod tests {
             .start_for_test_with_stub_sources(&settings)
             .unwrap_err();
         assert!(error.message.contains("watching for games"));
+        assert_eq!(
+            stub_screen(&host, &settings, true).unwrap_err().code,
+            ErrorCode::Recording
+        );
         assert!(host.status().unwrap().watching_games);
         host.stop().unwrap();
         assert!(!host.is_active().unwrap());
@@ -892,9 +1291,12 @@ mod tests {
         let f = Fixture::new();
         let host = host(&f, false);
 
-        let err = host
-            .start(&RecordingConfig::example().unwrap())
-            .unwrap_err();
+        let err = host.start_from_config().unwrap_err();
+
+        assert_eq!(
+            host.start_screen(false).unwrap_err().code,
+            ErrorCode::FfmpegUnavailable
+        );
 
         assert_eq!(err.code, ErrorCode::FfmpegUnavailable);
         assert!(
@@ -907,17 +1309,15 @@ mod tests {
 
     #[test]
     fn a_start_the_engine_refuses_fails_before_any_capture_starts() {
-        // The only test that reaches `RecorderHost::start` with real binaries: the engine resolves the
-        // encoder (codec, then vendor) before it creates the capture backend, which on Windows is a
-        // live Windows Graphics Capture session. This test fails the start at the codec on every
-        // platform, so no capture session ever exists. A start that succeeded would record the screen
-        // of whoever ran the suite.
+        // Keep synthetic sources even if a future encoder starts accepting this codec.
         let f = Fixture::new();
         let host = host(&f, true);
         let mut settings = RecordingConfig::example().unwrap();
         settings.encode.codec = "vp9".to_string();
 
-        let err = host.start(&settings).unwrap_err();
+        let err = host
+            .start_for_test_with_stub_sources(&settings)
+            .unwrap_err();
 
         assert_eq!(err.code, ErrorCode::Recording);
         assert!(
@@ -986,9 +1386,19 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
 
-        // THE PRESS. `on_hotkey_press` is what the hotkey thread calls; the closure is the call the
-        // button makes.
-        let outcome = crate::background::on_hotkey_press(|| host.clip_now());
+        // The clip must be submitted before processing the next command. Waiting for
+        // post-roll and notifying the shell must both be deferred off the press loop.
+        let (saved, announced) = std::sync::mpsc::channel();
+        host.on_clip_saved(move |dto| saved.send(dto.id).unwrap());
+        let finish = host.request_clip_now(None).unwrap();
+        host.bookmark().unwrap();
+        let status = host.status().unwrap();
+        assert_eq!(status.pending_clips + status.clips, 1);
+        assert!(
+            announced.try_recv().is_err(),
+            "clip completion blocked dispatch"
+        );
+        let outcome = crate::background::on_hotkey_press(finish);
 
         let status = host.status().unwrap();
         assert!(
@@ -1053,11 +1463,78 @@ mod tests {
         // One row in the index: the row `clip_now` wrote, in the store this shell reads.
         let rows = f.store.list_clips().unwrap();
         assert_eq!(rows.len(), 1, "the clip was indexed exactly once");
+        assert_eq!(announced.try_recv(), Ok(Some(rows[0].id)));
+        assert!(announced.try_recv().is_err());
         assert_eq!(rows[0].path, clips[0], "and the row names the file on disk");
 
         // A stop flushes the encoder and closes the capture session.
         let stopped = host.stop().unwrap();
         assert!(!stopped.running);
+    }
+
+    #[test]
+    fn a_hotkey_queued_behind_a_slow_operation_cannot_act_later() {
+        let f = Fixture::new();
+        let host = host(&f, true);
+        let idle = host.hotkey_target().unwrap();
+        assert_eq!(host.check_hotkey(&idle).unwrap(), None);
+        {
+            let _changing = host.settings_transition();
+            assert!(host.hotkey_target().is_err());
+            assert!(host.check_hotkey(&idle).is_err());
+        }
+        // A save can change the capture monitor even when the recorder stays idle.
+        assert!(host.check_hotkey(&idle).is_err());
+        let mut expired = host.hotkey_target().unwrap();
+        expired.received -= Duration::from_secs(2);
+        assert!(host.check_hotkey(&expired).is_err());
+    }
+
+    #[test]
+    fn dashboard_actions_cannot_cross_between_recordings() {
+        let f = Fixture::new();
+        let host = host(&f, true);
+        let (saved, announced) = std::sync::mpsc::channel();
+        host.on_clip_saved(move |dto| saved.send(dto.id).unwrap());
+        let settings = stub_settings();
+        let start = || {
+            host.start_for_test_with_stub_sources(&settings).unwrap();
+            host.active_run_id().unwrap()
+        };
+        let previous = start();
+        let mut stale = host.hotkey_target().unwrap();
+        assert_eq!(host.check_hotkey(&stale).unwrap(), Some(previous));
+        host.stop().unwrap();
+        assert!(host.dashboard_bookmark(previous).is_err());
+        assert!(host.dashboard_clip(previous).is_err());
+        let current = start();
+        assert_ne!(previous, current);
+        // Even a promptly dispatched request is stale after replacement.
+        stale.received = Instant::now();
+        assert!(host.check_hotkey(&stale).is_err());
+        assert!(host.dashboard_bookmark(previous).is_err());
+        assert!(host.dashboard_clip(previous).is_err());
+        let status = host.raw_status();
+        assert!(status.recent_events.is_empty());
+        assert_eq!(status.pending_clips + status.clips, 0);
+        assert!(announced.try_recv().is_err());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while host.raw_status().span_ms < 3_000 {
+            assert!(host.is_running().unwrap() && Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        host.dashboard_bookmark(current).unwrap();
+        assert!(host
+            .raw_status()
+            .recent_events
+            .iter()
+            .any(|e| e.kind == "bookmark"));
+        host.dashboard_clip(current).unwrap();
+        host.stop().unwrap();
+        let clips = f.store.list_clips().unwrap();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(announced.try_recv(), Ok(Some(clips[0].id)));
+        assert!(announced.try_recv().is_err());
     }
 
     #[test]
@@ -1409,15 +1886,18 @@ mod tests {
 
     /// **Ending the process stops and finalises the recording** ([`RecorderHost::stop_for_exit`]).
     #[test]
-    fn stopping_for_exit_finalises_a_live_recording_and_is_a_no_op_otherwise() {
+    fn stopping_for_exit_finalises_a_live_recording_and_rejects_late_starts() {
         let f = Fixture::new();
-        let host = host(&f, true);
-
+        let idle = host(&f, true);
         assert!(
-            !host.stop_for_exit().unwrap(),
+            !idle.stop_for_exit().unwrap(),
             "nothing recording: nothing to stop"
         );
+        assert!(idle
+            .start_for_test_with_stub_sources(&stub_settings())
+            .is_err());
 
+        let host = host(&f, true);
         host.start_for_test_with_stub_sources(&stub_settings())
             .unwrap();
         assert!(host.is_running().unwrap());
@@ -1432,6 +1912,10 @@ mod tests {
             !host.stop_for_exit().unwrap(),
             "and a second exit request finds nothing to do"
         );
+        assert!(host
+            .start_for_test_with_stub_sources(&stub_settings())
+            .is_err());
+        assert!(!host.is_active().unwrap());
     }
 
     /// **An installed GSI cfg from an earlier run is rewritten for this run's binding.**
@@ -1621,7 +2105,9 @@ mod tests {
         assert_eq!(
             keys,
             [
+                "active_session",
                 "app_audio",
+                "app_audio_silent",
                 "bytes",
                 "clips",
                 "configured_fps",
@@ -1634,10 +2120,12 @@ mod tests {
                 "error",
                 "fps",
                 "frames",
+                "game_audio_silent",
                 "matched_game",
                 "mic_enabled",
                 "missed_highlights",
                 "pending_clips",
+                "recent_events",
                 "recorder_mode",
                 "running",
                 "saving_session",

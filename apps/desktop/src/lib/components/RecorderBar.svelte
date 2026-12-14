@@ -7,7 +7,7 @@
    * This window OWNS nothing of the recording: the engine is `replayed-recorder` — the
    * same crate the CLI drives — and every number below comes from its status. What this
    * component decides is only what a person sees: three states (not recording, REC,
-   * stopped with a reason), the counters while it runs, and two buttons.
+   * stopped with a reason), the counters while it runs, and the available controls.
    *
    * The saved automatic recording preference and the live watcher are different.
    * Applying a preference does not start watching a game until the player presses Start.
@@ -24,10 +24,14 @@
     recordingState,
   } from '../recording';
   import { formatBytes, formatDuration } from '../time';
-  import type { AppStatus, RecordingStatus } from '../types';
+  import type { AppStatus, RecordingStatus, SettingsDto } from '../types';
   import Icon from './Icon.svelte';
+  import OverlayControls from './OverlayControls.svelte';
+  import ScreenRecorder from './ScreenRecorder.svelte';
+  import type { ClipSource } from '../ipc';
 
   interface Props {
+    source?: ClipSource;
     /** `null` until the first status has arrived. */
     status: RecordingStatus | null;
     /** The background half — the hotkey, and where the config came from. `null` until read. */
@@ -35,6 +39,8 @@
     /** A command is in flight; the buttons are held while it is. */
     busy?: boolean;
     autoRecordEnabled?: boolean;
+    settings?: SettingsDto | null;
+    onStartScreen?: (desktopAudio: boolean) => void;
     onStart: () => void;
     onStop: () => void;
     onClip: () => void;
@@ -45,10 +51,13 @@
   }
 
   let {
+    source,
     status,
     app = null,
     busy = false,
     autoRecordEnabled = false,
+    settings = null,
+    onStartScreen,
     onStart,
     onStop,
     onClip,
@@ -98,6 +107,14 @@
       {:else if autoRecord !== null}
         <p class="muted auto">{autoRecord}</p>
       {/if}
+      {#if status?.running && (status.game_audio_silent || status.app_audio_silent)}
+        <p class="hotkey-alert" role="status">
+          <Icon name="triangle-alert" size={14} />
+          {status.game_audio_silent && status.app_audio_silent
+            ? 'Both audio tracks are silent'
+            : status.game_audio_silent ? 'Primary audio is silent' : 'Application audio is silent'}
+        </p>
+      {/if}
       {#if status && status.missed_highlights > 0}
         <p class="hotkey-alert" role="status">
           <Icon name="triangle-alert" size={14} />
@@ -117,10 +134,24 @@
       {:else}
         <button class="primary" type="button" onclick={onStart} disabled={busy}>Start recording</button>
       {/if}
-      <button type="button" onclick={onClip} disabled={busy || mode !== 'recording'}>Save clip</button>
+      {#if onStartScreen && !status?.running && !status?.watching_games}
+        {#key settings}
+          <ScreenRecorder
+            {settings}
+            disabled={busy || status === null}
+            onStart={onStartScreen}
+            onOpen={() => (engineOpen = false)}
+          />
+        {/key}
+      {:else}
+        <button type="button" onclick={onClip} disabled={busy || mode !== 'recording'}>Save clip</button>
+      {/if}
       <!-- Deliberately not gated on a recording: a screenshot is one frame of the same capture
            target, and needing to start a recording first would be a restriction with no cause. -->
       <button type="button" onclick={onScreenshot} disabled={busy}>Screenshot</button>
+      {#if source}
+        <OverlayControls {source} running={mode === 'recording'} />
+      {/if}
       <button
         type="button"
         class="icon ghost engine-toggle"
@@ -144,6 +175,13 @@
       <p class="verdict bad">
         <strong>The recorder stopped.</strong>
         {status.error}
+      </p>
+    {/if}
+
+    {#if status?.running && (status.game_audio_silent || status.app_audio_silent)}
+      <p class="verdict">
+        Check that your sources are playing sound on the selected output. To include every app
+        for one session, stop recording and choose Record screen, then Include all desktop sound this time.
       </p>
     {/if}
 
@@ -395,5 +433,27 @@
   .shell-notes .config {
     font-family: var(--font-mono);
     overflow-wrap: anywhere;
+  }
+
+  @media (max-width: 900px) {
+    .bar {
+      flex-wrap: wrap;
+      row-gap: var(--s-1);
+      padding-block: var(--s-2);
+    }
+
+    .controls {
+      flex-basis: 100%;
+      flex-wrap: wrap;
+    }
+
+    .engine-toggle {
+      margin-inline-start: auto;
+    }
+
+    .engine-pop,
+    .controls :global([data-region='overlay-options']) {
+      max-height: calc(100vh - 128px);
+    }
   }
 </style>

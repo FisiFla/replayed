@@ -9,11 +9,12 @@
  */
 
 import { mount, tick, unmount } from 'svelte';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import SessionDetail from './SessionDetail.svelte';
 import { toSessionView } from '../sessions';
 import type { SessionView } from '../sessions';
+import type { ClipSource } from '../ipc';
 import type { MatchDto, SessionDto, SessionEvent } from '../types';
 
 const dto: SessionDto = {
@@ -30,12 +31,13 @@ describe('the session detail across library refreshes', () => {
     document.body.innerHTML = '';
   });
 
-  function mountDetail(props: { session: SessionView; events?: SessionEvent[]; matches?: MatchDto[] }) {
+  function mountDetail(props: { session: SessionView; events?: SessionEvent[]; matches?: MatchDto[] }, source?: ClipSource) {
     const target = document.createElement('div');
     document.body.appendChild(target);
     app = mount(SessionDetail, {
       target,
       props: {
+        ...(source && { source }),
         get session() {
           return props.session;
         },
@@ -59,6 +61,48 @@ describe('the session detail across library refreshes', () => {
   function handle(target: HTMLElement, label: 'Trim start' | 'Trim end'): HTMLElement {
     return target.querySelector<HTMLElement>(`[aria-label="${label}"]`)!;
   }
+
+  it('uses the live video time for cuts, survives a refresh and pauses when closed', async () => {
+    const props = $state({ session: toSessionView(dto) });
+    const sessionVideo = vi.fn(async () => '/s/1.mp4');
+    const target = mountDetail(props, { sessionVideo, assetUrl: () => 'blob:recording' } as unknown as ClipSource);
+    const button = (text: string) => [...target.querySelectorAll('button')].find((b) => b.textContent.trim() === text)!;
+    button('Watch session').click();
+    await vi.waitFor(() => expect(target.querySelector('video')).not.toBeNull());
+    const player = target.querySelector('video')!;
+    const pause = vi.fn();
+    let seeking = false;
+    Object.defineProperties(player, {
+      readyState: { value: 4 }, paused: { value: false }, pause: { value: pause },
+      seeking: { get: () => seeking },
+    });
+    player.currentTime = 1.21;
+    player.dispatchEvent(new Event('timeupdate'));
+    await tick();
+    player.currentTime = 1.43;
+    button('Set start here').click();
+    await tick();
+    expect(handle(target, 'Trim start').getAttribute('aria-valuenow')).toBe('1430');
+    props.session = toSessionView({ ...dto, favourite: true });
+    player.currentTime = 3.2;
+    player.dispatchEvent(new Event('timeupdate'));
+    await tick();
+    expect(sessionVideo).toHaveBeenCalledExactlyOnceWith(dto.id, dto.started_at_ms);
+    expect(target.querySelector('video')).toBe(player);
+    expect(pause).not.toHaveBeenCalled();
+    seeking = true;
+    button('Set end here').click();
+    await tick();
+    expect(handle(target, 'Trim end').getAttribute('aria-valuenow')).toBe('600000');
+    seeking = false;
+    player.currentTime = 3.415;
+    button('Set end here').click();
+    await tick();
+    expect(handle(target, 'Trim end').getAttribute('aria-valuenow')).toBe('3415');
+    button('Close player').click();
+    await tick();
+    expect(pause).toHaveBeenCalledOnce();
+  });
 
   it('keeps the reel draft on refresh but never expands a vanished match to the whole session', async () => {
     const events = [

@@ -112,6 +112,9 @@ const ALLOWED_WINDOWS_APIS: &[&str] = &[
     "CreateToolhelp32Snapshot",
     "Process32FirstW",
     "Process32NextW",
+    // The end-of-snapshot error code. A partial walk from any other error
+    // must not be trusted to select a unique audio process.
+    "ERROR_NO_MORE_FILES",
     "PROCESSENTRY32W",
     "TH32CS_SNAPPROCESS",
 ];

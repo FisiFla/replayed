@@ -306,7 +306,7 @@ const RECORDING_STATUS = {
   bytes: 41_943_040,
   span_ms: 12_000,
   dropped: 0,
-  dropped_audio: 0, dropped_app_audio: 0, app_audio: false, missed_highlights: 0,
+  dropped_audio: 0, dropped_app_audio: 0, app_audio: false, game_audio_silent: false, app_audio_silent: false, missed_highlights: 0,
   skipped: 320,
   fps: 29.83,
   configured_fps: 30,
@@ -362,7 +362,7 @@ const NO_FFMPEG_FIXTURE = {
 
 /**
  * Two sessions for the review UI: a finished full-session recording with markers, and a
- * buffer-mode session that is still running — the row that reads "length unknown".
+ * buffer-mode session with no saved end time and no current recorder.
  *
  * The clips are the first two of the list fixture, so their thumbnails are generated media
  * rather than 404s, and the bookmark points at the clip the hotkey press wrote.
@@ -411,7 +411,7 @@ const SETTINGS_FIXTURE = {
     bytes: 0,
     span_ms: 0,
     dropped: 0,
-    dropped_audio: 0, dropped_app_audio: 0, app_audio: false, missed_highlights: 0,
+    dropped_audio: 0, dropped_app_audio: 0, app_audio: false, game_audio_silent: false, app_audio_silent: false, missed_highlights: 0,
     skipped: 0,
     fps: 0,
     configured_fps: 0,
@@ -429,11 +429,12 @@ const SETTINGS_FIXTURE = {
   settings: {
     fps: 30,
     output_size: '',
-    mic_enabled: false,
+    mic_enabled: false, mic_force_mono: false,
     save_session: false,
     auto_record: false,
     clip_hotkey: 'Ctrl+F8',
-    start_with_system: false,
+    toggle_recording_hotkey: '', bookmark_hotkey: '', screenshot_hotkey: '',
+    start_with_system: false, watch_on_launch: false, warcraft_logs_enabled: false, clip_notifications: true, event_notifications: false,
     watch_games: [
       { name: 'League of Legends', exe: 'League of Legends.exe', signal: 'live_client_api' },
       { name: 'Counter-Strike 2', exe: 'cs2.exe', signal: 'process' },
@@ -531,7 +532,7 @@ function installMockSource(fixture) {
     bytes: 0,
     span_ms: 0,
     dropped: 0,
-    dropped_audio: 0, dropped_app_audio: 0, app_audio: false, missed_highlights: 0,
+    dropped_audio: 0, dropped_app_audio: 0, app_audio: false, game_audio_silent: false, app_audio_silent: false, missed_highlights: 0,
     skipped: 0,
     fps: 0,
     configured_fps: 0,
@@ -588,12 +589,13 @@ function installMockSource(fixture) {
     clips_dir_resolved: defaultClipsDir,
     fps: 60,
     output_size: '',
-    mic_enabled: false,
+    mic_enabled: false, mic_force_mono: false,
     mic_device: '',
-    output_device: '', application_audio: '',
+    output_device: '', application_audio: '', game_audio: 'app', audio_enabled: true,
     save_session: false,
     clip_hotkey: 'Ctrl+F8',
-    start_with_system: false,
+    toggle_recording_hotkey: '', bookmark_hotkey: '', screenshot_hotkey: '',
+    start_with_system: false, watch_on_launch: false, warcraft_logs_enabled: false, clip_notifications: true, event_notifications: false,
     bitrate_kbps: 20000,
     quality: 'balanced',
     capture_monitor: 0,
@@ -613,53 +615,94 @@ function installMockSource(fixture) {
   const notFound = (id) => ({ code: 'clip_not_found', message: `clip #${id} is not in the index` });
   const basename = (p) => String(p).split(/[\\/]/).pop() ?? '';
 
+  let overlay = null;
+  let transfer = null;
   globalThis.__replayedClipSource = {
+    async overlayOptions() {
+      return { displays: ['Display 1 · 3840×2160 (primary)', 'Display 2 · 1920×1080'], active: overlay };
+    },
+    async setOverlay(placement) { overlay = placement; },
+    async dashboardInfo() {
+      return { controls: overlay?.controls ?? false, run_id: null, clip_bytes: 0,
+        clip_limit_bytes: 100_000_000_000, sources: 0, failed_sources: 0 };
+    },
+    async dashboardAction() { throw new Error('The review harness cannot submit a recording action.'); },
+    async cameraOverlayReady() { throw new Error('The review harness cannot use the camera.'); },
+    async cameraOverlayLost() { throw new Error('The review harness has no camera stream.'); },
     async listClips() {
       return clips.map((c) => ({ ...c }));
     },
     async storageStats() {
       return { ...fixture.stats, warnings: [...fixture.stats.warnings] };
     },
-    async setFavourite(id, favourite) {
+    async listMissing() {
+      return [
+        { kind: 'clip', id: 21, stamp_ms: 21, name: 'clip-2026-09-03-19-27.mp4', size_bytes: 97310312 },
+        { kind: 'session', id: 4, stamp_ms: 81, name: 'session-4.mp4', size_bytes: 1634230171 },
+      ];
+    },
+    async reconnectRecording(item) {
+      globalThis.__reconnectItem = item;
+      return false;
+    },
+    async importClip() { return null; },
+    async transferLibrary(operation, id, progress) {
+      if (!fixture.transfer || operation !== 'backup') return null;
+      progress([1_500_000, 3_000_000]);
+      return new Promise((resolve) => { transfer = { id, resolve }; });
+    },
+    async cancelTransfer(id) {
+      if (transfer?.id !== id) throw new Error('Unrecognised transfer.');
+      transfer.resolve(null);
+      transfer = null;
+    },
+    async protectProjectSources(sources) {
+      for (const [id, stamp] of sources) {
+        const target = find(id);
+        if (!target || target.created_at_ms !== stamp || target.trashed_at_ms) throw notFound(id);
+      }
+      for (const [id] of sources) find(id).favourite = true;
+    },
+    async setFavourite(id, createdAtMs, favourite) {
       const target = find(id);
-      if (!target) throw notFound(id);
+      if (!target || target.created_at_ms !== createdAtMs) throw notFound(id);
       target.favourite = favourite;
       return { ...target };
     },
-    async setClipTitle(id, title) {
+    async setClipTitle(id, createdAtMs, title) {
       const target = find(id);
-      if (!target) throw notFound(id);
+      if (!target || target.created_at_ms !== createdAtMs) throw notFound(id);
       // A blank title clears it, exactly as the store does.
       const trimmed = String(title ?? '').trim();
       target.title = trimmed === '' ? null : trimmed;
       return { ...target };
     },
-    async setClipTags(id, tags) {
+    async setClipTags(id, createdAtMs, tags) {
       const target = find(id);
-      if (!target) throw notFound(id);
+      if (!target || target.created_at_ms !== createdAtMs) throw notFound(id);
       target.tags = [...tags];
       return { ...target };
     },
-    async copyClipToClipboard(id) {
+    async copyClipToClipboard(id, createdAtMs) {
       // A fixture cannot put a file on the system clipboard, and must not pretend to: the
       // window shows nothing of its own afterwards, so an empty promise is the honest answer.
       const target = find(id);
-      if (!target) throw notFound(id);
+      if (!target || target.created_at_ms !== createdAtMs) throw notFound(id);
     },
-    async revealClip(id) {
+    async revealClip(id, createdAtMs) {
       // Likewise: there is no file manager behind this harness, and opening one would
       // take the screenshot run outside the browser.
       const target = find(id);
-      if (!target) throw notFound(id);
+      if (!target || target.created_at_ms !== createdAtMs) throw notFound(id);
     },
-    async dragClipOut(id) {
+    async dragClipOut(id, createdAtMs) {
       // A native drag needs a real window and a real file; the harness has neither.
       const target = find(id);
-      if (!target) throw notFound(id);
+      if (!target || target.created_at_ms !== createdAtMs) throw notFound(id);
     },
-    async trimClip(id, startMs, endMs) {
+    async trimClip(id, createdAtMs, startMs, endMs) {
       const source = find(id);
-      if (!source) throw notFound(id);
+      if (!source || source.created_at_ms !== createdAtMs) throw notFound(id);
       if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
         throw { code: 'invalid_range', message: 'The selection is empty.' };
       }
@@ -691,20 +734,24 @@ function installMockSource(fixture) {
         cached: true,
       };
     },
-    async setClipTrashed(id, trashed) {
+    async setClipTrashed(id, createdAtMs, trashed) {
       const row = find(id);
-      if (!row) throw notFound(id);
+      if (!row || row.created_at_ms !== createdAtMs) throw notFound(id);
       row.trashed_at_ms = trashed ? fixture.trimmedAtMs : null;
     },
-    async updateCollection(ids, name, add) {
-      for (const id of ids) {
+    async updateCollection(sources, name, add) {
+      for (const [id, stamp] of sources) {
         const row = find(id);
-        if (!row) throw notFound(id);
+        if (!row || row.created_at_ms !== stamp) throw notFound(id);
         const names = new Set(row.collections ?? []);
         if (add) names.add(name);
         else names.delete(name);
         row.collections = [...names];
       }
+    },
+    async renderSequence(cuts, framing, id) {
+      globalThis.__renderedProject = { cuts, framing };
+      return new Promise((resolve) => { transfer = { id, resolve }; });
     },
     async assembleSequence(cuts) {
       globalThis.__lastSequence = cuts;
@@ -716,8 +763,8 @@ function installMockSource(fixture) {
       clips.unshift(written);
       return { ...written };
     },
-    async deleteClip(id) {
-      const index = clips.findIndex((c) => c.id === id);
+    async deleteClip(id, createdAtMs) {
+      const index = clips.findIndex((c) => c.id === id && c.created_at_ms === createdAtMs && c.trashed_at_ms != null);
       const [removed] = index >= 0 ? clips.splice(index, 1) : [];
       return {
         id,
@@ -733,8 +780,12 @@ function installMockSource(fixture) {
     // clip it would have produced (an in-memory row over the two source files) and an export
     // answers a path that does not exist yet. Both are the shapes the window reads, which is
     // what these screenshots are for; the media work is `crates/media`'s tests.
-    async combineClips(ids) {
-      const sources = ids.map((id) => find(id)).filter(Boolean);
+    async combineClips(refs) {
+      const sources = refs.map(([id, stamp]) => {
+        const clip = find(id);
+        if (!clip || clip.created_at_ms !== stamp) throw notFound(id);
+        return clip;
+      });
       if (sources.length < 2) {
         throw { code: 'invalid_input', message: 'combining needs at least two different clips' };
       }
@@ -756,8 +807,8 @@ function installMockSource(fixture) {
       if (!find(id)) throw notFound(id);
       return fixture.audioLayout ?? 'separate';
     },
-    async exportClip(id, preset, audio) {
-      globalThis.__lastExport = { id, preset, audio };
+    async exportClip(id, createdAtMs, preset, audio, video) {
+      globalThis.__lastExport = { id, preset, audio, video };
       if (!['original', 'discord', 'vertical', 'gif'].includes(preset)) {
         throw { code: 'invalid_input', message: `${preset} is not an export preset` };
       }
@@ -767,9 +818,9 @@ function installMockSource(fixture) {
       const stem = basename(source.path).replace(/\.[^.]+$/, '');
       return {
         preset,
-        path: `${fixture.clipsDir}\\${stem}-${preset}.${ext}`,
+        path: `${fixture.clipsDir}\\${stem}-${preset === 'discord' ? '720p' : preset}.${ext}`,
         size_bytes: Math.round(source.size_bytes / 3),
-        duration_ms: source.duration_ms,
+        duration_ms: Math.round(source.duration_ms * 100 / (video?.speed ?? 100)),
       };
     },
     async pruneMissing() {
@@ -803,7 +854,45 @@ function installMockSource(fixture) {
     async sessionMatches() {
       return [];
     },
-    async extractHighlights(sessionId, matchIndex, kinds, beforeSecs, afterSecs) {
+    async sessionVideo(sessionId, startedAtMs) {
+      if (!sessions.some((row) => row.id === sessionId && row.started_at_ms === startedAtMs && row.final_path)) {
+        throw new Error('Unrecognised session.');
+      }
+      return clips[0].path;
+    },
+    async sessionFrame() {
+      const canvas = document.createElement('canvas');
+      canvas.width = 640;
+      canvas.height = 360;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#141826';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = '#c9e2ff';
+      ctx.font = 'bold 24px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('ROUND WON', 320, 180);
+      const frame = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg'));
+      return frame.arrayBuffer();
+    },
+    async sampleVisual(id, startedAtMs, atMs, region) {
+      return { region, width: 8, height: 4, pixels: Array.from({ length: 32 }, (_, i) => (i % 3) * 112) };
+    },
+    async scanVisual(id, startedAtMs, jobId, templates, threshold, cooldownMs, progress) {
+      progress(100);
+      return [{ template_index: 0, offset_ms: 12500, confidence: 96 }];
+    },
+    async cancelVisual() {},
+    async editMarkers(sessionId, startedAtMs, additions, removeIds) {
+      const events = (eventsBySession[sessionId] ?? []).filter((e) => !removeIds.includes(e.id));
+      for (const mark of additions) {
+        const payload = mark.confidence === null ? { source: 'replayed_review' }
+          : { source: 'replayed_visual', confidence: mark.confidence };
+        events.push({ id: 10000 + events.length, ...mark, clip_id: null, payload: JSON.stringify(payload) });
+      }
+      eventsBySession[sessionId] = events.sort((a, b) => a.offset_ms - b.offset_ms);
+      return additions.length + removeIds.length;
+    },
+    async extractHighlights(sessionId, startedAtMs, matchIndex, kinds, beforeSecs, afterSecs) {
       globalThis.__lastReel = { sessionId, matchIndex, kinds, beforeSecs, afterSecs };
       // The fixture uses disjoint windows and no match filter. Real cuts are tested in Rust.
       const count = eventsBySession[sessionId].filter((e) => kinds.includes(e.kind)).length;
@@ -812,19 +901,20 @@ function installMockSource(fixture) {
       clips.unshift(written);
       return { ...written };
     },
-    async extractMatch(sessionId, matchIndex) {
+    async extractMatch(sessionId, startedAtMs, matchIndex) {
+      if (!sessions.some((s) => s.id === sessionId && s.started_at_ms === startedAtMs)) throw new Error('Unrecognised session.');
       // The fixture has no matches — `sessionMatches` above returns an empty list — so
       // there is nothing to cut, and the backend's answer is the honest one.
       throw { code: 'match_not_found', message: `session ${sessionId} has no match ${matchIndex}` };
     },
-    async setSessionFavourite(id, favourite) {
-      const session = sessions.find((s) => s.id === id);
+    async setSessionFavourite(id, startedAtMs, favourite) {
+      const session = sessions.find((s) => s.id === id && s.started_at_ms === startedAtMs);
       if (!session) throw { code: 'session_not_found', message: `no session with id ${id} is in the index` };
       session.favourite = favourite;
       return { ...session };
     },
-    async deleteSession(id) {
-      const index = sessions.findIndex((s) => s.id === id);
+    async deleteSession(id, startedAtMs) {
+      const index = sessions.findIndex((s) => s.id === id && s.started_at_ms === startedAtMs);
       const [removed] = index >= 0 ? sessions.splice(index, 1) : [];
       return {
         id,
@@ -835,8 +925,8 @@ function installMockSource(fixture) {
         orphaned: [],
       };
     },
-    async extractClip(sessionId, startMs, endMs) {
-      const session = sessions.find((s) => s.id === sessionId);
+    async extractClip(sessionId, startedAtMs, startMs, endMs) {
+      const session = sessions.find((s) => s.id === sessionId && s.started_at_ms === startedAtMs);
       if (!session) throw { code: 'session_not_found', message: `no session with id ${sessionId} is in the index` };
       if (session.ended_at_ms === null || session.final_path === null) {
         throw { code: 'invalid_input', message: `session #${sessionId} has no finished file to cut from` };
@@ -882,6 +972,13 @@ function installMockSource(fixture) {
     async logFromFrontend() {
       return;
     },
+    async startScreenRecording(desktopAudio) {
+      if (recording.running || recording.watching_games || typeof desktopAudio !== 'boolean') {
+        throw new Error('Invalid one-off recording.');
+      }
+      recording = { ...recording, running: true, saving_session: true, recorder_mode: 'session', mic_enabled: false };
+      return { ...recording };
+    },
     async startRecording() {
       // Nothing here starts a capture — a fixture cannot, and must not: the real
       // `start_recording` opens a session on the display. The state it would move to is
@@ -913,6 +1010,18 @@ function installMockSource(fixture) {
         outputs: [{ id: 'out-1', name: long, is_default: true }],
       };
     },
+    async exportSetup() { return 'replayed-settings.json'; },
+    async previewSetup() {
+      return {
+        version: 1, fps: 60, output_size: '1920x1080', quality: 'high',
+        clip_hotkey: 'Ctrl+F8', toggle_recording_hotkey: '', bookmark_hotkey: 'Ctrl+F10', screenshot_hotkey: '',
+        watch_games: [
+          { name: 'League of Legends', exe: 'League of Legends.exe', signal: 'live_client_api' },
+          { name: 'Rocket League', exe: 'RocketLeague.exe', signal: 'process',
+            capture: { mode: 'highlights', events: [{ kind: 'goal', pre_seconds: 10, post_seconds: 5 }] } },
+        ],
+      };
+    },
     async getSettings() {
       return {
         ...settings,
@@ -928,7 +1037,16 @@ function installMockSource(fixture) {
       }
       const before = { ...settings };
       const applied = [];
-      for (const [field, key] of [['clips_dir', 'storage.clips_dir'], ['fps', 'encode.fps'], ['output_size', 'encode.output_size'], ['mic_enabled', 'mic.enabled'], ['save_session', 'recorder.save_session'], ['auto_record', 'games.auto_record'], ['start_with_system', 'app.start_with_system'], ['clip_hotkey', 'hotkeys.clip'], ['watch_games', 'games.watch']]) {
+      if (update.quality !== undefined) {
+        const bitrate = { low: 8000, balanced: 20000, high: 40000 }[update.quality];
+        if (!Number.isInteger(bitrate)) throw { code: 'invalid_input', message: 'Unknown quality preset' };
+        settings.quality = update.quality;
+        settings.bitrate_kbps = bitrate;
+        applied.push('encode.bitrate_kbps');
+      }
+      for (const [field, key] of [['clips_dir', 'storage.clips_dir'], ['fps', 'encode.fps'], ['output_size', 'encode.output_size'], ['mic_enabled', 'mic.enabled'], ['mic_force_mono', 'mic.force_mono'], ['save_session', 'recorder.save_session'], ['auto_record', 'games.auto_record'], ['warcraft_logs_enabled', 'events.warcraft_logs'], ['start_with_system', 'app.start_with_system'], ['watch_on_launch', 'app.watch_on_launch'], ['clip_notifications', 'app.clip_notifications'], ['event_notifications', 'app.event_notifications'], ['clip_hotkey', 'hotkeys.clip'],
+        ['toggle_recording_hotkey', 'hotkeys.toggle_recording'], ['bookmark_hotkey', 'hotkeys.bookmark'],
+        ['screenshot_hotkey', 'hotkeys.screenshot'], ['watch_games', 'games.watch']]) {
         if (update[field] !== undefined) {
           settings[field] = update[field];
           applied.push(key);
@@ -941,11 +1059,15 @@ function installMockSource(fixture) {
       }
       const engineChanged = [];
       if (update.fps !== undefined && settings.fps !== before.fps) engineChanged.push('encode.fps');
+      if (settings.bitrate_kbps !== before.bitrate_kbps) engineChanged.push('encode.bitrate_kbps');
       if (update.output_size !== undefined && settings.output_size !== before.output_size) {
         engineChanged.push('encode.output_size');
       }
       if (update.mic_enabled !== undefined && settings.mic_enabled !== before.mic_enabled) {
         engineChanged.push('mic.enabled');
+      }
+      if (update.mic_force_mono !== undefined && settings.mic_force_mono !== before.mic_force_mono) {
+        engineChanged.push('mic.force_mono');
       }
       if (update.auto_record !== undefined && settings.auto_record !== before.auto_record) {
         engineChanged.push('games.auto_record');
@@ -1003,6 +1125,7 @@ function installMockSource(fixture) {
       // No file manager behind the harness; the command's real job is to spawn one.
       return undefined;
     },
+    async chooseGameExe() { return 'RocketLeague.exe'; },
     async chooseClipsDir() {
       // The backend runs the native picker; there is no OS dialog behind this harness, so
       // the pick is dismissed. The panel treats that as "no directory" and leaves its
@@ -1115,6 +1238,14 @@ function buildMedia() {
       '-pix_fmt', 'yuv420p',
       '-an',
       video,
+    ]);
+  }
+
+  const inset = join(mediaDir, 'inset.webm');
+  if (!existsSync(inset)) {
+    ffmpeg([
+      '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=25:duration=2',
+      '-c:v', 'libvpx', '-pix_fmt', 'yuv420p', '-an', inset,
     ]);
   }
 
@@ -2011,7 +2142,7 @@ const states = [
       );
       check(
         this.name,
-        !readout.includes('dropped by the encoder'),
+        !readout.includes('dropped at'),
         'and no encoder drop is claimed: there is none',
       );
 
@@ -2169,7 +2300,7 @@ const states = [
   },
   {
     name: '12-session-review',
-    title: 'session review: a finished session with markers, and one still recording',
+    title: 'session review of completed and unfinished recordings',
     group: 'session',
     fixture: SESSION_FIXTURE,
     async verify(page) {
@@ -2181,7 +2312,8 @@ const states = [
         'the sessions list is populated, not empty',
       );
       const running = await page.getByRole('button', { name: /Manual recording/ }).textContent();
-      check(this.name, (running ?? '').includes('recording'), 'the running session says it is recording');
+      check(this.name, (running ?? '').includes('not finalized') && !(running ?? '').includes('· recording'),
+        'an unfinished session has no live indicator without an active recorder');
       check(this.name, (running ?? '').includes('length unknown'), 'and that its length is unknown, not zero');
 
       await page.getByRole('button', { name: /Dota 2/ }).click();
@@ -2328,8 +2460,8 @@ const states = [
       await notice.waitFor({ state: 'visible', timeout: 10_000 });
       check(
         this.name,
-        ((await notice.textContent()) ?? '').includes('Saved games.auto_record.'),
-        'the notice names the key that was saved',
+        ((await notice.textContent()) ?? '').includes('Saved automatic recording.'),
+        'the notice names the saved setting in plain language',
       );
       // Saving the preference alone leaves the recorder idle. Start arms the watcher.
       const recorder = page.locator('[data-region=recorder]');
@@ -2357,7 +2489,7 @@ const states = [
       );
 
       // The native picker has no Tauri runtime here: Browse must fail silent, not loud.
-      await panel.getByRole('button', { name: 'Browse' }).click();
+      await panel.getByRole('button', { name: 'Browse', exact: true }).click();
       check(
         this.name,
         (await page.locator('.banner.error').count()) === 0,
@@ -2508,7 +2640,8 @@ const states = [
       report(this.name, `storage figures: ${JSON.stringify(text)}`);
       check(this.name, /Clips on disk\s*2/.test(text), 'the count is the clips that are on disk');
       check(this.name, /Missing files\s*9/.test(text), 'and the rows left out are named');
-      check(this.name, text.includes('whose file is gone'), 'with what became of them');
+      check(this.name, text.includes('Missing files stay in the index') && text.includes('use no space in the totals above'),
+        'the panel explains why missing entries stay out of both totals');
     },
   },
   {
@@ -2519,7 +2652,10 @@ const states = [
     async verify(page) {
       await showView(page, 'Settings');
       const section = page.locator('#settings-automatic');
+      const launch = section.getByLabel('Watch for games when replayed opens');
+      check(this.name, await launch.isDisabled() && !await launch.isChecked(), 'watching on launch requires an explicit opt-in');
       await section.getByLabel('Record watched games automatically').check();
+      await launch.check();
       await section.getByLabel('Capture mode for League of Legends').selectOption('highlights');
       await section.getByLabel('Save pentakill for League of Legends').check();
       const lead = section.getByLabel('Seconds before pentakill for League of Legends');
@@ -2528,12 +2664,23 @@ const states = [
       check(this.name, await apply.isDisabled(), 'an invalid pre-roll cannot be saved');
       await lead.fill('40');
       await section.getByLabel('Capture mode for Counter-Strike 2').selectOption('full_match');
+      await section.getByRole('button', { name: 'Browse for game…' }).click();
+      check(this.name, await section.getByPlaceholder('RainbowSix.exe').inputValue() === 'RocketLeague.exe',
+        'the game picker returns the name only and leaves the draft list unchanged');
+      const csClips = section.getByLabel('Save automatic clips for Counter-Strike 2');
+      check(this.name, !await csClips.isChecked(), 'full matches keep automatic clipping off by default');
+      await csClips.check();
+      await section.getByLabel('Save headshot for Counter-Strike 2').check();
+      await section.getByLabel('Seconds after headshot for Counter-Strike 2').fill('12');
       await section.getByLabel('Capture mode for Dota 2').selectOption('manual');
       await apply.click();
       await page.locator('.banner.notice').waitFor();
       const saved = await page.evaluate(() => globalThis.__replayedClipSource.getSettings());
+      check(this.name, saved.watch_on_launch === true, 'the startup watcher setting is saved');
       check(this.name, saved.watch_games.map((g) => g.capture.mode).join(',') === 'highlights,full_match,manual',
         'each executable sends its own mode');
+      check(this.name, saved.watch_games[1].capture.events.some((event) => event.kind === 'headshot' && event.post_seconds === 12),
+        'full matches can also save selected clips with their own duration');
       check(this.name, saved.watch_games[0].capture.events.find((e) => e.kind === 'penta_kill')?.pre_seconds === 40,
         'the custom pentakill length reaches settings');
       await page.setViewportSize({ width: 940, height: 600 });
@@ -2638,7 +2785,15 @@ const states = [
       await page.getByRole('button', { name: 'Edit sequence' }).click();
       const editor = page.locator('[data-region=sequence-editor]');
       await editor.getByLabel('Out (seconds)').fill('3');
+      await editor.getByRole('slider', { name: 'Project volume' }).fill('80');
       await editor.getByRole('button', { name: 'Duplicate' }).click();
+      await editor.getByRole('slider', { name: 'Cut volume' }).fill('50');
+      check(this.name, await editor.locator('video').evaluate((player) => Math.abs(player.volume - 0.4) < 0.001),
+        'the preview uses both volume controls');
+      await editor.getByRole('button', { name: 'Mute cut' }).click();
+      check(this.name, await editor.locator('video').evaluate((player) => player.volume === 0),
+        'muting the cut silences preview playback');
+      await editor.getByRole('button', { name: 'Undo' }).click();
       await editor.getByLabel('In (seconds)').fill('7');
       check(this.name, await editor.getByRole('button', { name: 'Save as new clip' }).isDisabled(),
         'a reversed cut cannot be saved');
@@ -2646,11 +2801,494 @@ const states = [
       await editor.getByRole('button', { name: 'Move cut up' }).click();
       check(this.name, await editor.getByLabel('In (seconds)').inputValue() === '7',
         'the active cut follows a move');
-      if (mediaAvailable) await page.waitForFunction(() => document.querySelector('.sequence video')?.readyState >= 1);
+      if (mediaAvailable) {
+        await page.waitForFunction(() => {
+          const player = document.querySelector('.sequence video');
+          return player?.readyState >= 1 && !player.seeking;
+        });
+        await editor.locator('video').evaluate((player) => { player.currentTime = 8.25; });
+        await editor.getByRole('button', { name: 'Set out here' }).click();
+        check(this.name, await editor.getByLabel('Out (seconds)').inputValue() === '8.25',
+          'the player sets the boundary of the active cut');
+      }
       await page.setViewportSize({ width: 700, height: 600 });
       check(this.name, await editor.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
         'the editor fits at 700px');
       await page.setViewportSize({ width: 1280, height: 800 });
+    },
+  },
+  {
+    name: '22-export-video',
+    title: 'muted edit preview, independent inset video and output timing',
+    group: 'export-video',
+    fixture: {
+      ...LIST_FIXTURE,
+      clips: [listClips[0], clip(41, 'inset.webm', 2000, 60_000, 'vp8', false, 9 * MINUTE)],
+    },
+    async verify(page) {
+      await waitForThumbnails(page, 2);
+      await openFirstClip(page);
+      const panel = page.locator('[data-region=clip-export]');
+      await panel.getByRole('button', { name: 'Edit video' }).click();
+      const editor = panel.locator('[data-region=video-editor]');
+      await editor.getByLabel('Playback speed').selectOption('75');
+      await editor.getByLabel('Zoom').fill('150');
+      await editor.getByLabel('Horizontal position').fill('65');
+      await editor.getByLabel('Colour').selectOption('mono');
+      await editor.getByLabel('Fade in and out').selectOption('250');
+      await editor.getByLabel('Inset clip').selectOption('41');
+      await editor.getByLabel('Inset corner').selectOption('top_left');
+      if (mediaAvailable) {
+        await page.waitForFunction(() => document.querySelector('[data-region=video-editor] .inset')?.readyState >= 2);
+        await editor.getByRole('button', { name: 'Play preview' }).click();
+        await page.waitForFunction(() => document.querySelector('[data-region=video-editor] .base')?.currentTime > 0.3);
+        await editor.getByRole('button', { name: 'Pause preview' }).click();
+        const previews = editor.locator('video');
+        check(this.name, await previews.evaluateAll((videos) => videos.length === 2 &&
+          videos.every((v) => v.muted && v.playbackRate === 0.75 && v.videoWidth > 0)),
+          'both preview tracks decode muted at the chosen speed');
+        await editor.getByLabel('Preview position').fill('3000');
+        await editor.locator('.inset').waitFor({ state: 'hidden' });
+        await editor.getByLabel('Preview position').fill('1000');
+        await editor.locator('.inset').waitFor({ state: 'visible' });
+        await page.waitForFunction(() => [...document.querySelectorAll('[data-region=video-editor] video')]
+          .every((v) => Math.abs(v.currentTime - 1) < 0.1 && !v.seeking));
+      }
+      await panel.getByRole('button', { name: 'Export MP4' }).click();
+      await page.getByText(/Exported as/).waitFor();
+      const request = await page.evaluate(() => globalThis.__lastExport);
+      check(this.name, request.video.zoom === 150 && request.video.speed === 75 &&
+        request.video.pan_x === 65 && request.video.overlay.clip_id === 41 &&
+        request.video.overlay.corner === 'top_left' && request.video.fade_ms === 250,
+        'the request includes framing, playback speed, fades and a library id');
+      await page.getByRole('button', { name: 'Dismiss' }).first().click();
+      await page.setViewportSize({ width: 700, height: 600 });
+      check(this.name, await panel.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+        'the video editor fits a narrow window');
+      await page.setViewportSize(VIEWPORT);
+      await panel.scrollIntoViewIfNeeded();
+    },
+  },
+  {
+    name: '23-visual-review',
+    title: 'select a saved-frame cue, verify matches and undo annotations',
+    group: 'visual',
+    fixture: SESSION_FIXTURE,
+    async verify(page) {
+      await showView(page, 'Sessions');
+      await page.getByRole('button', { name: /Dota 2/ }).click();
+      const visual = page.locator('[data-region=visual-review]');
+      const markers = page.locator('table.markers');
+      await visual.locator('summary').first().click();
+      const picture = visual.getByRole('group', { name: 'Frame selection' });
+      await picture.scrollIntoViewIfNeeded();
+      const box = await picture.boundingBox();
+      await page.mouse.move(box.x + box.width * 0.34, box.y + box.height * 0.40);
+      await page.mouse.down();
+      await page.mouse.move(box.x + box.width * 0.66, box.y + box.height * 0.57, { steps: 6 });
+      await page.mouse.up();
+      await visual.getByRole('combobox', { name: 'Event', exact: true }).selectOption('round_won');
+      await visual.getByRole('button', { name: 'Save cue' }).click();
+      await visual.getByLabel(/Add visual markers automatically/).check();
+      await visual.getByLabel(/Also save a reel/).check();
+      const profile = await page.evaluate(() => JSON.parse(localStorage.getItem('replayed.visual.v1."Dota 2"')));
+      const cue = profile.cues[0];
+      check(this.name, cue.kind === 'round_won' && Math.abs(3200 - cue.template.region.width) < 80 &&
+        Math.abs(4000 - cue.template.region.y) < 80 && profile.autoFrom > 0 && profile.saveReel,
+        'the drawn region and explicit future-session choices are stored per game');
+      await visual.getByRole('button', { name: 'Scan session' }).click();
+      await visual.getByRole('button', { name: /Preview 0:12/ }).click();
+      check(this.name, await visual.getByLabel('Frame time').inputValue() === '12500',
+        'the preview cursor seeks to the selected candidate');
+      const commit = visual.getByRole('button', { name: 'Add selected markers' });
+      await visual.getByRole('button', { name: 'Clear selection' }).click();
+      check(this.name, await commit.isDisabled(), 'no markers can be committed after clearing');
+      await visual.getByRole('button', { name: 'Select all' }).click();
+      await commit.click();
+      await markers.getByText('Visual · 96%').waitFor();
+      check(this.name, await markers.getByRole('button', { name: /Remove/ }).count() === 1,
+        'only the annotation, not game or clip markers, can be removed');
+      await markers.getByRole('button', { name: /Remove/ }).click();
+      await markers.getByText('Visual · 96%').waitFor({ state: 'hidden' });
+      await visual.getByRole('button', { name: 'Add marker here' }).click();
+      await markers.getByText('Manual', { exact: true }).waitFor();
+      await markers.getByRole('button', { name: /Remove/ }).click();
+      await markers.getByText('Manual', { exact: true }).waitFor({ state: 'hidden' });
+      await page.setViewportSize({ width: 700, height: 600 });
+      check(this.name, await visual.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+        'visual review fits the minimum desktop width');
+      await page.setViewportSize(VIEWPORT);
+      await visual.getByRole('button', { name: 'Scan session' }).click();
+      await visual.getByText('96%').waitFor();
+      await visual.locator('summary').first().evaluate((el) => el.scrollIntoView({block: 'start'}));
+    },
+  },
+  {
+    name: '24-recording-overlay',
+    title: 'explicit display and corner with consent confined to the camera window',
+    group: 'overlay',
+    fixture: SESSION_FIXTURE,
+    async verify(page) {
+      const toggle = page.getByRole('button', { name: /^Overlay/ });
+      await toggle.click();
+      const panel = page.locator('[data-region=overlay-options]');
+      await panel.getByRole('combobox', { name: 'Show', exact: true }).selectOption('camera_status');
+      const show = panel.getByRole('button', {name: 'Show overlay'});
+      check(this.name, await show.isDisabled(), 'a webcam cannot open on an idle recorder');
+      await panel.getByRole('combobox', { name: 'Size', exact: true }).selectOption('compact');
+      await panel.getByRole('combobox', { name: 'Show', exact: true }).selectOption('dashboard_landscape');
+      check(this.name, await show.isEnabled() && await panel.getByLabel('Size', { exact: true }).count() === 0,
+        'the second-screen dashboard can open without a camera or a running recording');
+      await panel.getByLabel('Display').selectOption({ index: 1 });
+      await panel.getByLabel('Corner').selectOption('bottom_left');
+      const controls = panel.getByLabel('Enable clip and bookmark buttons');
+      check(this.name, !await controls.isChecked(), 'dashboards start click-through');
+      await controls.check();
+      await show.click();
+      await toggle.click();
+      await panel.getByRole('button', { name: 'Hide overlay' }).waitFor();
+      const placement = await page.evaluate(() => globalThis.__replayedClipSource.overlayOptions());
+      check(this.name, placement.active.display === 1 && placement.active.corner === 'bottom_left'
+        && placement.active.mode === 'dashboard_landscape' && placement.active.controls === true,
+      'the native call gets the chosen dashboard, controls, display and corner');
+      await panel.getByRole('button', { name: 'Hide overlay' }).click();
+      await toggle.click();
+      await page.keyboard.press('Escape');
+      check(this.name, await panel.count() === 0 && await toggle.evaluate((el) => el === document.activeElement),
+        'Escape dismisses the popover and returns focus to the toolbar');
+      await toggle.click();
+      await panel.getByRole('combobox', { name: 'Show', exact: true }).selectOption('camera');
+      await page.setViewportSize({ width: 700, height: 600 });
+      const rect = await panel.boundingBox();
+      check(this.name, rect.x >= 0 && rect.x + rect.width <= 701 && rect.y + rect.height <= 601,
+        'overlay controls stay on screen at compact width');
+      await page.setViewportSize(VIEWPORT);
+    },
+  },
+  {
+    name: '25-local-project',
+    title: 'project protection, edit history and reopening from the library',
+    group: 'local-project',
+    fixture: { ...LIST_FIXTURE, clips: listClips.map((clip, index) => ({
+      ...clip, favourite: false,
+      ...(index === 1 ? { path: CLIPS_DIR + '\\inset.webm', duration_ms: 2000, codec: 'vp8' } : {}),
+    })) },
+    async verify(page) {
+      await waitForThumbnails(page, 6);
+      await page.locator('input.pick').first().check();
+      await page.getByRole('button', { name: 'Edit sequence' }).click();
+      const editor = page.locator('[data-region=sequence-editor]');
+      const button = (name) => editor.getByRole('button', { name, exact: true });
+      await editor.getByLabel('Out (seconds)').fill('3');
+      await button('Duplicate').click();
+      await button('Undo').click();
+      check(this.name, await editor.locator('ol button').count() === 1, 'undo restores one cut');
+      await button('Redo').click();
+      await button('Projects').click();
+      await editor.getByLabel('Project name').fill('Review cuts');
+      await button('Save project').click();
+      await editor.getByText(/Saved “Review cuts”/).waitFor();
+      await button('Cancel').click();
+      const projects = page.getByRole('button', { name: 'Projects', exact: true });
+      await projects.click();
+      await button('Open project').click();
+      check(this.name, await editor.locator('ol button').count() === 2 &&
+        await editor.getByLabel('Out (seconds)').inputValue() === '3',
+        'the named project reopens with its own sequence and saved boundaries');
+      await editor.getByLabel('Library clip').selectOption({ index: 2 });
+      await button('Add clip').click();
+      check(this.name, await editor.locator('ol button').count() === 3, 'a reopened project can add a new library source');
+      const history = editor.getByLabel('Action history');
+      await history.selectOption({ index: 0 });
+      check(this.name, await editor.locator('ol button').count() === 2, 'action history restores the saved cuts');
+      await history.selectOption({ index: 1 });
+      await button('Undo').click();
+      const sources = await page.evaluate(() => globalThis.__replayedClipSource.listClips());
+      check(this.name, sources[0].favourite, 'saved project sources survive automatic cleanup');
+      await editor.getByLabel('Out (seconds)').fill('1');
+      await page.keyboard.press('Tab');
+      await page.keyboard.press('Escape');
+      check(this.name, await editor.getByText(/Discard|unsaved edits/i).count() > 0, 'leaving an edited project asks before discarding it');
+      if (mediaAvailable) await page.waitForFunction(() => {
+        const video = document.querySelector('.sequence video');
+        return video?.readyState >= 2 && !video.seeking;
+      });
+    },
+  },
+  {
+    name: '26-session-player',
+    title: 'session playback, marker jumps and range boundaries on one clock',
+    group: 'session-player',
+    fixture: {
+      ...SESSION_FIXTURE,
+      sessions: [{ ...SESSION_SESSIONS[0], duration_ms: FEATURE_DURATION_MS }],
+      sessionEvents: { 7: SESSION_EVENTS[7].map((event, index) => ({ ...event, offset_ms: 2_500 + index * 3_000 })) },
+    },
+    async verify(page) {
+      await showView(page, 'Sessions');
+      await page.getByRole('button', { name: /Dota 2/ }).click();
+      const video = page.locator('video[aria-label="Session recording"]');
+      const watch = page.getByRole('button', { name: 'Watch session' });
+      await watch.waitFor();
+      check(this.name, await video.count() === 0, 'the session is opened only on request');
+      if (!mediaAvailable) return;
+      await watch.click();
+      await page.waitForFunction(() => document.querySelector("video")?.readyState >= 1);
+      const markers = page.locator('table.markers button');
+      await markers.nth(0).click();
+      await page.waitForFunction(() => {
+        const video = document.querySelector('video');
+        return video?.readyState >= 2 && !video.seeking && Math.abs(video.currentTime - 2.5) < 0.05;
+      });
+      check(this.name, await video.evaluate((v) => v.muted && v.paused), 'marker clicks seek the muted player and leave it paused');
+      await page.getByRole('button', { name: 'Set start here' }).click();
+      await video.evaluate((v) => v.play());
+      await page.waitForFunction(() => document.querySelector('video').currentTime > 2.8);
+      await markers.nth(1).click();
+      await page.waitForFunction(() => {
+        const video = document.querySelector('video');
+        return video.paused && !video.seeking && Math.abs(video.currentTime - 5.5) < 0.05;
+      });
+      await page.getByRole('button', { name: 'Set end here' }).click();
+      const range = await page.locator('.range').filter({ hasText: /0:02\.500/ }).allTextContents();
+      check(this.name, range.some((s) => s.includes('0:05.500') && s.includes('0:03.000')),
+        'start and end come from the selected video frames');
+      await page.getByRole('button', { name: 'Close player' }).click();
+      check(this.name, await video.count() === 0, 'closing the player releases its video');
+      await watch.click();
+      await page.waitForFunction(() => {
+        const video = document.querySelector('video');
+        return video?.readyState >= 2 && !video.seeking && Math.abs(video.currentTime - 5.5) < 0.05;
+      });
+      await video.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+    },
+  },
+  {
+    name: '27-screen-recording',
+    title: 'one-off recording with explicit target and audio choice',
+    group: 'screen-recording',
+    fixture: { ...SESSION_FIXTURE, settings: { auto_record: true, mic_enabled: true, capture_monitor: 2 } },
+    async verify(page) {
+      const toggle = page.getByRole('button', { name: 'Record screen' });
+      const panel = page.locator('[data-region=screen-options]');
+      await page.setViewportSize({ width: 700, height: 600 });
+      await toggle.click();
+      const sound = panel.getByRole('checkbox');
+      check(this.name, !(await sound.isChecked()) && await panel.getByText('Monitor 2').isVisible(),
+        'the selected target is visible and the first recording is silent by default');
+      const bounds = await panel.boundingBox();
+      check(this.name, bounds.x >= 0 && bounds.y >= 0 && bounds.x + bounds.width <= 701 && bounds.y + bounds.height <= 601,
+        'the record screen menu fits the smallest supported window');
+      await sound.check();
+      await panel.getByRole('button', { name: 'Record with sound' }).click();
+      await page.getByRole('button', { name: 'Stop recording' }).click();
+      await page.setViewportSize(VIEWPORT);
+      await toggle.click();
+      check(this.name, !(await sound.isChecked()), 'desktop audio is never carried into the next recording');
+    },
+  },
+  {
+    name: '28-library-backup',
+    title: 'cancel a local backup without changing the library',
+    group: 'backup',
+    fixture: { ...SESSION_FIXTURE, transfer: true },
+    async verify(page) {
+      await showView(page, 'Storage');
+      const panel = page.locator('[data-region=backups]');
+      await panel.locator('summary').click();
+      const backup = panel.getByRole('button', { name: /Create backup/ });
+      check(this.name, (await panel.innerText()).includes('Backups are unencrypted'),
+        'the backup warning is visible before a folder is chosen');
+      await backup.click();
+      const transfer = page.getByRole('region', { name: 'Library transfer' });
+      await transfer.waitFor();
+      check(this.name, await transfer.locator('progress').evaluate((el) => el.position === 0.5) &&
+        await page.getByRole('button', { name: 'Start recording' }).isDisabled(),
+        'progress is visible and the recorder stays idle while copying');
+      await transfer.getByRole('button', { name: 'Cancel transfer' }).click();
+      await transfer.waitFor({ state: 'hidden' });
+      check(this.name, await backup.isEnabled() && await panel.getByRole('button', { name: /Restore from/ }).isDisabled(),
+        'cancel returns to an intact nonempty library');
+      await backup.click();
+      await transfer.waitFor();
+      await panel.scrollIntoViewIfNeeded();
+    },
+  },
+  {
+    name: '29-global-hotkeys',
+    title: 'set optional shortcuts and resolve conflicts',
+    group: 'hotkeys',
+    fixture: SETTINGS_FIXTURE,
+    async verify(page) {
+      await showView(page, 'Settings');
+      const area = page.locator('#settings-hotkey');
+      const save = area.getByRole('button', { name: 'Apply hotkeys' });
+      await area.getByLabel('Add bookmark').fill('Ctrl+F8');
+      check(this.name, await save.isDisabled(), 'a conflicting global shortcut cannot be saved');
+      await area.getByLabel('Add bookmark').fill('Ctrl+F10');
+      await area.getByLabel('Take screenshot').fill('Ctrl+F7');
+      await area.getByLabel('Start or stop recording').fill('Ctrl+F9');
+      await save.click();
+      await page.locator('.banner.notice').waitFor();
+      const saved = await page.evaluate(() => globalThis.__replayedClipSource.getSettings());
+      check(this.name, saved.toggle_recording_hotkey === 'Ctrl+F9' && saved.bookmark_hotkey === 'Ctrl+F10'
+        && saved.screenshot_hotkey === 'Ctrl+F7' && saved.clip_hotkey === 'Ctrl+F8',
+        'settings preserve the active shortcut and save all three optional bindings');
+      await area.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+    },
+  },
+  {
+    name: '34-settings-backup',
+    title: 'compare a local recording setup and apply a single category',
+    group: 'settings-backup',
+    fixture: SETTINGS_FIXTURE,
+    async verify(page) {
+      await showView(page, 'Settings');
+      await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('button', { name: 'Settings backup' }).click();
+      const panel = page.locator('#settings-setup');
+      await panel.getByRole('button', { name: 'Back up settings…' }).click();
+      await panel.getByText('Saved replayed-settings.json').waitFor();
+      await panel.getByRole('button', { name: 'Review backup…' }).click();
+      const apply = panel.getByRole('button', { name: 'Apply selected' });
+      check(this.name, await apply.isDisabled(), 'opening a backup selects no changes');
+      await panel.getByLabel('Video').check();
+      await apply.click();
+      await page.waitForFunction(async () => (await globalThis.__replayedClipSource.getSettings()).fps === 60);
+      const saved = await page.evaluate(() => globalThis.__replayedClipSource.getSettings());
+      check(this.name, saved.quality === 'high' && saved.bitrate_kbps === 40000 && saved.output_size === '1920x1080'
+        && !saved.auto_record && !saved.mic_enabled && saved.watch_games.length === 3 && !saved.bookmark_hotkey,
+        'only video settings were restored');
+      const feedback = page.locator('.banner.notice');
+      await feedback.waitFor();
+      check(this.name, !/encode\./.test(await feedback.innerText()) && await feedback.evaluate(el =>
+        el.getBoundingClientRect().top >= document.querySelector('main').getBoundingClientRect().bottom - 1),
+        'confirmation uses setting names and reserves space outside the controls');
+      const bitrate = page.getByLabel('Video bitrate (kbit/s)');
+      await page.locator('.banner.notice').waitFor();
+      check(this.name, (await bitrate.inputValue()) === '40000', 'the encoder reflects the restored quality preset');
+      await panel.getByRole('button', { name: 'Review backup…' }).click();
+      await panel.getByLabel('Hotkeys').check();
+      check(this.name, await apply.isEnabled() && (await panel.innerText()).includes('10s before'),
+        'the profile preview includes the lead time and hotkey differences can be applied');
+      await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('button', { name: 'Settings backup' }).click();
+    },
+  },
+  {
+    name: '33-locate',
+    title: 'choose a missing recording and cancel without changing the library',
+    group: 'locate',
+    fixture: { ...MISSING_FILES_FIXTURE, stats: statsFor(listClips.slice(0, 2), { missing_count: 1, missing_sessions: 1 }) },
+    async verify(page) {
+      await waitForThumbnails(page, 2);
+      await showView(page, 'Storage');
+      await page.getByRole('button', { name: 'Locate missing files…' }).click();
+      const panel = page.locator('[data-region="locate"]');
+      const select = panel.locator('select');
+      await select.selectOption({ index: 1 });
+      await panel.getByRole('button', { name: 'Choose original…' }).click();
+      await page.waitForFunction(() => globalThis.__reconnectItem?.kind === 'session');
+      const chosen = await page.evaluate(() => globalThis.__reconnectItem);
+      check(this.name, chosen.id === 4 && chosen.stamp_ms === 81 && !('path' in chosen),
+        'the selected recording uses its original identity and no webview path');
+      check(this.name, await panel.isVisible() && (await select.locator('option').count()) === 2,
+        'cancelling the file picker leaves both entries available');
+      await panel.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+    },
+  },
+  {
+    name: '32-encounters',
+    title: 'choose a local log source separately from the game profile',
+    group: 'encounters',
+    fixture: SETTINGS_FIXTURE,
+    async verify(page) {
+      await showView(page, 'Settings');
+      const section = page.locator('#settings-automatic');
+      await section.getByRole('button', { name: 'Add World of Warcraft' }).click();
+      const mode = section.getByLabel('Capture mode for World of Warcraft');
+      await mode.selectOption('highlights');
+      const integration = page.locator('#settings-games');
+      await integration.getByRole('button', { name: 'Choose Logs folder' }).click();
+      await integration.getByRole('button', { name: 'Disconnect logs' }).waitFor();
+      check(this.name, await mode.inputValue() === 'highlights',
+        'selecting the log folder preserves an unsaved profile');
+      await section.getByRole('button', { name: 'Apply automatic recording' }).click();
+      await page.waitForFunction(async () => (await globalThis.__replayedClipSource.getSettings()).watch_games.some(
+        (game) => game.exe === 'Wow.exe'));
+      const saved = await page.evaluate(() => globalThis.__replayedClipSource.getSettings());
+      const game = saved.watch_games.find((g) => g.exe === 'Wow.exe');
+      check(this.name, saved.warcraft_logs_enabled && game.capture.events.length === 1
+        && game.capture.events[0].kind === 'boss_kill', 'encounter failures stay opt-in');
+      await mode.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+    },
+  },
+  {
+    name: '31-render-project',
+    title: 'select a canvas, frame each cut, and cancel a render without losing edits',
+    group: 'render-project',
+    fixture: LIST_FIXTURE,
+    async verify(page) {
+      await waitForThumbnails(page, 6);
+      await page.locator('input.pick').first().check();
+      await page.getByRole('button', { name: 'Edit sequence' }).click();
+      const editor = page.locator('[data-region=sequence-editor]');
+      await editor.getByRole('button', { name: 'Duplicate' }).click();
+      await editor.getByLabel('Output', { exact: true }).selectOption('portrait');
+      await editor.getByLabel('Cut framing').selectOption('fill');
+      const video = editor.locator('video');
+      const preview = await video.evaluate((v) => ({ ratio: v.clientWidth / v.clientHeight, fit: getComputedStyle(v).objectFit }));
+      check(this.name, Math.abs(preview.ratio - 9 / 16) < 0.01 && preview.fit === 'cover',
+        'the selected cut previews a centered crop inside the portrait canvas');
+      await editor.getByRole('button', { name: 'Render MP4' }).click();
+      const stop = page.getByRole('button', { name: 'Cancel render' });
+      await stop.waitFor();
+      check(this.name, await page.evaluate(() => {
+        const { cuts, framing } = globalThis.__renderedProject;
+        return cuts.length === 2 && framing.aspect === 'portrait'
+          && JSON.stringify(framing.fill) === '[false,true]';
+      }), 'the full cut list and individual crop choices reach the renderer');
+      await stop.click();
+      await stop.waitFor({ state: 'hidden' });
+      check(this.name, await editor.getByRole('button', { name: 'Render MP4' }).isEnabled()
+        && await editor.getByLabel('Cut framing').inputValue() === 'fill',
+        'cancelling keeps the edits available for another render');
+      await page.setViewportSize({ width: 700, height: 600 });
+      check(this.name, await editor.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+        'portrait controls fit a narrow desktop window');
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await editor.evaluate((el) => { el.scrollTop = 0; });
+    },
+  },
+  {
+    name: '30-notifications',
+    title: 'independent game event alerts and clip notifications',
+    group: 'notifications',
+    fixture: SETTINGS_FIXTURE,
+    async verify(page) {
+      await showView(page, 'Settings');
+      const capture = page.locator('#settings-capture');
+      await capture.getByLabel(/Record microphone/).check();
+      await capture.getByLabel(/Force mono/).check();
+      await capture.getByRole('button', { name: 'Apply capture' }).click();
+      await page.locator('.banner.notice').waitFor();
+      const area = page.locator('#settings-notifications');
+      const clips = area.getByLabel(/when a clip is saved/);
+      const events = area.getByLabel(/Show captured game events/);
+      check(this.name, await clips.isChecked() && !(await events.isChecked()), 'game events start private');
+      await clips.uncheck();
+      await events.check();
+      await area.getByRole('button', { name: 'Apply notifications' }).click();
+      await page.waitForFunction(async () => (await globalThis.__replayedClipSource.getSettings()).event_notifications);
+      const saved = await page.evaluate(() => globalThis.__replayedClipSource.getSettings());
+      check(this.name, saved.mic_force_mono && saved.mic_enabled && !saved.clip_notifications && saved.event_notifications,
+        'applying alerts keeps the chosen microphone settings');
+      const nav = page.getByRole('navigation', { name: 'Settings sections' });
+      for (const name of ['Hotkeys', 'Updates', 'Notifications']) {
+        const button = nav.getByRole('button', { name, exact: true });
+        await button.click();
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        check(this.name, (await button.getAttribute('aria-current')) === 'true',
+          `sub-navigation keeps ${name} selected after the page stops scrolling`);
+      }
     },
   },
 ];
@@ -2704,6 +3342,68 @@ function msFromStamp(stamp) {
 // ---------------------------------------------------------------------------------------
 // run
 // ---------------------------------------------------------------------------------------
+
+/** Exercise the real window-label entry point at each native logical size.
+ * The fake IPC has no access to Tauri or devices. No camera permission is requested. */
+async function checkOverlayWindows(browser, base) {
+  log('\nRecording overlay sizes');
+  for (const [label, width, height, controls = false] of [
+    ['status-overlay', 300, 56],
+    ['camera-overlay', 320, 180], ['camera-overlay', 256, 144],
+    ['camera-status-overlay', 320, 236], ['camera-status-overlay', 256, 200],
+    ['dashboard-portrait-overlay', 288, 392], ['dashboard-portrait-overlay', 288, 440, true],
+    ['dashboard-landscape-overlay', 516, 240], ['dashboard-landscape-overlay', 516, 288, true],
+  ]) {
+    const page = await browser.newPage({ viewport: { width, height }, reducedMotion: 'reduce' });
+    const name = `${label} ${width} × ${height}`;
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    try {
+      await page.addInitScript(({ label, controls, status }) => {
+        Object.defineProperty(navigator, 'mediaDevices', { value: undefined });
+        globalThis.isTauri = true;
+        globalThis.__TAURI_INTERNALS__ = {
+          metadata: { currentWindow: { label } },
+          async invoke(command, args) {
+            if (command === 'recording_status') return status;
+            if (command === 'dashboard_info') return {
+              run_id: 8, controls, sources: 3, failed_sources: 0,
+              clip_bytes: 41_943_040, clip_limit_bytes: 100_000_000_000,
+            };
+            if (command === 'dashboard_action' && controls) {
+              globalThis.__dashboardAction = args;
+              return;
+            }
+            throw new Error('Unexpected overlay command ' + command);
+          },
+        };
+      }, { label, controls, status: {
+        ...RECORDING_STATUS, matched_game: 'World of Warcraft', recorder_mode: 'buffer',
+        pending_clips: 0, recent_events: ['boss_kill', 'bookmark', 'dragon', 'kill'].map((kind, i) =>
+          ({ kind, offset_ms: 9000 - i * 1000 })),
+      } });
+      await page.goto(base);
+      await page.locator('main[aria-label="Recording overlay"]').waitFor({ timeout: 5000 });
+      if (label.startsWith('dashboard')) await page.getByText('Feeds 3 on').waitFor({ timeout: 5000 });
+      if (controls) {
+        await page.getByRole('button', { name: 'Bookmark' }).click();
+        check(name, await page.evaluate(() => globalThis.__dashboardAction?.action === 'bookmark'
+          && globalThis.__dashboardAction?.run_id === 8), 'the dashboard acts on the displayed run');
+      }
+      const overflow = await page.evaluate(async () => {
+        await document.fonts.ready;
+        return [...document.querySelectorAll('main, .strip, section, .recent, .info, .shortcuts, button')].some((el) => {
+          const box = el.getBoundingClientRect();
+          return el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1
+            || box.x < -1 || box.y < -1 || box.right > innerWidth + 1 || box.bottom > innerHeight + 1;
+        });
+      });
+      check(name, !overflow && !errors.length, `${name} fits without clipping or page errors`);
+    } catch (e) {
+      check(name, false, `${name} failed: ${String(e)}`);
+    } finally { await page.close(); }
+  }
+}
 
 async function main() {
   log('replayed desktop — headless render');
@@ -2761,6 +3461,7 @@ async function main() {
   const shots = [];
 
   try {
+    await checkOverlayWindows(browser, base);
     for (const state of states) {
       log('');
       log(`${state.name} — ${state.title}`);

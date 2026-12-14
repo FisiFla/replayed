@@ -117,15 +117,15 @@ impl FramePacer {
 
 /// What one [`pump_once_counted`] call did with the frames the backend offered.
 ///
-/// `submitted` + `skipped` account for every offered frame; skipped ones are closed without a
-/// readback.
+/// Submitted, surplus and lost frames together account for everything offered by the source.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PumpCounts {
     /// Frames handed to the encoder.
     pub submitted: u64,
-    /// Frames the backend offered that the pacer will not keep, discarded without a CPU copy
-    /// ([`CaptureBackend::discard_pending`]).
+    /// Surplus frames skipped at the configured capture rate.
     pub skipped: u64,
+    /// Needed frames lost when every GPU input surface was busy.
+    pub handover_drops: u64,
     /// Game-audio blocks handed to the encoder.
     ///
     /// Counted because it is the one number that says whether the audio side is working at
@@ -167,11 +167,20 @@ pub struct PumpCounts {
 }
 
 impl PumpCounts {
+    /// Count frames that survived the capture and encoder queues over this interval.
+    pub(crate) fn delivered(&self, new_drops: u64) -> u64 {
+        // A full handover ring loses frames before submit. Subtracting these
+        // again would understate the rate when an interval spans both outcomes.
+        let encoder_drops = new_drops.saturating_sub(self.handover_drops);
+        self.submitted.saturating_sub(encoder_drops)
+    }
+
     /// The counters and the timings added together, for a caller accumulating several pumps.
     pub fn plus(self, other: PumpCounts) -> PumpCounts {
         PumpCounts {
             submitted: self.submitted + other.submitted,
             skipped: self.skipped + other.skipped,
+            handover_drops: self.handover_drops + other.handover_drops,
             audio_blocks: self.audio_blocks + other.audio_blocks,
             mic_blocks: self.mic_blocks + other.mic_blocks,
             capture: self.capture + other.capture,
@@ -240,6 +249,7 @@ pub fn pump_once_counted_with_mic(
     if pacer.is_due(Instant::now()) {
         let before = Instant::now();
         let frame = capture.next_frame(FRAME_POLL)?;
+        counts.handover_drops += capture.take_handover_drops();
         counts.capture += before.elapsed();
         // The backend's contract: ask after *every* `next_frame`, whether or not it returned a frame,
         // and before the frame is used. A frame returned after a `Some` is of the new geometry, and
@@ -523,9 +533,14 @@ mod tests {
     struct LateCapture {
         size: (u32, u32),
         asks: usize,
+        skipped: u64,
     }
 
     impl CaptureBackend for LateCapture {
+        fn take_handover_drops(&mut self) -> u64 {
+            std::mem::take(&mut self.skipped)
+        }
+
         fn start(&mut self) -> anyhow::Result<()> {
             Ok(())
         }
@@ -709,6 +724,7 @@ mod tests {
         let summed = PumpCounts {
             submitted: 2,
             skipped: 3,
+            handover_drops: 1,
             audio_blocks: 4,
             mic_blocks: 5,
             capture: spend,
@@ -720,6 +736,7 @@ mod tests {
         .plus(PumpCounts {
             submitted: 5,
             skipped: 7,
+            handover_drops: 2,
             audio_blocks: 6,
             mic_blocks: 7,
             capture: spend,
@@ -732,6 +749,7 @@ mod tests {
             (
                 summed.submitted,
                 summed.skipped,
+                summed.handover_drops,
                 summed.audio_blocks,
                 summed.mic_blocks,
                 summed.capture,
@@ -742,6 +760,7 @@ mod tests {
             (
                 7,
                 10,
+                3,
                 10,
                 12,
                 spend * 2,
@@ -946,6 +965,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_busy_texture_ring_is_a_drop_and_keeps_the_pacer_due() {
+        let (mut pacer, _) = pacer(60);
+        let mut capture = LateCapture {
+            size: (8, 8),
+            asks: 0,
+            skipped: 1,
+        };
+        let mut encoder = CountingEncoder {
+            size: capture.size,
+            fps: 60,
+            submitted: 0,
+        };
+        let busy = pump_once_counted(&mut pacer, &mut capture, None, &mut encoder)
+            .expect("a skipped handover");
+        assert_eq!(
+            (busy.skipped, busy.submitted),
+            (0, 0),
+            "No surplus frames were offered"
+        );
+        assert_eq!(busy.handover_drops, 1);
+        assert!(pacer.is_due(Instant::now()));
+        let ready = pump_once_counted(&mut pacer, &mut capture, None, &mut encoder)
+            .expect("a released slot");
+        assert_eq!(
+            (ready.skipped, ready.submitted, ready.handover_drops),
+            (0, 1, 0)
+        );
+        assert_eq!(encoder.submitted, 1);
+        // Handover losses are already absent from submitted. Only a loss
+        // inside the encoder is deducted from the successful submission.
+        let interval = busy.plus(ready);
+        assert_eq!(interval.delivered(1), 1);
+        assert_eq!(interval.delivered(2), 0);
+    }
+
     /// A frame that arrives after the wait's budget is not lost.
     ///
     /// The wait is bounded so the pump cannot stall on a backend that never delivers. At
@@ -959,6 +1014,7 @@ mod tests {
         let mut capture = LateCapture {
             size: (8, 8),
             asks: 0,
+            skipped: 0,
         };
         let mut encoder = CountingEncoder {
             size: (8, 8),

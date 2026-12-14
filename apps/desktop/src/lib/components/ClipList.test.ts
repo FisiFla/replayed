@@ -9,6 +9,7 @@
  */
 
 import { mount, tick, unmount } from 'svelte';
+import { SvelteMap } from 'svelte/reactivity';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import ClipList from './ClipList.svelte';
@@ -77,6 +78,32 @@ describe('the clip grid', () => {
   function rows(target: HTMLElement): HTMLButtonElement[] {
     return [...target.querySelectorAll<HTMLButtonElement>('button.row')];
   }
+
+  it('drops a permanent delete confirmation when a refreshed row reuses its ID', async () => {
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const old = { ...clip(1), trashedAtMs: 100 };
+    const clips = new SvelteMap([[1, old]]);
+    const onDelete = vi.fn();
+    app = mount(ClipList, {
+      target,
+      props: {
+        get clips() { return [...clips.values()]; },
+        thumbnails: {}, selectedId: null, onSelect: vi.fn(), onFavourite: vi.fn(),
+        onDelete, onRestore: vi.fn(), onCopy: vi.fn(), onReveal: vi.fn(), onDragOut: vi.fn(),
+      },
+    });
+    await tick();
+    target.querySelector<HTMLButtonElement>('[aria-label="More actions"]')!.click();
+    await tick();
+    target.querySelector<HTMLButtonElement>('button.danger')!.click();
+    await tick();
+    expect(target.textContent).toContain('Delete permanently');
+    clips.set(1, { ...old, createdAtMs: old.createdAtMs + 1 });
+    await tick();
+    expect(target.textContent).not.toContain('Delete permanently');
+    expect(onDelete).not.toHaveBeenCalled();
+  });
 
   it('moves down a whole row of cards at a time', async () => {
     const target = await mountGrid(6);

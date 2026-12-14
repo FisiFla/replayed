@@ -63,13 +63,13 @@ pub fn session_is_missing(session: &Session) -> bool {
 
 /// The rows one prune would remove, decided from the filesystem and nothing else.
 ///
-/// Ids only: the caller does not need the rows, and holding them would go stale before the delete.
+/// Each ID travels with its original timestamp because SQLite can reuse IDs.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PrunePlan {
-    /// Clip ids whose file is gone, in the order the store listed them.
-    pub clips: Vec<i64>,
-    /// Session ids whose concatenated file is gone, likewise.
-    pub sessions: Vec<i64>,
+    /// Missing clips as (id, created_at_ms), in the order the store listed them.
+    pub clips: Vec<(i64, i64)>,
+    /// Missing sessions as (id, started_at_ms), likewise.
+    pub sessions: Vec<(i64, i64)>,
 }
 
 impl PrunePlan {
@@ -91,12 +91,12 @@ pub fn plan_prune(clips: &[Clip], sessions: &[Session]) -> PrunePlan {
         clips: clips
             .iter()
             .filter(|clip| clip_is_missing(clip))
-            .map(|clip| clip.id)
+            .map(|clip| (clip.id, clip.created_at_ms))
             .collect(),
         sessions: sessions
             .iter()
             .filter(|session| session_is_missing(session))
-            .map(|session| session.id)
+            .map(|session| (session.id, session.started_at_ms))
             .collect(),
     }
 }
@@ -106,7 +106,7 @@ pub fn plan_prune(clips: &[Clip], sessions: &[Session]) -> PrunePlan {
 pub enum PruneRow {
     /// This call removed the row.
     Removed,
-    /// No row with that id existed: a concurrent pass, or a manual edit, got there first.
+    /// The planned row no longer exists, even if its ID was reused.
     AlreadyGone,
     /// The row is one this application must keep: a session that is still recording. Nothing was
     /// touched.
@@ -147,8 +147,8 @@ impl PruneOutcome {
 pub fn execute_prune(store: &Store, plan: &PrunePlan) -> Result<PruneOutcome> {
     let mut outcome = PruneOutcome::default();
 
-    for &id in &plan.clips {
-        match store.prune_clip_row(id) {
+    for &(id, created_at_ms) in &plan.clips {
+        match store.prune_clip_row(id, created_at_ms) {
             Ok(PruneRow::Removed) => outcome.clips_removed.push(id),
             Ok(PruneRow::AlreadyGone) => outcome.rows_already_gone += 1,
             Ok(PruneRow::Refused) => {
@@ -162,8 +162,8 @@ pub fn execute_prune(store: &Store, plan: &PrunePlan) -> Result<PruneOutcome> {
         }
     }
 
-    for &id in &plan.sessions {
-        match store.prune_session_row(id) {
+    for &(id, started_at_ms) in &plan.sessions {
+        match store.prune_session_row(id, started_at_ms) {
             Ok(PruneRow::Removed) => outcome.sessions_removed.push(id),
             Ok(PruneRow::AlreadyGone) => outcome.rows_already_gone += 1,
             Ok(PruneRow::Refused) => outcome.sessions_refused.push(id),
@@ -197,17 +197,16 @@ impl Store {
     ///
     /// The whole delete is one transaction: a crash cannot leave a tag or an event pointing at a
     /// clip row that is already gone.
-    pub fn prune_clip_row(&self, id: i64) -> Result<PruneRow> {
-        let exists: Option<i64> = self
-            .conn
-            .query_row("SELECT id FROM clips WHERE id = ?1", params![id], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        if exists.is_none() {
+    pub fn prune_clip_row(&self, id: i64, created_at_ms: i64) -> Result<PruneRow> {
+        let tx = self.immediate_tx()?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM clips WHERE id = ?1 AND created_at = ?2)",
+            params![id, created_at_ms],
+            |r| r.get(0),
+        )?;
+        if !exists {
             return Ok(PruneRow::AlreadyGone);
         }
-        let tx = self.conn.unchecked_transaction()?;
         // Events first: `events.clip_id` is a foreign key, and the clip they name is going.
         tx.execute("DELETE FROM events WHERE clip_id = ?1", params![id])?;
         tx.execute("DELETE FROM clip_tags WHERE clip_id = ?1", params![id])?;
@@ -232,30 +231,19 @@ impl Store {
     /// cannot slip through.
     ///
     /// The row is removed whatever it names, for the reason [`Store::prune_clip_row`] gives.
-    pub fn prune_session_row(&self, id: i64) -> Result<PruneRow> {
-        let tx = self.conn.unchecked_transaction()?;
-        // One no-op write first, and the reason is the transaction, not the value: it acquires the
-        // database's write lock, so from here until the commit nothing else can end, start or
-        // delete this row. The rowcount is what the check below reads: 1 means the row exists and
-        // is finalised, 0 means it is gone or still recording. A `SELECT` first would not do —
-        // reading does not take the lock, and a session that started recording between the read
-        // and the event delete would lose its timeline on the way to being refused.
-        let finalised = tx.execute(
-            "UPDATE sessions SET ended_at = ended_at WHERE id = ?1 AND ended_at IS NOT NULL",
-            params![id],
-        )?;
-        if finalised == 0 {
-            let exists: Option<i64> = tx
-                .query_row("SELECT id FROM sessions WHERE id = ?1", params![id], |r| {
-                    r.get(0)
-                })
-                .optional()?;
-            // Dropping the transaction rolls it back; the update changed no value either way.
-            return Ok(if exists.is_none() {
-                PruneRow::AlreadyGone
-            } else {
-                PruneRow::Refused
-            });
+    pub fn prune_session_row(&self, id: i64, started_at_ms: i64) -> Result<PruneRow> {
+        let tx = self.immediate_tx()?;
+        let finalised: Option<bool> = tx
+            .query_row(
+                "SELECT ended_at IS NOT NULL FROM sessions WHERE id = ?1 AND started_at = ?2",
+                params![id, started_at_ms],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match finalised {
+            None => return Ok(PruneRow::AlreadyGone),
+            Some(false) => return Ok(PruneRow::Refused),
+            Some(true) => {}
         }
         // The row is finalised and this call holds the write lock: its events go with it, and the
         // clips cut out of it survive as first-class artefacts (their `session_id` cleared, as a
@@ -333,8 +321,9 @@ mod tests {
         let gone = store.insert_clip(&clip(temp.gone("gone.mp4"))).unwrap();
 
         let plan = plan_prune(&store.list_clips().unwrap(), &[]);
-        assert_eq!(plan.clips, vec![gone]);
-        assert!(!plan.clips.contains(&present));
+        let created = store.get_clip(gone).unwrap().unwrap().created_at_ms;
+        assert_eq!(plan.clips, vec![(gone, created)]);
+        assert!(!plan.clips.iter().any(|&(id, _)| id == present));
     }
 
     #[test]
@@ -364,7 +353,11 @@ mod tests {
             })
             .unwrap();
 
-        assert_eq!(store.prune_clip_row(id).unwrap(), PruneRow::Removed);
+        let created = store.get_clip(id).unwrap().unwrap().created_at_ms;
+        assert_eq!(
+            store.prune_clip_row(id, created).unwrap(),
+            PruneRow::Removed
+        );
 
         assert_eq!(count(&store, "SELECT COUNT(*) FROM clips"), 0);
         assert_eq!(count(&store, "SELECT COUNT(*) FROM clip_tags"), 0);
@@ -375,7 +368,7 @@ mod tests {
     #[test]
     fn pruning_a_clip_that_is_already_gone_touches_nothing() {
         let store = store();
-        assert_eq!(store.prune_clip_row(77).unwrap(), PruneRow::AlreadyGone);
+        assert_eq!(store.prune_clip_row(77, 0).unwrap(), PruneRow::AlreadyGone);
     }
 
     #[test]
@@ -405,8 +398,8 @@ mod tests {
 
         let sessions = store.list_sessions().unwrap();
         let plan = plan_prune(&[], &sessions);
-        assert_eq!(plan.sessions, vec![gone]);
-        assert!(!plan.sessions.contains(&buffer));
+        assert_eq!(plan.sessions, vec![(gone, 30)]);
+        assert!(!plan.sessions.contains(&(buffer, 10)));
     }
 
     #[test]
@@ -452,7 +445,7 @@ mod tests {
             })
             .unwrap();
 
-        assert_eq!(store.prune_session_row(id).unwrap(), PruneRow::Removed);
+        assert_eq!(store.prune_session_row(id, 30).unwrap(), PruneRow::Removed);
 
         assert_eq!(count(&store, "SELECT COUNT(*) FROM sessions"), 0);
         assert_eq!(count(&store, "SELECT COUNT(*) FROM events"), 0);
@@ -477,7 +470,7 @@ mod tests {
             })
             .unwrap();
 
-        assert_eq!(store.prune_session_row(id).unwrap(), PruneRow::Refused);
+        assert_eq!(store.prune_session_row(id, 30).unwrap(), PruneRow::Refused);
         assert_eq!(count(&store, "SELECT COUNT(*) FROM sessions"), 1);
         assert_eq!(count(&store, "SELECT COUNT(*) FROM events"), 1);
         // And no plan would ever select it, which is the other half of the guarantee.
@@ -519,13 +512,65 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_prune_cannot_remove_replacement_recordings_or_their_markers() {
+        let temp = Temp::new();
+        let store = store();
+        let add = |video: PathBuf, recording: PathBuf, start| {
+            let clip_id = store.insert_clip(&clip(video)).unwrap();
+            let session_id = store
+                .start_session(None, SESSION_MODE_SESSION, start, "/scratch", 0)
+                .unwrap();
+            store
+                .end_session(
+                    session_id,
+                    start + 1_000,
+                    Some(&recording.to_string_lossy()),
+                    1,
+                    1_000,
+                )
+                .unwrap();
+            (clip_id, session_id)
+        };
+        let old = add(temp.gone("old.mp4"), temp.gone("session-1.mp4"), 1);
+        store
+            .conn
+            .execute("UPDATE clips SET created_at=1", [])
+            .unwrap();
+        let plan = plan_prune(
+            &store.list_clips().unwrap(),
+            &store.list_sessions().unwrap(),
+        );
+        assert_eq!(plan.len(), 2);
+        store.delete_clip_returning_path(old.0).unwrap();
+        store.delete_session_returning_paths(old.1).unwrap();
+        let current = add(temp.file("new.mp4"), temp.file("session-2.mp4"), 2_000);
+        assert_eq!(current, old);
+        store.set_clip_tags(current.0, &["keep".into()]).unwrap();
+        store
+            .insert_event(&NewEvent {
+                session_id: Some(current.1),
+                clip_id: Some(current.0),
+                kind: "bookmark".into(),
+                at_ms: 10,
+                payload: None,
+            })
+            .unwrap();
+        let result = execute_prune(&store, &plan).unwrap();
+        assert_eq!(result.removed(), 0);
+        assert_eq!(result.rows_already_gone, 2);
+        assert_eq!(store.get_clip(current.0).unwrap().unwrap().tags, ["keep"]);
+        assert!(store.get_session(current.1).unwrap().is_some());
+        assert_eq!(store.list_events().unwrap().len(), 1);
+    }
+
+    #[test]
     fn execute_prune_reports_a_row_that_a_concurrent_pass_already_removed() {
         let temp = Temp::new();
         let store = store();
         let id = store.insert_clip(&clip(temp.gone("gone.mp4"))).unwrap();
         let plan = plan_prune(&store.list_clips().unwrap(), &[]);
         // The row goes between the plan and the prune.
-        store.prune_clip_row(id).unwrap();
+        store.prune_clip_row(id, plan.clips[0].1).unwrap();
 
         let outcome = execute_prune(&store, &plan).unwrap();
         assert!(outcome.clips_removed.is_empty());

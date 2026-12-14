@@ -10,8 +10,8 @@
 //!
 //! # What these commands do not do
 //!
-//! No command here synthesises input. Trims and sequences copy video. Only explicit
-//! export conversions re-encode video. Custom audio mixes are built from identified sources.
+//! No command here synthesises input. Trims and joins copy video. Only explicit
+//! video exports and montage renders re-encode video. Audio mixes use identified sources.
 
 use replayed_media::FfmpegBinaries;
 use replayed_store::Store;
@@ -22,10 +22,13 @@ mod diagnostics;
 mod dto;
 mod encoder;
 mod error;
+mod import;
 mod prune;
+mod reconnect;
 mod recorder;
 mod sessions;
 mod settings;
+mod staging;
 #[cfg(test)]
 mod test_support;
 
@@ -34,7 +37,9 @@ pub use diagnostics::*;
 pub use dto::*;
 pub use encoder::*;
 pub use error::*;
+pub use import::import_clip;
 pub use prune::*;
+pub use reconnect::{list_missing, reconnect, MissingRecording};
 pub use recorder::*;
 pub use sessions::*;
 pub use settings::*;

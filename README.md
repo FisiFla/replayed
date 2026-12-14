@@ -3,12 +3,13 @@
 > **100% local, zero-cloud game clipping and replay buffer for Windows.**
 
 replayed is an open-source alternative to [Outplayed](https://overwolf.com) and
-[Ascent](https://tryascent.gg) that runs entirely on your machine. No account, no
-telemetry, no cloud upload, no Overwolf runtime. Just a native desktop app that keeps
-the last 30 seconds of your gameplay in a ring buffer — 35 with the shipped default's
-30-second pre-roll and 5-second post-roll, and longer if you raise
-`buffer.max_pre_seconds` — and writes a lossless clip to disk the instant you press a
-hotkey or your game reports an event.
+[Ascent](https://tryascent.gg). It records, edits and stores gameplay on your PC.
+It needs no account or Overwolf runtime and sends no telemetry.
+
+Press **Ctrl+F8** during recording or let a supported game event trigger a clip.
+By default, replayed saves up to 30 seconds before the trigger and 5 seconds
+after it. It copies the encoded video from the replay buffer without encoding
+it a second time. You can also keep a full match or session.
 
 > **Naming.** Everything is `replayed` — the repository, the product, the Start
 > Menu shortcut, the install directory (`%LOCALAPPDATA%\replayed`), the window
@@ -28,8 +29,8 @@ hotkey or your game reports an event.
 |---|---|---|
 | ![A clip with its trim timeline](docs/screenshots/clip.png) | ![A session with its markers](docs/screenshots/sessions.png) | ![The storage view](docs/screenshots/storage.png) |
 
-*Rendered headlessly in Chromium from fixture data (`npm run shots` in `apps/desktop`), not captured
-from the real window: WebView2, real-DPI sizing and Inter on Windows have not been seen.*
+*The screenshots use Chromium and generated media from `npm run shots` in `apps/desktop`.
+The [verification ledger](docs/verification-status.md) records separate Windows playback tests.*
 
 ---
 
@@ -52,11 +53,17 @@ reviewers and developers, and assumes you are reading the source.
 - **Choose what to keep.** In [Automatic recording](docs/USER-GUIDE.md#automatic-recording-is-off-by-default),
   choose manual clips, selected highlights, full matches or full sessions by game. Then
   press **Start recording** to arm the watcher.
-- **Review and edit.** Build a reel from match markers or [arrange cuts](docs/USER-GUIDE.md#combining-clips-and-exporting-one)
-  from several clips. Adjust game, microphone and one optional application track on export.
+- **Record outside a game.** Choose **Record screen** to save the configured window
+  or monitor until you press Stop. Each recording starts with audio off unless you select desktop sound.
+- **Review and edit.** [Watch full sessions and find highlights](docs/USER-GUIDE.md#watch-a-session-and-find-highlights)
+  with game events, your own markers or visual cues. [Save an edit project](docs/USER-GUIDE.md#combining-clips-and-exporting-one),
+  adjust framing and speed or mix game, microphone and application audio on export.
+- **Keep a local copy.** [Import an MP4, reconnect a moved file or back up recordings](docs/USER-GUIDE.md#import-back-up-and-restore).
+  You can [back up game profiles, video presets and hotkeys](docs/USER-GUIDE.md#back-up-recording-settings) separately.
   The Library includes [collections and Recently deleted](docs/USER-GUIDE.md#collections-and-recently-deleted).
-- **Where things live.** Everything is under `%LOCALAPPDATA%\replayed` — the clips, the index,
-  the logs and the settings. There is no account, no telemetry and no upload.
+- **Where things live.** The default library, index, logs and settings live under
+  `%LOCALAPPDATA%\replayed`. You can choose a different media folder. Edit projects
+  and visual cues stay in the local WebView2 profile.
 
 The full guide — the supported-games matrix, what is and is not recorded, uninstalling, and
 troubleshooting — is in **[docs/USER-GUIDE.md](docs/USER-GUIDE.md)**.
@@ -79,40 +86,25 @@ these is a bug, not a tradeoff.
 | 2 | **No Overwolf** | Any dependency on the Overwolf runtime, its SDK, or its ad-injection model |
 | 3 | **Minimal resource usage** | Bundled Chromium/Electron, always-on GPU readback, unbounded RAM buffers |
 | 4 | **Auto & manual clipping** | Hotkey-only clipping; game events must be able to trigger the buffer too |
-| 5 | **Instant scrubbing & trim** | Video re-encoding for trims, joins or original-resolution exports. Only explicit size or format conversions encode the video again. |
+| 5 | **Instant scrubbing & trim** | Trims and compatible joins copy compressed video. Changing the video requires choosing a render size or an explicit export. |
 
 ---
 
 ## Status
 
-**Pre-alpha, but far past "initialized".** The replay-buffer pipeline, the storage
-manager and the desktop app all exist; Phase 1 has run on real Windows hardware six times
-(2026-09-23, 09-24, 09-25, 10-15, 10-16 and 10-17), and the desktop GUI was run in a real
-session on 2026-09-26; the game-event integrations are implemented. On 2026-10-24 the whole
-automated sweep ran there again and `cargo xtask verify` passed (29 checks, 0 failed), and the
-app's UI was read out of a real window (§47–§54). What those runs
-*proved* and *refuted* — and, critically, the large amount of Windows code that has been
-written and type-checked but **never executed** — is recorded item by item in
-[`docs/verification-status.md`](docs/verification-status.md). **Read that file before
-trusting anything below.**
+**0.3.0-rc.1 is an unreleased test candidate.** On Windows, replayed has
+[recorded a 4K30 desktop clip](docs/verification-status.md#59-windows-cli-capture-2026-12-13)
+and played generated clips in WebView2. In [the latest hardware tests](docs/verification-status.md#60-offline-recording-and-editing-2026-12-14),
+an RTX 3090 encoded generated 4K60 frames without drops when idle. At 87–95% GPU
+use, the same test dropped about a third of the frames. Try 30 fps or a smaller
+frame size if the drop count climbs during play.
 
-The short version: on 4K Windows hardware the pipeline runs and produces correct clips.
-The 2026-09-23 session failed the frame-rate and CPU criteria (~24 fps against 30
-configured, 1183 of 1814 frames submitted dropped — 65% — and ~50.8% of a core); both are
-now met on the zero-copy path — 59.6 of 60 fps with no dropped frames at 3.1–4.0% of one
-core (§13, §15). That CPU figure is against a *still* screen: the cost is per frame the screen
-presents, so on 2026-10-24 the harness read 6.55% while the display offered 58.5 frames/s. The
-harness now judges the flat 5% target only on a quiet screen (15 offered frames/s or fewer) and
-reports a busy screen as *not performed* instead of failing it against a bound fitted to the busy
-runs (§48, §49, §56, issue #93). Everything after the 2026-09-24 session is itemised in the ledger, which
-records what has since been re-measured on Windows and what has not. The *capture path*
-targets Windows only; off Windows the pipeline runs a synthetic stub, so a green `cargo
-test` proves none of the eight acceptance criteria.
-
-**The local 0.3.0-rc.1 candidate is awaiting Windows validation.** The
-[production review](docs/production-review.md) covers the findings, fixes and release gates.
-The [verification ledger](docs/verification-status.md) separates earlier Windows runs from
-this candidate's Mac tests. Game events have only been exercised with fixtures and mock servers.
+[Five games have event integrations](docs/local-parity.md#which-games-can-supply-events).
+They have been tested with fixtures, mock servers and generated logs. Live matches
+still need verification. The [production review](docs/production-review.md)
+covers the remaining checks before release. The [verification ledger](docs/verification-status.md)
+keeps the measurements and earlier results. Off Windows, capture uses synthetic
+sources, so passing those tests alone cannot establish recording performance.
 
 **Before trying the new build**, back up the library and configuration. It upgrades the
 database to v8 and saves settings as v2. See [rollback guidance](docs/runbooks/release-checklist.md#rollback-of-a-test-library).
@@ -121,15 +113,10 @@ database to v8 and saves settings as v2. See [rollback guidance](docs/runbooks/r
 
 ## What replayed will not do
 
-Outplayed has features this project will not copy, and saying so is part of the design: a
-promise to add them later would be a promise to break one of the principles above.
-
-| Not planned | Why |
+| Outside the project's scope | What you can do locally |
 |---|---|
-| **Highlights that require a third-party event provider** | Games without an integrated local feed, including Valorant and Rainbow Six Siege, support process detection, full sessions and manual clips. |
-| **Cloud upload, sharing, accounts, a profile** | Principle 1: zero cloud, zero logins. A clip leaves the machine when the user copies it somewhere and not before. |
-| **An effects editor** — transitions, filters, keyframes, speed ramps | Principle 5: trims are lossless stream copies and an export that re-encodes is not one. An effects editor is, by definition, a re-encoder. |
-| **A webcam overlay** | It would mean compositing a second capture source into every frame: a second capture path, a second encoder input, and a CPU or GPU composite the zero-copy path exists to avoid. |
+| **Highlights that require a third-party event provider** | Use process detection and a full session. Add manual markers or match user-selected visual cues in the saved recording. |
+| **Cloud uploads, sharing, accounts and social profiles** | Keep files, edit projects and backups under your control. |
 | **Automatic CPU fallback during capture** | Live recording requires a working GPU encoder. The testing encoder stays behind a build feature. Converting a saved clip to another size or format is a separate, offline action. |
 
 ## Privacy
@@ -138,20 +125,23 @@ What this app records, and where it goes. Nothing in it phones home.
 
 **What is recorded**
 
-- **Your display or window** via Windows Graphics Capture and **game audio** via
-  WASAPI. With the default `[capture] game_audio = "app"`, the recorder targets the
-  watched game and its child processes. **Without a running game or supported process
-  loopback, this default can record the entire output device.** Choosing `"system"`
-  always captures the selected device. The separate application option below requires
-  process isolation. A replay buffer holds footage in RAM. Saving a full session also
-  writes video to disk.
+- **Your display or window** via Windows Graphics Capture. The replay buffer keeps
+  footage in memory. Full recordings also write video to disk.
+- **Game audio** via WASAPI. The default **Game only** targets a watched game and
+  its child processes. It needs Windows build 20348 or newer. An absent game means
+  silence and unsupported process isolation blocks startup. **All desktop sound**
+  includes calls, alerts and music on the chosen output. **Video only** disables audio.
+- **An optional camera overlay** requires a separate click during a recording.
+  It is an ordinary window on your chosen monitor. Display recordings can include
+  it. A recording targeting the game window alone excludes it.
 - **Your microphone, only if you turn it on.** It is off by default (`[mic] enabled`) and goes on
   its own audio track.
 - **One optional application**, including its child processes. Entering an executable in
   *Separate application audio* requires process isolation for both game and app. Absent
   processes leave silence on their track. Both tracks are audible in the default clip mix.
-- **Game events** while watching or recording. League, CS2, Dota 2 and optionally Rocket
-  League can mark a timeline and start or end a match. See the [game list](docs/USER-GUIDE.md#the-games-that-are-supported).
+- **Game events** while watching or recording. League, CS2, Dota 2, Rocket League and
+  World of Warcraft Retail can mark the timeline and signal match or boss encounter
+  boundaries. See the [game list](docs/USER-GUIDE.md#the-games-that-are-supported).
 - **A clip index** (a local SQLite database: clip and session paths, sizes, durations, favourite
   flags, the marker rows) and **a log file** of the app's own warnings and errors. The log
   holds file paths and error text, never the GSI token and never footage.
@@ -161,16 +151,20 @@ What this app records, and where it goes. Nothing in it phones home.
 for League the match **scoreboard** — every player's name, champion, team, kills, deaths,
 assists and an `is_local` flag. It is a record of the match, not a clip of it. The GSI token
 and the footage are never in either place. The Rocket League reader discards player
-names and match identifiers before publishing an event.
+names and match identifiers before publishing an event. The World of Warcraft reader
+emits only encounter markers and results. Neither the combat log nor its names are copied
+to the library.
 
-**Where it lives.** All of it is under one per-user folder (`%LOCALAPPDATA%\replayed`: the
+**Where it lives.** The app uses one per-user folder (`%LOCALAPPDATA%\replayed` for the
 config, the database, the logs, the thumbnails and, unless you chose another folder in
 Settings, the clips). Moving a clip to Recently deleted leaves the file in place, subject
 to the usual cleanup rules. Permanent deletion, session deletion and storage cleanup remove
-the files. Uninstalling leaves your clips in place.
+the files. Uninstalling leaves your clips in place. The WebView2 profile separately
+holds edit projects and visual cues. Local backups include footage, markers and
+Recently deleted items. They are unencrypted. Store them privately.
 
-**Local only.** There is no account, no sign-in, no telemetry, no crash reporting, no analytics
-and no upload. The network traffic the app creates is to your own machine: it polls
+**Local only.** Session summaries stay on this computer. There is no account, telemetry,
+crash reporting or upload. For game integrations the app polls
 `127.0.0.1:2999` for League events and, if enabled, listens on `127.0.0.1` for CS2 / Dota 2.
 The optional Rocket League reader checks the peer process on `127.0.0.1:49123` before reading.
 The listener binds loopback only and rejects any request without its generated token; a test
@@ -245,10 +239,15 @@ nothing to the disk at all**. (A full *session* recording does write segments to
 `[trigger − pre_seconds, trigger + post_seconds]` and hands it to `media` for a
 lossless `-c copy` container remux.
 
-**Lossless edits.** Trims, sequences and highlight reels copy video packets. A cut
+**Lossless edits.** Trims, default sequence edits and highlight reels copy video packets. A cut
 can start at the preceding keyframe. An MP4 player may hide lead-in still present
 in the file. Do not rely on these edits for redaction. Joins require compatible
 stream layouts, including matching audio roles and time bases.
+
+**Rendering a project.** Choose a landscape, portrait or square canvas to combine
+clips with different resolutions, frame rates or audio layouts. Replayed writes a
+new 30 fps H.264 video using each cut’s fit or crop setting and the default audio
+mix. The originals stay in the library. See [the editor guide](docs/USER-GUIDE.md#combining-clips-and-exporting-one).
 
 **Background operation (the desktop app).** `replayed.exe` is a tray application: the
 window is a review pane you open when you want it, and *closing* it hides it, because a
@@ -267,13 +266,14 @@ start_with_system` (default `false`) is the Windows Run-key entry; it starts the
 stops the recorder and finalises the segment in flight; installing an update asks first, because
 the updater's own exit bypasses that path.
 
-**Game events.** Three integrations use local connections while watching or recording.
+**Game events.** Four titles use local connections and one uses a local log.
 - *League of Legends* — poll `https://127.0.0.1:2999/liveclientdata/allgamedata`
   (its certificate is issued by a root the client pins) for kills/deaths/objectives. On by
   default (`[events] lol_poll_enabled`).
 - *CS2 / Dota 2* — a `127.0.0.1`-bound HTTP listener consuming Valve's Game State
   Integration POSTs via a user-installed config file.
 - *Rocket League* — an optional read-only Stats API connection to `127.0.0.1:49123`.
+- *World of Warcraft Retail* — an optional read-only combat log in your chosen Logs folder.
 - *Other games* — manual clips and full sessions work without a game-event feed.
 
 The one request that leaves the machine is the update check you ask for in *Settings →
@@ -290,7 +290,7 @@ Updates*, and it goes to this project's own GitHub release page — see the
 | GUI shell | **Tauri v2** | Uses the OS webview (WebView2) — no bundled Chromium, ~10 MB shell |
 | Frontend | **Vite + Svelte** | Small runtime, fine-grained reactivity fits a live timeline well |
 | Capture | **Windows Graphics Capture** (no fallback backend; off Windows a synthetic stub) | Supported on Win10 1903+, per-window capture, no hook injection |
-| Audio | **WASAPI** game or device audio, optional microphone and application tracks. Separate application audio disables desktop fallback | Game audio isn't a capture device; loopback needs no virtual audio driver |
+| Audio | **WASAPI** game or device audio, optional microphone and application tracks | Separate game and app capture require process loopback. Full output is an explicit choice. |
 | Encode | **NVENC / QuickSync / AMD AMF** in-process, through a Media Foundation hardware MFT; the bundled `ffmpeg` sidecar only *copies* the resulting stream | Hardware encoding on the GPU at near-zero CPU cost, and one code path for all three vendors. `encode.zero_copy` unset means the hardware path whenever the hardware is there; `false` hands the frames back to ffmpeg's encoder |
 | Video I/O | **Bundled `ffmpeg`/`ffprobe` sidecars** | Lossless `-c copy`, thumbnails, remux — no libav build in-tree |
 | Index | **SQLite (rusqlite, bundled)** | Single-file, zero-config, embedded; indexes matches/timestamps/tags |
@@ -357,9 +357,9 @@ caused bugs here. The architecture is described above; Phase 1 acceptance is in 
 
 ### Game event integrations (Phase 4)
 
-Three loopback integrations cover four games. The League poll and GSI listener are
-enabled by default in `[events]`. Set `gsi_port = 0` to turn off GSI. Rocket League
-requires an explicit game profile and the game's own opt-in.
+The League poll and GSI listener are enabled by default in `[events]`. Set
+`gsi_port = 0` to turn off GSI. Rocket League and World of Warcraft require
+explicit game profiles and setup in the respective games.
 
 - **League of Legends** — polls Riot's Live Client Data API
   (`https://127.0.0.1:2999/liveclientdata/allgamedata`) once a second while a game is
@@ -380,12 +380,16 @@ requires an explicit game profile and the game's own opt-in.
 
 - **Rocket League** uses the [Stats API](https://www.rocketleague.com/developer/stats-api).
   Add `RocketLeague.exe` by process name and follow the [setup guide](docs/USER-GUIDE.md#enabling-rocket-league-events).
-  Replayed verifies the local peer, reads match-wide goals, crossbar hits and match
-  boundaries, and sends no application data.
+  Replayed verifies the local peer and reads match-wide goals, assists, saves,
+  demolitions, crossbar hits and match boundaries. It sends no application data.
+
+- **World of Warcraft Retail** watches the [selected Logs folder](docs/USER-GUIDE.md#recording-world-of-warcraft-encounters)
+  while `Wow.exe` is running. Choose boss kills, failed attempts or both. Each matched
+  attempt can have its own Full match video. The reader never changes game settings.
 
 Selected highlights use the same lossless clip path as the hotkey. Per-event timings
-can override the default clip length. Full match and full session keep event markers and
-allow manual clips. None of these integrations has been verified against a live game.
+can override the default clip length. Full match and Full session support markers,
+manual clips and optional automatic clips. Live-game verification is still outstanding.
 
 ---
 
@@ -505,8 +509,8 @@ stays manual.
 > track surviving the concat and `h264_nvenc` chosen by `vendor = "auto"`, all for the first
 > time. Three test defects were found and fixed by doing it, and the fourth failure — the
 > audio timeline, not a test defect at all — was later explained and fixed (ledger §10.4).
-> What has *still* never run anywhere: the
-> either game integration against a real game, and any synthesised keypress. (The desktop GUI
+> The game integrations still need live verification. Testing uses no synthetic input.
+> (The desktop GUI
 > did run on the Windows test machine on 2026-09-26, and `cargo xtask verify` on 2026-10-15; on
 > 2026-10-24 `cargo xtask verify` passed there (29 checks, §47–§48), the UI was read out of a real
 > window (§54), hide-on-close and the hotkey install were observed (§51), and autostart wrote and

@@ -1,17 +1,20 @@
 //! Export presets and optional game, microphone and application mixing.
 //!
-//! Original copies the video packets. Changing the frame size or producing a GIF requires a
+//! Unedited Original copies the video packets. Video edits, resizing and GIF require a
 //! video encode. Each MP4 carries at most one audio track, even when the source has four.
 //!
 //! Every preset writes a **new file beside the clip** and leaves the original alone. Nothing is
-//! indexed: an export is an artefact meant to be uploaded, not another entry in the library, and
-//! indexing it would put a derived copy of the footage under the storage policy's cap.
+//! indexed. An exported copy stays outside the library storage cap.
 //!
 //! The size in a label is a target. A hard byte cap (`-fs`) truncates the file mid-frame.
 
-use crate::binaries::{run_with_timeout, FfmpegBinaries};
+mod video;
+pub use video::{Corner, ExportVideoEdits, Look, PictureInPicture};
+
+use crate::binaries::{run_with_stdin, run_with_timeout, FfmpegBinaries};
 use crate::edit::COPY_FLOOR;
-use crate::AudioLayout;
+use crate::probe::CLIP_INPUT;
+use crate::{AudioLayout, MediaInfo, StreamLayout};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -24,11 +27,11 @@ use std::time::Duration;
 /// agree on them and a UI cannot invent one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportPreset {
-    /// Keep every video packet and the original resolution.
+    /// Keep the recording resolution. Without video edits this copies the packets.
     Original,
-    /// Small enough to paste into a chat: 720p at a quality-based rate, h264 + AAC.
+    /// Compact 720p H.264 + AAC. The legacy wire name is preserved.
     Discord,
-    /// 9:16, cropped from the centre: what a phone-shaped feed shows. Horizontal clips lose
+    /// 9:16, cropped from the centre by default: what a phone-shaped feed shows. Horizontal clips lose
     /// their sides, which is the only honest way to fill a vertical frame without letterboxing.
     Vertical,
     /// An animated GIF, muted by definition (the format has no audio), at 15fps and 480px wide.
@@ -63,7 +66,7 @@ impl ExportPreset {
     pub fn label(self) -> &'static str {
         match self {
             ExportPreset::Original => "Original resolution",
-            ExportPreset::Discord => "Discord (720p, small)",
+            ExportPreset::Discord => "Compact MP4 (720p)",
             ExportPreset::Vertical => "Vertical 9:16 (1080x1920)",
             ExportPreset::Gif => "GIF (480px, 15fps)",
         }
@@ -119,7 +122,8 @@ impl ExportAudioMix {
 /// Query the actual MP4 track names. The UI can request this by clip id and the exporter
 /// always probes again before mapping any tracks.
 pub fn clip_audio_layout(bin: &FfmpegBinaries, src: &Path) -> Result<ClipAudioLayout> {
-    let streams = crate::stream_layout(bin, src)?;
+    let report = MediaInfo::probe_report(bin, src, &CLIP_INPUT)?;
+    let streams = StreamLayout::from_ffprobe_json(&report)?;
     Ok(
         match (streams.audio_count(), streams.labelled_audio_layout()) {
             (0, _) => ClipAudioLayout::None,
@@ -166,8 +170,49 @@ pub fn export_with_audio(
     duration_ms: u64,
     audio: Option<ExportAudioMix>,
 ) -> Result<()> {
+    export_with_edits(
+        bin,
+        src,
+        dst,
+        ExportOptions {
+            preset,
+            duration_ms,
+            audio,
+            video: ExportVideoEdits::default(),
+            overlay: None,
+        },
+    )
+}
+
+pub struct ExportOptions<'a> {
+    pub preset: ExportPreset,
+    pub duration_ms: u64,
+    pub audio: Option<ExportAudioMix>,
+    pub video: ExportVideoEdits,
+    /// Resolved from the library id by the desktop. Never accepted as an IPC path.
+    pub overlay: Option<&'a Path>,
+}
+
+pub fn export_with_edits(
+    bin: &FfmpegBinaries,
+    src: &Path,
+    dst: &Path,
+    options: ExportOptions<'_>,
+) -> Result<()> {
+    let ExportOptions {
+        preset,
+        duration_ms,
+        audio,
+        video,
+        overlay,
+    } = options;
+    video.validate()?;
     if let Some(levels) = audio {
         levels.validate(preset)?;
+    }
+    if overlay.is_some() != video.overlay.is_some() || overlay == Some(src) || overlay == Some(dst)
+    {
+        bail!("an inset needs a different, resolved video clip");
     }
     // The desktop reserves its name with create_new. Never overwrite an existing clip or
     // follow a link when called directly, including on an error path that removes a partial.
@@ -179,53 +224,111 @@ pub fn export_with_audio(
         bail!("an export needs a new destination file");
     }
     let describe = format!("the {} export of {}", preset.as_str(), src.display());
-    // The pinned LGPL Windows build has OpenH264 and no libx264. Keep x264 settings where
-    // it runs. This selection only affects resized exports.
-    let x264 = matches!(preset, ExportPreset::Discord | ExportPreset::Vertical)
-        && crate::smoke_test_encoder(bin, "libx264").is_ok();
+    let retime = preset != ExportPreset::Gif && video.speed != 100;
+    let mut options = CLIP_INPUT.to_vec();
+    if retime {
+        options.extend(["-show_entries", "chapter=start_time:chapter_tags=title"]);
+    }
+    let report = MediaInfo::probe_report(bin, src, &options)
+        .with_context(|| format!("{describe} could not read the source tracks"))?;
+    let streams = StreamLayout::from_ffprobe_json(&report)?;
+    let info = MediaInfo::from_ffprobe_json(&report)?;
+    // Base fades and chapters on the current media, even after a recovered clip
+    // replaced an incomplete recording in the index.
+    let duration_ms = if info.duration_ms > 0 {
+        info.duration_ms
+    } else {
+        duration_ms
+    };
+    let chapters = if retime {
+        video.retime_chapters(&report, duration_ms)?
+    } else {
+        None
+    };
+    let frame = info.video.context("this clip has no video")?;
+    let size = (frame.width, frame.height);
+    if size.0 == 0 || size.1 == 0 {
+        bail!("this clip has no usable frame size");
+    }
+
     let mut cmd = crate::sidecar_command(&bin.ffmpeg);
-    cmd.args(["-v", "error", "-y", "-i"])
-        .arg(src)
-        .args(["-map", "0:v:0"]);
+    cmd.args(["-v", "error", "-nostdin", "-y"])
+        .args(CLIP_INPUT)
+        .arg("-i")
+        .arg(src);
+    if let Some(path) = overlay {
+        cmd.args(CLIP_INPUT).arg("-i").arg(path);
+    }
+    // Never let FFmpeg borrow chapters from an inset when the main clip has none.
+    // Retime via an in-memory metadata input, leaving the library files untouched.
+    let chapter_input = if chapters.is_some() {
+        cmd.args([
+            "-f",
+            "ffmetadata",
+            "-protocol_whitelist",
+            "pipe",
+            "-i",
+            "pipe:0",
+        ]);
+        if overlay.is_some() {
+            "2"
+        } else {
+            "1"
+        }
+    } else {
+        "0"
+    };
+    cmd.args(["-map_chapters", chapter_input]);
+    let filters = video.video_filters(preset, duration_ms, Some(size));
+    if overlay.is_some() {
+        // Only the inset's video participates in the graph. Every audio map uses input 0.
+        cmd.arg("-filter_complex")
+            .arg(format!("{filters}[picture]"))
+            .args(["-map", "[picture]"]);
+    } else {
+        cmd.args(["-map", "0:v:0"]);
+        if !filters.is_empty() {
+            cmd.arg("-vf").arg(&filters);
+        }
+    }
     if preset != ExportPreset::Gif {
         if audio.is_some_and(ExportAudioMix::silent) {
             cmd.arg("-an");
         } else {
             // No track indices or layout supplied by the UI are trusted at export time.
-            let streams = crate::stream_layout(bin, src)
-                .with_context(|| format!("{describe} could not read the source's audio tracks"))?;
             map_export_audio(
                 &mut cmd,
                 preset,
                 streams.labelled_audio_layout(),
                 streams.audio_count(),
                 audio,
+                video.audio_filters(duration_ms),
             )?;
         }
     }
-    cmd.args(preset_arguments(preset, x264)).arg(dst);
+    // The pinned LGPL Windows build has OpenH264 and no libx264.
+    let x264 = !filters.is_empty()
+        && preset != ExportPreset::Gif
+        && crate::smoke_test_encoder(bin, "libx264").is_ok();
+    cmd.args(codec_arguments(preset, x264, !filters.is_empty()))
+        .arg(dst);
     // A timeout returns through here too: the kill leaves a truncated file at `dst`, which is
     // removed like the one a failed exit leaves.
-    let out = run_with_timeout(cmd, export_budget(duration_ms)).map_err(|e| {
-        crate::edit::remove_partial(dst);
-        e.context(format!("running {describe}"))
-    })?;
-    if !out.status.success() {
-        // A partial export is not a file to hand anyone; removing it keeps a failed attempt from
-        // looking like a result.
-        crate::edit::remove_partial(dst);
-        bail!(
-            "{describe} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    if !dst
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_file() && m.len() > 0)
-    {
-        bail!("{describe} produced no usable output at {}", dst.display());
-    }
-    Ok(())
+    let budget = export_budget(duration_ms.max(video.output_ms(duration_ms)));
+    crate::edit::with_output(dst, || {
+        let out = match chapters {
+            Some(bytes) => run_with_stdin(cmd, bytes, budget),
+            None => run_with_timeout(cmd, budget),
+        }
+        .with_context(|| format!("running {describe}"))?;
+        if !out.status.success() {
+            bail!(
+                "{describe} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(())
+    })
 }
 
 /// Map at most one audio stream. Exclude a muted track entirely so it can never be
@@ -236,6 +339,7 @@ fn map_export_audio(
     layout: Option<AudioLayout>,
     count: usize,
     requested: Option<ExportAudioMix>,
+    mut effects: Vec<String>,
 ) -> Result<()> {
     if count == 0 {
         if requested.is_some() {
@@ -288,7 +392,10 @@ fn map_export_audio(
     if let [(index, gain)] = tracks.as_slice() {
         cmd.arg("-map").arg(format!("0:a:{index}"));
         if *gain != 100 {
-            cmd.arg("-af").arg(format!("volume={gain}/100"));
+            effects.insert(0, format!("volume={gain}/100"));
+        }
+        if !effects.is_empty() {
+            cmd.arg("-af").arg(effects.join(","));
         } else if preset == ExportPreset::Original {
             cmd.args(["-c:a", "copy"]);
             return Ok(());
@@ -300,10 +407,15 @@ fn map_export_audio(
             filter.push_str(&format!("[0:a:{index}]volume={gain}/100[a{index}];"));
             inputs.push_str(&format!("[a{index}]"));
         }
-        filter.push_str(&format!(
-            "{inputs}amix=inputs={}:duration=longest:normalize=0[mix]",
-            tracks.len()
-        ));
+        effects.insert(
+            0,
+            format!(
+                "{inputs}amix=inputs={}:duration=longest:normalize=0",
+                tracks.len()
+            ),
+        );
+        filter.push_str(&effects.join(","));
+        filter.push_str("[mix]");
         cmd.arg("-filter_complex")
             .arg(filter)
             .args(["-map", "[mix]"]);
@@ -314,49 +426,44 @@ fn map_export_audio(
     Ok(())
 }
 
-fn preset_arguments(preset: ExportPreset, x264: bool) -> Vec<&'static str> {
-    const GIF_FILTER: &str =
-        "fps=15,scale=480:-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse";
-    let (filter, quality, bitrate, audio_bitrate) = match preset {
-        ExportPreset::Original => return vec!["-c:v", "copy", "-movflags", "+faststart"],
-        ExportPreset::Discord => (
-            "scale='min(iw,1280)':'min(ih,720)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos",
-            "26", "3M", "96k",
-        ),
-        ExportPreset::Vertical => (
-            "crop='trunc(min(iw,ih*9/16)/2)*2':'trunc(min(ih,iw*16/9)/2)*2',scale=1080:1920:flags=lanczos,setsar=1",
-            "23",
-            "6M",
-            "128k",
-        ),
-        ExportPreset::Gif => return vec!["-vf", GIF_FILTER, "-an", "-loop", "0"],
+fn codec_arguments(preset: ExportPreset, x264: bool, encode: bool) -> Vec<&'static str> {
+    let (quality, bitrate, audio_bitrate) = match preset {
+        ExportPreset::Original if !encode => {
+            return vec!["-c:v", "copy", "-movflags", "+faststart"]
+        }
+        ExportPreset::Original => ("18", "20M", None),
+        ExportPreset::Discord => ("26", "3M", Some("96k")),
+        ExportPreset::Vertical => ("23", "6M", Some("128k")),
+        ExportPreset::Gif => return vec!["-an", "-loop", "0"],
     };
-    let mut args = vec!["-vf", filter, "-c:v"];
+    let mut args = vec!["-c:v"];
     if x264 {
         args.extend(["libx264", "-preset", "medium", "-crf", quality]);
     } else {
         // OpenH264 uses a target bitrate and does not accept x264's preset and CRF.
         args.extend(["libopenh264", "-b:v", bitrate]);
     }
-    args.extend([
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        "-b:a",
-        audio_bitrate,
-        "-movflags",
-        "+faststart",
-    ]);
+    args.extend(["-pix_fmt", "yuv420p"]);
+    if let Some(rate) = audio_bitrate {
+        args.extend(["-c:a", "aac", "-b:a", rate]);
+    }
+    args.extend(["-movflags", "+faststart"]);
     args
 }
 
 /// The standard preset flags on a host with libx264, excluding source-specific track maps.
 pub fn export_arguments(preset: ExportPreset) -> Vec<String> {
-    preset_arguments(preset, true)
-        .into_iter()
-        .map(str::to_string)
-        .collect()
+    let filters = ExportVideoEdits::default().video_filters(preset, 0, None);
+    let mut args = Vec::new();
+    if !filters.is_empty() {
+        args.extend(["-vf".to_owned(), filters]);
+    }
+    args.extend(
+        codec_arguments(preset, true, preset != ExportPreset::Original)
+            .into_iter()
+            .map(str::to_string),
+    );
+    args
 }
 
 #[cfg(test)]
@@ -409,7 +516,7 @@ mod tests {
                 "{:?} does not name an encoder",
                 preset
             );
-            let lgpl = preset_arguments(preset, false).join(" ");
+            let lgpl = codec_arguments(preset, false, true).join(" ");
             assert!(lgpl.contains("-c:v libopenh264 -b:v"), "{lgpl}");
             assert!(
                 !lgpl.contains("-crf") && !lgpl.contains("-preset"),
@@ -417,8 +524,8 @@ mod tests {
             );
         }
         let gif = export_arguments(ExportPreset::Gif).join(" ");
-        assert!(gif.contains("palettegen"), "{gif}");
-        assert!(gif.contains("paletteuse"), "{gif}");
+        assert!(gif.contains("palettegen=stats_mode=single"), "{gif}");
+        assert!(gif.contains("paletteuse=new=1"), "{gif}");
         // A GIF cannot carry audio, so it must drop it rather than fail on a missing codec.
         assert!(gif.contains("-an"), "{gif}");
     }

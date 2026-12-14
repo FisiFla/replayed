@@ -169,7 +169,7 @@ const VIDEO_QUEUE_FRAMES: usize = 4;
 /// is what keeps ffmpeg reading `pipe:0` while its stdout is not being drained. Without it, a
 /// reader that stalls — the replay buffer's ring assembling a clip under its lock, or a segment
 /// being finalised — makes ffmpeg stop reading the video pipe, the writer's four-frame queue
-/// fills, and the hardware encoder's two-deep feed is starved: measured at 4K60, a 2 s stall in
+/// fills, and the hardware encoder's input queue fills: measured at 4K60, a 2 s stall in
 /// the reader of ffmpeg's stdout dropped 375 of 602 frames.
 ///
 /// Only the encoded path gets this. A raw 4K BGRA frame is 33 MB, and 240 of them would be
@@ -208,6 +208,9 @@ pub struct VideoChunk {
     pub bytes: Vec<u8>,
     /// When the frame was captured, on the pipeline's clock.
     pub captured_at: Option<Duration>,
+    /// This packet had to wait for space in the writer queue. A writer that
+    /// starts late can otherwise mistake a full queue for normal latency.
+    pub writer_was_full: bool,
 }
 
 /// Seconds per scratch segment, which is also the forced-keyframe interval and so what makes a
@@ -1051,10 +1054,11 @@ impl FfmpegEncoder {
             .stdin
             .take()
             .context("child stdin unavailable")?;
+        let fps = cfg.fps;
         encoder.video_writer = Some(
             std::thread::Builder::new()
                 .name("ffmpeg-video-in".into())
-                .spawn(move || pump_video(video_rx, video_in))
+                .spawn(move || pump_video(video_rx, video_in, fps))
                 .context("spawning video writer thread")?,
         );
         if let Some(listener) = game_audio_input {
@@ -1113,14 +1117,17 @@ fn pump<W: Write>(rx: &mpsc::Receiver<AudioChunk>, mut sink: W) -> std::io::Resu
 ///
 /// The audio is not paced: its timeline is the exact 48kHz sample count, and a socket's arrival
 /// times would only add jitter to it.
-fn pump_video<W: Write>(rx: mpsc::Receiver<VideoChunk>, mut sink: W) -> std::io::Result<()> {
-    let mut schedule = FrameSchedule::default();
+fn pump_video<W: Write>(
+    rx: mpsc::Receiver<VideoChunk>,
+    mut sink: W,
+    fps: u32,
+) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let _scheduling = replayed_capture::platform::enter_capture_task();
+    let mut schedule = FrameSchedule::for_fps(fps);
     for chunk in rx {
         if let Some(captured_at) = chunk.captured_at {
-            let wait = schedule.wait_for(captured_at, Instant::now());
-            if !wait.is_zero() {
-                crate::timeline::wait_until(Instant::now() + wait);
-            }
+            schedule.pace(captured_at, chunk.writer_was_full);
         }
         sink.write_all(&chunk.bytes)?;
     }
@@ -1212,6 +1219,7 @@ impl Encoder for FfmpegEncoder {
         let chunk = VideoChunk {
             bytes: frame.data,
             captured_at: Some(frame.pts),
+            writer_was_full: false,
         };
         let queued = match self.video_tx.as_ref() {
             Some(tx) => enqueue_or_drop(tx, chunk, &self.dropped_video, "video"),
@@ -1259,10 +1267,8 @@ impl Encoder for FfmpegEncoder {
             let dropped = mft.dropped();
             if dropped > 0 {
                 tracing::warn!(
-                    "{dropped} frames never reached the hardware encoder: its queue is two deep \
-                     because capture's handover ring is three, so a frame is lost when the encoder \
-                     falls behind the rate capture feeds it — or when the writer holds it up, \
-                     which the video queue warning above names"
+                    "{dropped} frames never reached the hardware encoder. Its input queue holds \
+                     one capture ring. Check encoder load and video queue warnings."
                 );
             }
             mft.failure()
@@ -1843,13 +1849,14 @@ mod tests {
         let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = Arc::clone(&writes);
         let writer = std::thread::spawn(move || {
-            pump_video(rx, StampedSink(sink)).expect("the writer finishes");
+            pump_video(rx, StampedSink(sink), 60).expect("the writer finishes");
         });
 
         // The whole burst, handed over at once: every frame carries the time it was captured at.
         for frame in 0..FRAMES {
             tx.send(VideoChunk {
                 bytes: vec![0u8; 16],
+                writer_was_full: false,
                 captured_at: Some(Duration::from_micros(frame * INTERVAL.as_micros() as u64)),
             })
             .expect("the queue takes the frame");

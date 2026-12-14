@@ -15,6 +15,82 @@ use crate::target::CaptureTarget;
 use crate::{AudioBackend, AudioFormat, CaptureBackend, GameAudioSource, GameFinder};
 use anyhow::Result;
 
+/// Register only the current media worker with Windows' standard Capture
+/// scheduling class. MMCSS controls the CPU budget. Nothing is changed on
+/// other threads, in the registry or in the machine's power settings.
+#[cfg(windows)]
+#[must_use]
+pub fn enter_capture_task() -> Option<impl Drop> {
+    use std::{marker::PhantomData, rc::Rc};
+    use windows::core::w;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Threading::{
+        AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
+    };
+
+    // MMCSS requires the original thread to give its registration back.
+    struct Registration(HANDLE, PhantomData<Rc<()>>);
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            // SAFETY: constructed from a successful registration on this thread
+            // and never moved across threads. This handle is released by AVRT.
+            if let Err(error) = unsafe { AvRevertMmThreadCharacteristics(self.0) } {
+                tracing::warn!(%error, "could not leave the Capture scheduling class");
+            }
+        }
+    }
+
+    let mut index = 0;
+    // SAFETY: Capture is a static, null-terminated system task name and the
+    // initial task index is zero. Only this worker's scheduling is affected.
+    match unsafe { AvSetMmThreadCharacteristicsW(w!("Capture"), &mut index) } {
+        Ok(handle) => Some(Registration(handle, PhantomData)),
+        Err(error) => {
+            tracing::warn!(%error, "MMCSS unavailable on this worker, using ordinary scheduling");
+            None
+        }
+    }
+}
+
+/// At the default Windows timer granularity a 1 ms sleep can consume almost
+/// a whole 60 fps slot. Use a thread-private timer, leaving the last fraction
+/// of a millisecond to the deadline loop. Never change system timer resolution.
+#[cfg(windows)]
+pub fn wait_for_frame_slot(remaining: std::time::Duration) -> bool {
+    use std::time::Duration;
+    use windows::core::Owned;
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{
+        CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, SYNCHRONIZATION_SYNCHRONIZE, TIMER_MODIFY_STATE,
+    };
+
+    thread_local! {
+        static TIMER: Option<Owned<HANDLE>> = {
+            // SAFETY: private auto-reset timer, unnamed, with default security.
+            unsafe {
+                CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    (TIMER_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE).0)
+                    .ok().map(|timer| Owned::new(timer))
+            }
+        };
+    }
+    TIMER.with(|timer| {
+        let Some(timer) = timer else { return false };
+        let nap = remaining
+            .saturating_sub(Duration::from_micros(300))
+            .min(Duration::from_millis(100));
+        // Negative due times are relative, in 100 ns units. The 100 ms limit bounds the cast.
+        let relative = -((nap.as_nanos() / 100) as i64);
+        // SAFETY: the handle lives through both calls. No completion procedure,
+        // recurring timer, or system wake request. The wait itself is bounded.
+        unsafe {
+            SetWaitableTimer(**timer, &relative, 0, None, None, false).is_ok()
+                && WaitForSingleObject(**timer, 150) == WAIT_OBJECT_0
+        }
+    })
+}
+
 /// The video backend for this platform.
 ///
 /// `stub` describes the synthetic source used off Windows. On Windows the real backend reports
@@ -68,8 +144,9 @@ pub fn default_audio_backend(format: AudioFormat) -> Result<Box<dyn AudioBackend
 }
 
 /// The game-audio backend: like [`default_audio_backend`], but under [`GameAudioSource::App`] it
-/// captures only the process `find_game` reports, where Windows supports that. `output_device` is the
-/// output endpoint id whole-output capture listens to (empty: the Windows default).
+/// captures only the process tree `find_game` reports, waiting in silence when absent. Windows
+/// hosts without process loopback refuse that mode. Only [`GameAudioSource::System`] uses
+/// `output_device` (empty means the Windows default).
 pub fn game_audio_backend(
     format: AudioFormat,
     source: GameAudioSource,
@@ -101,12 +178,12 @@ pub fn game_audio_backend(
 
 /// Capture only the selected process tree, as stereo 48 kHz s16le.
 ///
-/// Unlike [`game_audio_backend`], this never falls back to the speakers. Gaps while the
-/// process is absent or unavailable are timed silence. Unsupported hosts fail up front.
+/// Uses the same isolated input as the game track. Gaps while the process is absent
+/// or unavailable are timed silence. Unsupported hosts fail up front.
 pub fn isolated_audio_backend(find: GameFinder) -> Result<Box<dyn AudioBackend>> {
     #[cfg(windows)]
     {
-        Ok(Box::new(crate::wasapi::WasapiLoopback::isolated(find)?))
+        game_audio_backend(AudioFormat::default(), GameAudioSource::App, find, "")
     }
     #[cfg(not(windows))]
     {
@@ -132,9 +209,9 @@ fn isolated_capture_has_no_synthetic_fallback() {
 /// `false`: COM is usable there and we must not uninitialise it.
 ///
 /// Also makes sure the process's multithreaded apartment is never torn down by the last
-/// `CoUninitialize` of those references; see [`keep_mta_alive`] for why that matters.
+/// `CoUninitialize` of those references. Capture and encoding both use asynchronous COM workers.
 #[cfg(windows)]
-pub(crate) fn init_com() -> Result<bool> {
+pub fn init_com() -> Result<bool> {
     use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 

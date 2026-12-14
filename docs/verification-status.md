@@ -1,6 +1,7 @@
 # Verification status
 
-For the current candidate, see the [production review](production-review.md) and §§57–58.
+For the current candidate, see the [production review](production-review.md) and
+[§60](#60-offline-recording-and-editing-2026-12-14).
 The earlier Windows results refer to the builds tested at the time.
 
 **This document is a ledger of what has actually been proven about replayed, and how.**
@@ -4374,3 +4375,105 @@ saved clips and logs. The process-only clip still failed the audio level check.
 There was no reference sound to establish what the process played. Test process
 isolation with known audio before release. This check covers the CLI only.
 The [release checklist](runbooks/release-checklist.md) still applies.
+
+## 60. Offline recording and editing (2026-12-14)
+
+This pass starts at [249e120](https://github.com/FisiFla/replayed/commit/249e120958e4c7768ec50555c9944fd82a3bacaf).
+Tests used temporary libraries and generated media unless a row explicitly says otherwise.
+No keyboard or mouse input was simulated. The new Windows checks did not record
+the desktop, camera or microphone. See [§59](#59-windows-cli-capture-2026-12-13)
+for the previous CLI display recordings.
+
+### Integrated checks
+
+| Check | Result and coverage |
+|---|---|
+| Rust on macOS, Apple silicon | 1,192 workspace tests and 462 desktop tests passed. The one ignored archive test ran separately, downloaded the Windows pair and verified the reviewed pin. |
+| Rust on Windows 11 | 1,188 workspace tests passed over SSH, plus 449 desktop tests. Four live capture tests and the network archive test were ignored. The two generated CLI cases also passed in the interactive session. The real-source CLI case stayed off. |
+| Frontend | Svelte type checking, 583 tests and the production build passed. A clean Node 22 install produced the same seven production files, byte for byte, as Node 26. Chromium ran 341 checks across 39 screenshots, including the 940 × 600 minimum window. The screenshots use generated media and simulated IPC. |
+| Synthetic CLI on macOS | A 30-second software-encoder run passed 17 checks. Thirteen hardware or host-specific checks were unavailable. The 8-second clip measured 61 ms A/V drift against a 100 ms limit. The regular release CLI was rebuilt without test features. |
+| macOS test bundle | Built a 0.3.0-rc.1 arm64 app with updater signing disabled. All ten files matched the update archive. The Mac media tools matched the build inputs and both Windows tools matched the pinned archive. This is a packaging check only. |
+| Windows installer | Unpacked the unsigned 372.06 MiB NSIS installer. Its app matched the release binary, with no forbidden imports among 493 entries. Both media tools matched the pinned archive. Windows verified the embedded WebView2 installer’s Microsoft signature. The package was never installed. |
+| Windows media tests repeated with the packaged tools | All 138 passed. Eight export, five montage and six import cases used the extracted tools. Another 119 clip, session, staging and reconnect cases ran with byte-identical copies available in the checkout and the extracted tools first on the path. |
+| Tooling | Formatting and strict Clippy for the desktop and workspace passed, including production and test encoder configurations. The vendored Tao dependency still emitted warnings on macOS. API guards, actionlint, version checks, 49 Python tests, both cargo-deny checks and both npm audits passed. The existing test-only RSA exception is unchanged. |
+
+An initial Windows run over SSH could not register shortcuts. Running the two
+generated CLI tests in the logged-in session fixed the test environment.
+They register a shortcut and trigger internally. They do not prove that the
+physical keys work. A separate game detection test originally assumed no
+watched game was running. It now uses the test process and distinct fake names.
+
+### Process audio and desktop playback
+
+On Windows, `crates/capture/examples/process_audio.rs` played quiet 500 Hz and
+1,300 Hz tones from separate child processes and measured only those processes.
+Both were audible for 1,990 ms together. The intended signal exceeded the other
+one by approximately 58.7–59.8 dB across channels, above the 30 dB requirement.
+This verifies isolation for known test sounds. It cannot establish whether the
+game produced sound in the quiet recording in §59.
+
+The separate `review_smoke` example opened the production UI in WebView2 with a
+private profile. It loaded a generated clip, rendered a thumbnail and decoded a
+320 × 180 H.264 frame with the expected colour after a seek. An initial missing
+Windows manifest prevented startup. After the manifest was linked, an open
+WebView2 file prevented cleanup. A parent process now finishes cleanup after
+the worker exits. The smoke check passed and removed the profile. WebView2
+logged a window class unregister warning (1412) at shutdown.
+
+### Frame rate and GPU pressure
+
+The Windows hardware check used an NVIDIA RTX 3090 and generated 3840 × 2160
+textures. It exercises the hardware encoder, segment output and reader recovery.
+The screen contents and live game capture path are outside this test.
+
+- Concurrent encoder enumeration initially crashed inside the Intel media
+  component. Only discovery and activation are serialized. Ten repeated
+  six-thread runs of the 20-test encoder suite passed after the change.
+- A two-second reader stall could keep dropping frames after reading resumed.
+  The schedule now accounts for a full writer queue. A texture stays leased
+  until both the queue and the media buffer release it. Three base slots may
+  grow to 16 temporarily. Extra pixel storage is limited to 416 MiB and one
+  sixteenth of the remaining reported GPU memory budget.
+- With GPU headroom, seven sets of four checks passed. Across 14,299 measured
+  frames after warm-up, no frame was lost and the maximum submission delay was
+  0.95 ms. Each set included a blank source, painted frames, a segment boundary
+  and a two-second reader stall.
+- **Under heavy GPU load the same 4K60 target failed.** At 87–95% GPU use,
+  the blank feed lost 155 of 481 measured frames and the painted feed lost
+  143 of 481. The segment and stall cases passed. All four passed again when
+  idle. Replayed now counts unavailable GPU surfaces as drops separately from
+  intentional pacing skips. Lower the frame rate or output size when drops rise.
+  Passing on an idle GPU is insufficient evidence for a game saturating it.
+
+### Media and library safety
+
+The Windows tools dropped the first AAC packet when seeking to exactly zero
+before opening a file. A generated tone at the start of a render reproduced
+the loss. Omitting that seek preserved the opening and closing sounds.
+Separate cut decoders prevent muted audio bleeding across a join. Tests also
+cover a one-millisecond last cut, unequal video sizes, multi-track volume,
+cancelled renders and modified source files.
+
+An earlier Mac session extraction returned empty probe output once. A test
+reproduced a timed-out pipe returning an empty success. The reader now reports
+that condition as a failure. The original intermittent symptom has no confirmed
+root cause. An earlier Windows A/V test also once measured 154 ms against a
+150 ms limit and passed unchanged on retry. The `av_origin` tests passed 12
+consecutive runs on each host in this pass (24 Windows and 36 macOS cases,
+including a delayed launch on macOS). These runs do not establish the cause of
+the earlier failure. The limit is unchanged.
+
+Local backup, restore, reconnect and settings tests cover integrity, invalid
+inputs, changed files, collisions and cancellation. The recording backup smoke
+test copied 5,015,326 bytes and decoded the restored media. Reconnection checks
+a selected copy against recorded metadata. No original digest exists to prove
+a file's identity. Retention and user actions check row versions, and the live
+session label now requires both a matching ID and start time.
+
+### Remaining release checks
+
+The five event integrations used fixtures, local test servers or generated logs.
+Physical hotkeys, real microphone and camera behaviour, live game events, capture
+under game load, multi-display placement, permission prompts, a 72-hour soak,
+install, upgrade, uninstall and signed update delivery remain on the
+[Windows checklist](runbooks/release-checklist.md). No release tag was created.

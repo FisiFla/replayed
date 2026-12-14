@@ -13,39 +13,60 @@
   }
 
   let { game, busy, onChange, onRemove }: Props = $props();
-  const kinds = $derived(highlightKinds(game));
+  const available = $derived(highlightKinds(game));
   const league = $derived(basename(game.exe.trim()).toLowerCase() === 'league of legends.exe');
+  const warcraft = $derived(basename(game.exe.trim()).toLowerCase() === 'wow.exe');
   const rocket = $derived(basename(game.exe.trim()).toLowerCase() === 'rocketleague.exe');
   const mode = $derived(game.capture?.mode ?? 'default');
   const rules = $derived(game.capture?.events ?? []);
-  const hasMatches = $derived(kinds.length > 0 && (!league || game.signal === 'live_client_api'));
+  const hasMatches = $derived(available.length > 0 && (!league || game.signal === 'live_client_api'));
+  // Match end stops capture immediately, so it remains a timeline marker.
+  const kinds = $derived(mode === 'full_match' ? available.filter((kind) => kind !== 'game_end') : available);
+  const optional = $derived((mode === 'full_match' || mode === 'full_session') && kinds.length > 0);
 
   function defaultRule(kind: string): HighlightRule {
     return { kind, pre_seconds: 30, post_seconds: 5 };
   }
 
-  // A mode change is a draft until Apply. Preserve custom timings through a detour.
-  let previousRules: HighlightRule[] | undefined;
+  function initialRules() {
+    return available.slice(0, rocket || warcraft ? 1 : 3).map(defaultRule);
+  }
+
+  // Remember each mode's own draft. Switching to a full recording must never
+  // enable automatic clips just because Highlights was previously selected.
+  const drafts: Partial<Record<CaptureProfile['mode'], HighlightRule[]>> = {};
+  let paused: HighlightRule[] | undefined;
+  let choosing = $state(false);
   function changeMode(value: string) {
-    if (mode === 'highlights') previousRules = rules;
+    if (game.capture) drafts[game.capture.mode] = rules;
+    paused = undefined;
+    choosing = false;
     const next = { ...game };
     if (value === 'default') {
       delete next.capture;
     } else {
-      next.capture = {
-        mode: value as CaptureProfile['mode'],
-        events: value === 'highlights' ? previousRules ?? kinds.slice(0, rocket ? 1 : 3).map(defaultRule) : [],
-      };
+      const target = value as CaptureProfile['mode'];
+      const events = drafts[target] ?? (target === 'highlights' ? initialRules() : []);
+      next.capture = { mode: target, events };
     }
     onChange(next);
   }
 
   function update(events: HighlightRule[]) {
-    onChange({ ...game, capture: { mode: 'highlights', events } });
+    if (game.capture) onChange({ ...game, capture: { ...game.capture, events } });
+  }
+
+  function automatic(checked: boolean) {
+    choosing = false;
+    if (!checked) paused = rules;
+    update(checked ? paused ?? initialRules() : []);
   }
 
   function toggle(kind: string, checked: boolean) {
-    update(checked ? [...rules, defaultRule(kind)] : rules.filter((r) => r.kind !== kind));
+    const next = checked ? [...rules, defaultRule(kind)] : rules.filter((r) => r.kind !== kind);
+    // Keep the choices visible when switching the last selected event.
+    choosing = next.length === 0;
+    update(next);
   }
 
   function setTime(kind: string, key: 'pre_seconds' | 'post_seconds', seconds: number) {
@@ -89,12 +110,53 @@
   </p>
 {/if}
 
-{#if mode === 'highlights'}
+{#if warcraft && (mode === 'highlights' || mode === 'full_match' || mode === 'full_session')}
+  <p class="muted">
+    For boss events, choose the Retail Logs folder under Game integrations and enable combat logging in game.
+    {#if mode === 'full_match'}Each logged boss attempt counts as a match.{/if}
+  </p>
+{/if}
+
+{#if mode === 'manual'}
+  <p class="muted">Buffers while the game is detected. Save clips with the hotkey or Save clip. Game events and full video stay off.</p>
+{:else if mode === 'full_match'}
+  <p class="muted">
+    {#if league}
+      The Live Client API starts and stops recording for each detected match.
+    {:else}
+      {#if !rocket && !warcraft}Requires the game integration below.{/if}
+      Recording waits for a match start and stops at match end or game exit.
+    {/if}
+    Use the hotkey to save individual clips.
+  </p>
+{:else if mode === 'full_session'}
+  <p class="muted">
+    Saves one video while the game is detected, plus hotkey clips and available markers.
+    {#if game.signal === 'live_client_api'}League is detected only during a match.{/if}
+  </p>
+{/if}
+
+{#if optional}
+  <label class="automatic">
+    <input type="checkbox" checked={rules.length > 0} disabled={busy}
+      aria-label={'Save automatic clips for ' + game.name}
+      onchange={(event) => automatic(event.currentTarget.checked)} />
+    Save automatic clips
+  </label>
+{/if}
+
+{#if mode === 'highlights' || (optional && (rules.length > 0 || choosing))}
   <details open>
     <summary>Highlight events · {rules.length} of {kinds.length} selected</summary>
     <p class="muted">
-      Selected events save clips. Other events stay on the timeline.
-      {#if league}League supplies events during a match.{:else if !rocket}Install the game integration below to receive events.{/if}
+      {#if optional && rules.length === 0}
+        Choose an event to turn automatic clips back on.
+      {:else}
+        Selected events save clips. Other events stay on the timeline.
+      {/if}
+      {#if mode === 'full_session'}While the game is detected, recording continues even if no events arrive.{/if}
+      {#if mode === 'full_match'}The recording ends with the match, which can shorten the last clip.{/if}
+      {#if league}League supplies events during a match.{:else if !rocket && !warcraft && mode !== 'full_match'}Install the game integration below to receive events.{/if}
     </p>
     <div class="times muted" aria-hidden="true">
       <span>Event</span><span>Before (s)</span><span>After (s)</span>
@@ -122,23 +184,6 @@
       </div>
     {/each}
   </details>
-{:else if mode === 'manual'}
-  <p class="muted">Buffers while the game is detected. Save clips with the hotkey or Save clip. Game events and full video stay off.</p>
-{:else if mode === 'full_match'}
-  <p class="muted">
-    {#if league}
-      The Live Client API starts and stops recording for each detected match.
-    {:else}
-      {#if !rocket}Requires the game integration below.{/if}
-      Recording waits for a match start and stops at match end or game exit.
-    {/if}
-    Use the hotkey to save individual clips.
-  </p>
-{:else if mode === 'full_session'}
-  <p class="muted">
-    Saves one video while the game is detected, plus hotkey clips and available markers.
-    {#if game.signal === 'live_client_api'}League is detected only during a match.{/if}
-  </p>
 {/if}
 
 <style>
@@ -164,6 +209,11 @@
   details {
     margin-top: var(--s-2);
     font: var(--t-small);
+  }
+  .automatic {
+    margin-top: var(--s-2);
+    font: var(--t-small);
+    width: fit-content;
   }
   summary {
     cursor: pointer;

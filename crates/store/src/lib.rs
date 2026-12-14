@@ -9,11 +9,13 @@
 // The test bodies use `unwrap()` throughout; production code does not.
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
+pub mod archive;
 pub mod cleanup;
 pub mod matches;
 mod organization;
 pub mod prune;
 pub mod retention;
+pub mod review;
 pub mod roots;
 
 pub use organization::{ClipOrganization, MAX_COLLECTION_BATCH, MAX_COLLECTION_NAME_CHARS};
@@ -670,6 +672,23 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Commit a local import together with its provenance. A metadata error
+    /// rolls back the row before the caller removes its newly created file.
+    pub fn insert_imported_clip(&self, clip: &NewClip, title: &str) -> Result<Clip> {
+        let tx = self.immediate_tx()?;
+        let id = self.insert_clip(clip)?;
+        self.set_clip_title(id, title)?;
+        tx.execute(
+            "INSERT INTO clip_tags (clip_id, tag) VALUES (?1, 'imported')",
+            [id],
+        )?;
+        let result = self
+            .get_clip(id)?
+            .context("The imported row disappeared.")?;
+        tx.commit()?;
+        Ok(result)
+    }
+
     /// Index a screenshot: a still image in the clips directory, with no duration and no timeline.
     ///
     /// `codec` is `"png"` rather than a guess: the column is what a reader shows beside a clip, and
@@ -731,10 +750,29 @@ impl Store {
     /// Set (or, with an empty/blank `title`, clear) a clip's display title. Returns whether the clip
     /// exists. The file is never touched (see [`V5_CLIP_COLUMNS`]).
     pub fn set_clip_title(&self, id: i64, title: &str) -> Result<bool> {
+        self.set_clip_title_inner(id, None, title)
+    }
+
+    /// Reject a stale editor if this row ID has been reused.
+    pub fn set_clip_title_if_current(
+        &self,
+        id: i64,
+        created_at_ms: i64,
+        title: &str,
+    ) -> Result<bool> {
+        self.set_clip_title_inner(id, Some(created_at_ms), title)
+    }
+
+    fn set_clip_title_inner(
+        &self,
+        id: i64,
+        created_at_ms: Option<i64>,
+        title: &str,
+    ) -> Result<bool> {
         let title = normalize_title(title)?;
         let updated = self.conn.execute(
-            "UPDATE clips SET title = ?2 WHERE id = ?1",
-            params![id, title],
+            "UPDATE clips SET title = ?2 WHERE id = ?1 AND (?3 IS NULL OR created_at = ?3)",
+            params![id, title, created_at_ms],
         )?;
         Ok(updated > 0)
     }
@@ -753,6 +791,25 @@ impl Store {
     /// invalid tag or more than [`MAX_TAGS_PER_CLIP`] is an error and leaves the existing set
     /// untouched. Returns whether the clip exists.
     pub fn set_clip_tags(&self, id: i64, tags: &[String]) -> Result<bool> {
+        self.set_clip_tags_inner(id, None, tags)
+    }
+
+    /// Reject a stale editor if this row ID has been reused.
+    pub fn set_clip_tags_if_current(
+        &self,
+        id: i64,
+        created_at_ms: i64,
+        tags: &[String],
+    ) -> Result<bool> {
+        self.set_clip_tags_inner(id, Some(created_at_ms), tags)
+    }
+
+    fn set_clip_tags_inner(
+        &self,
+        id: i64,
+        created_at_ms: Option<i64>,
+        tags: &[String],
+    ) -> Result<bool> {
         let mut clean = std::collections::BTreeSet::new();
         for raw in tags {
             match normalize_tag(raw) {
@@ -770,8 +827,8 @@ impl Store {
         // Immediate, not deferred: this reads before it writes (see `Store::immediate_tx`).
         let tx = self.immediate_tx()?;
         let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM clips WHERE id = ?1)",
-            params![id],
+            "SELECT EXISTS(SELECT 1 FROM clips WHERE id = ?1 AND (?2 IS NULL OR created_at = ?2))",
+            params![id, created_at_ms],
             |r| r.get(0),
         )?;
         if !exists {
@@ -845,9 +902,28 @@ impl Store {
     ///
     /// Returns whether a row was updated; `false` means no clip with that id exists.
     pub fn set_favourite(&self, id: i64, favourite: bool) -> Result<bool> {
+        self.set_favourite_inner(id, None, favourite)
+    }
+
+    /// Reject a stale editor if this row ID has been reused.
+    pub fn set_favourite_if_current(
+        &self,
+        id: i64,
+        created_at_ms: i64,
+        favourite: bool,
+    ) -> Result<bool> {
+        self.set_favourite_inner(id, Some(created_at_ms), favourite)
+    }
+
+    fn set_favourite_inner(
+        &self,
+        id: i64,
+        created_at_ms: Option<i64>,
+        favourite: bool,
+    ) -> Result<bool> {
         let updated = self.conn.execute(
-            "UPDATE clips SET favourite = ?2 WHERE id = ?1",
-            params![id, favourite as i64],
+            "UPDATE clips SET favourite = ?2 WHERE id = ?1 AND (?3 IS NULL OR created_at = ?3)",
+            params![id, favourite as i64, created_at_ms],
         )?;
         Ok(updated > 0)
     }
@@ -876,24 +952,40 @@ impl Store {
     /// footage, so they are kept with `clip_id` NULL (the state a marker has). Both writes are one
     /// transaction, so a crash cannot leave events detached from a clip that still exists.
     pub fn delete_clip_returning_path(&self, id: i64) -> Result<Option<String>> {
-        self.delete_clip(id, false)
+        self.delete_clip(id, false, None)
     }
 
     /// Permanently delete from trash only. Checking under the same writer lock as the delete
     /// makes a stale confirmation harmless if another window restored the item first.
     /// Missing and restored clips both return `None` without detaching events or returning a path.
     pub fn delete_trashed_clip_returning_path(&self, id: i64) -> Result<Option<String>> {
-        self.delete_clip(id, true)
+        self.delete_clip(id, true, None)
     }
 
-    fn delete_clip(&self, id: i64, require_trashed: bool) -> Result<Option<String>> {
+    /// An old confirmation cannot authorize permanent deletion of a replacement file.
+    pub fn delete_trashed_clip_if_current(
+        &self,
+        id: i64,
+        created_at_ms: i64,
+    ) -> Result<Option<String>> {
+        self.delete_clip(id, true, Some(created_at_ms))
+    }
+
+    fn delete_clip(
+        &self,
+        id: i64,
+        require_trashed: bool,
+        created_at_ms: Option<i64>,
+    ) -> Result<Option<String>> {
         let tx = self.immediate_tx()?;
-        let lookup = if require_trashed {
-            "SELECT path FROM clips JOIN clip_trash ON clip_id = id WHERE id = ?1"
-        } else {
-            "SELECT path FROM clips WHERE id = ?1"
-        };
-        let path: Option<String> = tx.query_row(lookup, [id], |r| r.get(0)).optional()?;
+        let path: Option<String> = tx
+            .query_row(
+                "SELECT path FROM clips WHERE id = ?1 AND (?2 IS NULL OR created_at = ?2)
+             AND (NOT ?3 OR EXISTS (SELECT 1 FROM clip_trash WHERE clip_id = ?1))",
+                params![id, created_at_ms, require_trashed],
+                |r| r.get(0),
+            )
+            .optional()?;
         let Some(path) = path else {
             return Ok(None);
         };
@@ -1101,12 +1193,25 @@ impl Store {
     /// A session that does not exist is an `Err`: `Result<()>` has nowhere else to say "this write
     /// touched nothing", and silent success would let a UI report a favourite that is not stored.
     pub fn set_session_favourite(&self, id: i64, favourite: bool) -> Result<()> {
+        let session = self
+            .get_session(id)?
+            .with_context(|| format!("no session #{id}: nothing was favourited"))?;
+        self.set_session_favourite_if_current(id, session.started_at_ms, favourite)
+    }
+
+    /// Check the selected recording in the write itself. SQLite may reuse a deleted ID.
+    pub fn set_session_favourite_if_current(
+        &self,
+        id: i64,
+        started_at_ms: i64,
+        favourite: bool,
+    ) -> Result<()> {
         let updated = self.conn.execute(
-            "UPDATE sessions SET favourite = ?2 WHERE id = ?1",
-            params![id, favourite as i64],
+            "UPDATE sessions SET favourite = ?3 WHERE id = ?1 AND started_at = ?2",
+            params![id, started_at_ms, favourite as i64],
         )?;
         if updated == 0 {
-            anyhow::bail!("no session #{id}: nothing was favourited");
+            anyhow::bail!("session #{id} changed or was removed. Select the recording again.");
         }
         Ok(())
     }
@@ -1148,8 +1253,22 @@ impl Store {
     ///   session". (`ON DELETE SET NULL` on the two foreign keys would need a table rebuild, a
     ///   migration of its own; see the `retention` module for the same note.)
     pub fn delete_session_returning_paths(&self, id: i64) -> Result<Option<SessionPaths>> {
+        let Some(session) = self.get_session(id)? else {
+            return Ok(None);
+        };
+        self.delete_session_if_current(id, session.started_at_ms)
+    }
+
+    /// Compare the start time under the same write lock that detaches markers
+    /// and hands the deleted row's paths to the caller.
+    pub fn delete_session_if_current(
+        &self,
+        id: i64,
+        started_at_ms: i64,
+    ) -> Result<Option<SessionPaths>> {
         let tx = self.immediate_tx()?;
         let Some(Session {
+            started_at_ms: actual_start,
             ended_at_ms,
             mode,
             mut final_path,
@@ -1159,6 +1278,9 @@ impl Store {
         else {
             return Ok(None);
         };
+        if actual_start != started_at_ms {
+            anyhow::bail!("session #{id} changed. Select the recording again.");
+        }
         if ended_at_ms.is_none() {
             anyhow::bail!(
                 "session #{id} is still recording (ended_at IS NULL); refusing to delete it — \
@@ -1208,12 +1330,12 @@ impl Store {
     /// repeats `favourite = 0`. The user's explicit delete command keeps the unconditional method.
     ///
     /// Events and tags are handled exactly as [`Store::delete_clip_returning_path`] handles them.
-    pub(crate) fn evict_clip(&self, id: i64) -> Result<Eviction<Tombstone>> {
+    pub(crate) fn evict_clip(&self, id: i64, created_at_ms: i64) -> Result<Eviction<Tombstone>> {
         let tx = self.immediate_tx()?;
         let row: Option<(String, bool)> = tx
             .query_row(
-                "SELECT path, favourite <> 0 FROM clips WHERE id = ?1",
-                params![id],
+                "SELECT path, favourite <> 0 FROM clips WHERE id = ?1 AND created_at = ?2",
+                params![id, created_at_ms],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
@@ -1228,8 +1350,8 @@ impl Store {
         )?;
         tx.execute("DELETE FROM clip_tags WHERE clip_id = ?1", params![id])?;
         let removed = tx.execute(
-            "DELETE FROM clips WHERE id = ?1 AND favourite = 0",
-            params![id],
+            "DELETE FROM clips WHERE id = ?1 AND created_at = ?2 AND favourite = 0",
+            params![id, created_at_ms],
         )?;
         if removed != 1 {
             return Ok(Eviction::Gone);
@@ -1252,12 +1374,18 @@ impl Store {
     ///   so evicting a row that merely *names* it must never remove it: it would take every other
     ///   file the user keeps there with it. Nor is a directory queued while another row still
     ///   names it.
-    pub(crate) fn evict_session(&self, id: i64) -> Result<Eviction<Vec<Tombstone>>> {
+    pub(crate) fn evict_session(
+        &self,
+        id: i64,
+        started_at_ms: i64,
+    ) -> Result<Eviction<Vec<Tombstone>>> {
         let tx = self.immediate_tx()?;
         let session: Option<Session> = tx
             .query_row(
-                &format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1"),
-                params![id],
+                &format!(
+                    "SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1 AND started_at = ?2"
+                ),
+                params![id, started_at_ms],
                 read_session,
             )
             .optional()?;
@@ -1295,8 +1423,8 @@ impl Store {
             params![id],
         )?;
         let removed = tx.execute(
-            "DELETE FROM sessions WHERE id = ?1 AND favourite = 0 AND ended_at IS NOT NULL",
-            params![id],
+            "DELETE FROM sessions WHERE id = ?1 AND started_at = ?2 AND favourite = 0 AND ended_at IS NOT NULL",
+            params![id, started_at_ms],
         )?;
         if removed != 1 {
             return Ok(Eviction::Gone);
@@ -1818,6 +1946,28 @@ mod tests {
             clip.size_bytes, 0,
             "a negative size is no size, not a huge one"
         );
+    }
+
+    #[test]
+    fn imports_commit_only_when_the_clip_and_metadata_are_valid() {
+        let s = Store::open_in_memory().unwrap();
+        s.migrate().unwrap();
+        let row = NewClip {
+            path: "/clips/from-camera.mp4".into(),
+            started_at_ms: 0,
+            duration_ms: 1200,
+            size_bytes: 4096,
+            codec: "h264".into(),
+        };
+        assert!(s
+            .insert_imported_clip(&row, &"x".repeat(MAX_TITLE_CHARS + 1))
+            .is_err());
+        assert!(s.list_clips().unwrap().is_empty());
+        let saved = s.insert_imported_clip(&row, "Highlights").unwrap();
+        assert_eq!(saved.title.as_deref(), Some("Highlights"));
+        assert_eq!(saved.tags, ["imported"]);
+        assert!(s.insert_imported_clip(&row, "again").is_err());
+        assert_eq!(s.list_clips().unwrap().len(), 1);
     }
 
     #[test]
@@ -3089,13 +3239,31 @@ mod tests {
     }
 
     #[test]
+    fn checked_session_writes_leave_a_reused_id_untouched() {
+        let s = Store::open_in_memory().unwrap();
+        s.migrate().unwrap();
+        let id = ended_session(&s, SESSION_MODE_BUFFER, "/scratch/first", None);
+        s.delete_session_if_current(id, 1_000).unwrap().unwrap();
+        let reused = s
+            .start_session(None, SESSION_MODE_BUFFER, 3_000, "/scratch/second", 0)
+            .unwrap();
+        assert_eq!(id, reused);
+        s.end_session(id, 4_000, None, 10, 1_000).unwrap();
+        let before = s.get_session(id).unwrap().unwrap();
+        assert!(s.set_session_favourite_if_current(id, 1_000, true).is_err());
+        assert!(s.delete_session_if_current(id, 1_000).is_err());
+        assert_eq!(s.get_session(id).unwrap(), Some(before));
+    }
+
+    #[test]
     fn evicting_a_favourited_clip_deletes_nothing_and_queues_nothing() {
         let s = Store::open_in_memory().unwrap();
         s.migrate().unwrap();
         let id = s.insert_clip(&new_clip("/clips/a.mp4")).unwrap();
         s.set_favourite(id, true).unwrap();
 
-        assert_eq!(s.evict_clip(id).unwrap(), Eviction::Protected);
+        let created = s.get_clip(id).unwrap().unwrap().created_at_ms;
+        assert_eq!(s.evict_clip(id, created).unwrap(), Eviction::Protected);
 
         assert_eq!(s.list_clips().unwrap().len(), 1, "the favourite survives");
         assert!(
@@ -3112,7 +3280,9 @@ mod tests {
         let tag_id = s.insert_clip(&new_clip("/clips/b.mp4")).unwrap();
         s.set_clip_tags(tag_id, &["ace".into()]).unwrap();
 
-        let Eviction::Evicted(tombstone) = s.evict_clip(id).unwrap() else {
+        let created = s.get_clip(id).unwrap().unwrap().created_at_ms;
+        let tagged = s.get_clip(tag_id).unwrap().unwrap().created_at_ms;
+        let Eviction::Evicted(tombstone) = s.evict_clip(id, created).unwrap() else {
             panic!("an ordinary clip is evicted");
         };
         assert_eq!(tombstone.path, PathBuf::from("/clips/a.mp4"));
@@ -3120,12 +3290,12 @@ mod tests {
         assert_eq!(s.pending_deletes().unwrap(), vec![tombstone.clone()]);
         assert_eq!(s.list_clips().unwrap().len(), 1);
         assert_eq!(
-            s.evict_clip(id).unwrap(),
+            s.evict_clip(id, created).unwrap(),
             Eviction::Gone,
             "a second eviction finds nothing"
         );
         assert!(
-            matches!(s.evict_clip(tag_id).unwrap(), Eviction::Evicted(_)),
+            matches!(s.evict_clip(tag_id, tagged).unwrap(), Eviction::Evicted(_)),
             "a tagged clip goes too"
         );
 
@@ -3155,8 +3325,9 @@ mod tests {
         };
         let files = ["/clips/a.mp4", "/sessions/session-1.mp4"];
         assert_eq!(reserved(), files);
-        s.evict_clip(clip).unwrap();
-        s.evict_session(session).unwrap();
+        let created = s.get_clip(clip).unwrap().unwrap().created_at_ms;
+        s.evict_clip(clip, created).unwrap();
+        s.evict_session(session, 1_000).unwrap();
         assert_eq!(reserved(), files);
         for item in s.pending_deletes().unwrap() {
             s.forget_pending(item.id).unwrap();
@@ -3175,7 +3346,7 @@ mod tests {
             Some("/sessions/session-1.mp4"),
         );
 
-        let Eviction::Evicted(queued) = s.evict_session(id).unwrap() else {
+        let Eviction::Evicted(queued) = s.evict_session(id, 1_000).unwrap() else {
             panic!("an ended session is evicted");
         };
         let targets: Vec<_> = queued.iter().map(|t| (t.target, t.path.clone())).collect();
@@ -3200,7 +3371,7 @@ mod tests {
         s.migrate().unwrap();
         let id = ended_session(&s, SESSION_MODE_BUFFER, "/data/Replays", None);
 
-        let Eviction::Evicted(queued) = s.evict_session(id).unwrap() else {
+        let Eviction::Evicted(queued) = s.evict_session(id, 1_000).unwrap() else {
             panic!("the row is evicted");
         };
         assert!(
@@ -3216,7 +3387,7 @@ mod tests {
         s.migrate().unwrap();
         let first = ended_session(&s, SESSION_MODE_SESSION, "/sessions/session-1", None);
         let _second = ended_session(&s, SESSION_MODE_SESSION, "/sessions/session-1", None);
-        let Eviction::Evicted(queued) = s.evict_session(first).unwrap() else {
+        let Eviction::Evicted(queued) = s.evict_session(first, 1_000).unwrap() else {
             panic!("evicted");
         };
         assert!(queued.is_empty(), "the second row still owns the directory");
@@ -3228,17 +3399,17 @@ mod tests {
         s.migrate().unwrap();
         let fav = ended_session(&s, SESSION_MODE_SESSION, "/sessions/session-1", None);
         s.set_session_favourite(fav, true).unwrap();
-        assert_eq!(s.evict_session(fav).unwrap(), Eviction::Protected);
+        assert_eq!(s.evict_session(fav, 1_000).unwrap(), Eviction::Protected);
 
         let running = s
             .start_session(None, SESSION_MODE_SESSION, 5, "/sessions/session-2", 0)
             .unwrap();
         assert!(
-            s.evict_session(running).is_err(),
+            s.evict_session(running, 5).is_err(),
             "a running session is refused, loudly"
         );
         assert_eq!(s.list_sessions().unwrap().len(), 2);
-        assert_eq!(s.evict_session(999).unwrap(), Eviction::Gone);
+        assert_eq!(s.evict_session(999, 1_000).unwrap(), Eviction::Gone);
         assert!(s.pending_deletes().unwrap().is_empty());
     }
 

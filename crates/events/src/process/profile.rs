@@ -11,9 +11,9 @@ pub enum CaptureMode {
     Manual,
     /// Retain the selected highlights and keep the remaining events as markers.
     Highlights,
-    /// Save a session between match boundaries, with markers and hotkey clips.
+    /// Save between match boundaries. Optional rules can also save in-match clips.
     FullMatch,
-    /// Save from game detection to exit, with markers and hotkey clips.
+    /// Save from detection to exit. Optional rules run when the feed is available.
     FullSession,
 }
 
@@ -39,6 +39,7 @@ pub enum Integration {
     Cs2,
     Dota2,
     RocketLeague,
+    Warcraft,
 }
 
 impl Integration {
@@ -48,6 +49,7 @@ impl Integration {
             "cs2.exe" => Some(Self::Cs2),
             "dota2.exe" => Some(Self::Dota2),
             "rocketleague.exe" => Some(Self::RocketLeague),
+            "wow.exe" => Some(Self::Warcraft),
             _ => None,
         }
     }
@@ -57,6 +59,7 @@ impl Integration {
         match event.source {
             Source::Lol => Some(Self::League),
             Source::RocketLeague => Some(Self::RocketLeague),
+            Source::Warcraft => Some(Self::Warcraft),
             Source::Manual => None,
             Source::Gsi => {
                 let payload: serde_json::Value =
@@ -72,10 +75,23 @@ impl Integration {
 
     pub fn supports(self, kind: EventKind) -> bool {
         match kind {
-            EventKind::GameEnd => true,
-            EventKind::Kill | EventKind::Death | EventKind::Assist => self != Self::RocketLeague,
-            EventKind::Goal | EventKind::CrossbarHit => self == Self::RocketLeague,
-            EventKind::BombPlanted | EventKind::BombDefused => self == Self::Cs2,
+            EventKind::GameEnd => self != Self::Warcraft,
+            EventKind::BossKill | EventKind::Wipe => self == Self::Warcraft,
+            EventKind::Kill | EventKind::Death | EventKind::Assist => {
+                matches!(self, Self::League | Self::Cs2 | Self::Dota2)
+            }
+            EventKind::Goal
+            | EventKind::CrossbarHit
+            | EventKind::Save
+            | EventKind::Demolition
+            | EventKind::GoalAssist => self == Self::RocketLeague,
+            EventKind::BombPlanted
+            | EventKind::BombDefused
+            | EventKind::Headshot
+            | EventKind::RoundWon
+            | EventKind::RoundLost
+            | EventKind::RoundMvp => self == Self::Cs2,
+            EventKind::KillStreak | EventKind::LevelUp => self == Self::Dota2,
             _ => self == Self::League && kind.is_objective(),
         }
     }
@@ -95,42 +111,45 @@ impl WatchedGame {
         let Some(profile) = &self.capture else {
             return Ok(());
         };
-        if matches!(
-            profile.mode,
-            CaptureMode::Highlights | CaptureMode::FullMatch
-        ) {
-            let Some(source) = integration else {
-                bail!(
-                    "{} has no supported game events for this capture mode",
-                    self.exe
-                );
-            };
-            if profile.mode == CaptureMode::FullMatch && source == Integration::League {
-                ensure!(
-                    self.signal == Signal::LiveClientApi,
-                    "League full match requires the live client signal"
-                );
-            }
-        }
-        if profile.mode != CaptureMode::Highlights {
+        if profile.mode == CaptureMode::Manual {
             ensure!(
                 profile.events.is_empty(),
-                "only Highlights accepts clip rules for {}",
+                "Manual clips cannot include automatic clip rules for {}",
                 self.exe
             );
             return Ok(());
         }
+        if profile.mode == CaptureMode::FullSession && profile.events.is_empty() {
+            return Ok(());
+        }
+        let Some(source) = integration else {
+            bail!(
+                "{} has no supported game events for this capture mode",
+                self.exe
+            );
+        };
+        if profile.mode == CaptureMode::FullMatch && source == Integration::League {
+            ensure!(
+                self.signal == Signal::LiveClientApi,
+                "League full match requires the live client signal"
+            );
+        }
         ensure!(
-            !profile.events.is_empty(),
+            profile.mode != CaptureMode::Highlights || !profile.events.is_empty(),
             "select at least one highlight for {}",
             self.exe
         );
         let mut seen = std::collections::HashSet::new();
         for rule in &profile.events {
             let tag = &rule.kind;
+            // The supervisor consumes GameEnd to stop Full Match immediately.
             ensure!(
-                EventKind::from_tag(tag)
-                    .is_some_and(|kind| integration.is_some_and(|i| i.supports(kind))),
+                profile.mode != CaptureMode::FullMatch || tag != EventKind::GameEnd.as_tag(),
+                "Full match stops at game end. Use Full session to clip game end for {}.",
+                self.exe
+            );
+            ensure!(
+                EventKind::from_tag(tag).is_some_and(|kind| source.supports(kind)),
                 "{tag} is not a supported highlight for {}",
                 self.exe
             );
@@ -190,6 +209,51 @@ mod tests {
     }
 
     #[test]
+    fn full_recordings_allow_only_supported_in_recording_rules() {
+        for mode in [CaptureMode::FullSession, CaptureMode::FullMatch] {
+            let mut game = WatchedGame::by_process("Renamed", "cs2.exe");
+            let rule = HighlightRule {
+                kind: "headshot".into(),
+                pre_seconds: 120,
+                post_seconds: 60,
+            };
+            game.capture = Some(CaptureProfile {
+                mode,
+                events: vec![],
+            });
+            game.validate_profile().unwrap();
+            game.capture.as_mut().unwrap().events.push(rule.clone());
+            game.validate_profile().unwrap();
+            game.capture.as_mut().unwrap().events.push(rule.clone());
+            assert!(game.validate_profile().is_err(), "duplicate event");
+            game.capture.as_mut().unwrap().events = vec![rule];
+            for kind in ["save", "unknown", "round_start", "game_start"] {
+                game.capture.as_mut().unwrap().events[0].kind = kind.into();
+                assert!(game.validate_profile().is_err(), "{kind}");
+            }
+            game.capture.as_mut().unwrap().events[0].kind = "game_end".into();
+            assert_eq!(
+                game.validate_profile().is_ok(),
+                mode == CaptureMode::FullSession
+            );
+            game.capture.as_mut().unwrap().mode = CaptureMode::Manual;
+            assert!(game.validate_profile().is_err());
+        }
+        let mut game = WatchedGame::by_process("Other", "unknown.exe");
+        game.capture = Some(CaptureProfile {
+            mode: CaptureMode::FullSession,
+            events: vec![],
+        });
+        game.validate_profile().unwrap();
+        game.capture.as_mut().unwrap().events.push(HighlightRule {
+            kind: "kill".into(),
+            pre_seconds: 1,
+            post_seconds: 0,
+        });
+        assert!(game.validate_profile().is_err());
+    }
+
+    #[test]
     fn profile_validation_rejects_bad_windows_and_ambiguous_modes() {
         let mut game = default_watch().remove(0);
         for (pre, post) in [(0, 0), (0, 5), (121, 1), (10, 61)] {
@@ -201,10 +265,16 @@ mod tests {
                     post_seconds: post,
                 }],
             });
-            assert!(game.validate_profile().is_err());
+            for mode in [
+                CaptureMode::Highlights,
+                CaptureMode::FullMatch,
+                CaptureMode::FullSession,
+            ] {
+                game.capture.as_mut().unwrap().mode = mode;
+                assert!(game.validate_profile().is_err(), "{mode:?} {pre}/{post}");
+            }
         }
         game.capture.as_mut().unwrap().mode = CaptureMode::FullMatch;
-        assert!(game.validate_profile().is_err());
         game.capture.as_mut().unwrap().events.clear();
         assert!(game.validate_profile().is_ok());
         game.signal = Signal::Process;

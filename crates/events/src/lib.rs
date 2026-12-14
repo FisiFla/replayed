@@ -5,6 +5,7 @@
 //! * [`lol`]: the League of Legends Live Client Data poller.
 //! * [`gsi`]: the CS2 / Dota 2 Game State Integration listener.
 //! * [`rocket_league`]: the read-only, opt-in Rocket League Stats API client.
+//! * [`visual`]: matching user-selected indicators in a finished recording, offline.
 //! * [`process`]: is a watched game running? A process-list snapshot for titles that publish
 //!   nothing, Riot's Live Client Data API for the one that does. Off by default
 //!   (`games.auto_record = false`).
@@ -39,6 +40,7 @@ pub mod hotkey;
 pub mod lol;
 pub mod process;
 pub mod rocket_league;
+pub mod visual;
 pub mod wire;
 
 // The GSI listener's configuration, at the crate root as well as under `gsi`: a caller
@@ -94,18 +96,32 @@ pub enum EventKind {
     RoundStart,
     /// Counter-Strike: the round is over (`round.phase == "over"`).
     RoundEnd,
+    /// Personal Counter-Strike indicators require a confirmed local player.
+    Headshot,
+    RoundWon,
+    RoundLost,
+    RoundMvp,
     BombPlanted,
     BombDefused,
+    /// Dota's reported streak crossing three kills without a death.
+    KillStreak,
+    LevelUp,
     /// A Rocket League goal by either team.
     Goal,
     CrossbarHit,
+    Save,
+    Demolition,
+    GoalAssist,
+    /// World of Warcraft encounter outcomes, with no character data.
+    BossKill,
+    Wipe,
     /// The player pressed the bookmark hotkey: a marker on the session timeline, no clip.
     Bookmark,
 }
 
 impl EventKind {
     /// Every kind, for exhaustive tests and for a UI that wants to name them all.
-    pub const ALL: [EventKind; 27] = [
+    pub const ALL: [EventKind; 38] = [
         EventKind::Kill,
         EventKind::Death,
         EventKind::Assist,
@@ -128,10 +144,21 @@ impl EventKind {
         EventKind::GameEnd,
         EventKind::RoundStart,
         EventKind::RoundEnd,
+        EventKind::Headshot,
+        EventKind::RoundWon,
+        EventKind::RoundLost,
+        EventKind::RoundMvp,
         EventKind::BombPlanted,
         EventKind::BombDefused,
+        EventKind::KillStreak,
+        EventKind::LevelUp,
         EventKind::Goal,
         EventKind::CrossbarHit,
+        EventKind::Save,
+        EventKind::Demolition,
+        EventKind::GoalAssist,
+        EventKind::BossKill,
+        EventKind::Wipe,
         EventKind::Bookmark,
     ];
 
@@ -161,10 +188,21 @@ impl EventKind {
             EventKind::GameEnd => "game_end",
             EventKind::RoundStart => "round_start",
             EventKind::RoundEnd => "round_end",
+            EventKind::Headshot => "headshot",
+            EventKind::RoundWon => "round_won",
+            EventKind::RoundLost => "round_lost",
+            EventKind::RoundMvp => "round_mvp",
             EventKind::BombPlanted => "bomb_planted",
             EventKind::BombDefused => "bomb_defused",
+            EventKind::KillStreak => "kill_streak",
+            EventKind::LevelUp => "level_up",
             EventKind::Goal => "goal",
             EventKind::CrossbarHit => "crossbar_hit",
+            EventKind::Save => "save",
+            EventKind::Demolition => "demolition",
+            EventKind::GoalAssist => "goal_assist",
+            EventKind::BossKill => "boss_kill",
+            EventKind::Wipe => "wipe",
             EventKind::Bookmark => "bookmark",
         }
     }
@@ -209,6 +247,10 @@ impl EventKind {
     /// `GameEnd` is a highlight on purpose (the last seconds of a match are what people keep);
     /// `GameStart` and round transitions are not. This is the single place the policy lives.
     pub fn is_highlight(self) -> bool {
+        self.can_highlight(false)
+    }
+
+    fn can_highlight(self, selected: bool) -> bool {
         match self {
             EventKind::Kill
             | EventKind::Death
@@ -233,6 +275,19 @@ impl EventKind {
             | EventKind::Goal
             | EventKind::CrossbarHit
             | EventKind::GameEnd => true,
+            // These can occur frequently or alongside an existing highlight.
+            // Updating the app must never opt a user into more automatic clips.
+            EventKind::Headshot
+            | EventKind::RoundWon
+            | EventKind::RoundLost
+            | EventKind::RoundMvp
+            | EventKind::KillStreak
+            | EventKind::LevelUp
+            | EventKind::Save
+            | EventKind::Demolition
+            | EventKind::GoalAssist
+            | EventKind::BossKill
+            | EventKind::Wipe => selected,
             EventKind::GameStart
             | EventKind::RoundStart
             | EventKind::RoundEnd
@@ -256,6 +311,8 @@ pub enum Source {
     Gsi,
     /// Rocket League, match-wide Stats API events.
     RocketLeague,
+    /// World of Warcraft Retail, selected local combat log.
+    Warcraft,
     /// The player, with a hotkey (a bookmark) — not an integration at all.
     Manual,
 }
@@ -266,6 +323,7 @@ impl Source {
             Source::Lol => "lol",
             Source::Gsi => "gsi",
             Source::RocketLeague => "rocket_league",
+            Source::Warcraft => "warcraft",
             Source::Manual => "manual",
         }
     }
@@ -300,7 +358,7 @@ impl GameEvent {
         }
     }
 
-    /// An event with no detail, for tests; a real derivation always has something to say.
+    /// An event whose kind is sufficient, for example a private encounter result.
     pub fn bare(source: Source, kind: EventKind) -> Self {
         Self {
             source,
@@ -311,6 +369,11 @@ impl GameEvent {
 
     /// Whether this event should become a clip (see [`EventKind::is_highlight`]).
     pub fn is_highlight(&self) -> bool {
+        self.can_highlight(false)
+    }
+
+    /// A selected event may trigger a clip only under an explicit per-game rule.
+    pub fn can_highlight(&self, selected: bool) -> bool {
         // A lost feed closes a recording, but is no evidence of a finished match.
         if self.source == Source::RocketLeague && self.kind == EventKind::GameEnd {
             if let Some(payload) = self.payload.as_deref() {
@@ -318,7 +381,7 @@ impl GameEvent {
                     .is_ok_and(|value| value["interrupted"] != true);
             }
         }
-        self.kind.is_highlight()
+        self.kind.can_highlight(selected)
     }
 }
 
@@ -372,7 +435,7 @@ mod tests {
             assert_eq!(kind.to_string(), kind.as_tag());
         }
         assert_eq!(
-            EventKind::from_tag("round_won"),
+            EventKind::from_tag("future_event"),
             None,
             "an unknown tag is not an error"
         );

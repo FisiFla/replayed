@@ -14,6 +14,9 @@ import {
   defaultWatchName,
   describeSettingsUpdate,
   deviceOptions,
+  highlightKinds,
+  hotkeyProblem,
+  hotkeyUpdate,
   monitorIndex,
   normaliseChord,
   sameWatchList,
@@ -28,15 +31,17 @@ function settings(overrides: Partial<SettingsDto> = {}): SettingsDto {
     fps: 60,
     output_size: '',
     mic_enabled: false,
+    mic_force_mono: false,
     auto_record: false,
     clip_hotkey: 'Ctrl+F8',
-    start_with_system: false,
+    toggle_recording_hotkey: '', bookmark_hotkey: '', screenshot_hotkey: '',
+    start_with_system: false, watch_on_launch: false, warcraft_logs_enabled: false, clip_notifications: true, event_notifications: false,
     bitrate_kbps: 20000,
     quality: 'balanced',
     capture_monitor: 0,
     capture_window: '',
     mic_device: '',
-    output_device: '', application_audio: '',
+    output_device: '', application_audio: '', game_audio: 'app', audio_enabled: true,
     save_session: false,
     watch_games: [{ name: 'League of Legends', exe: 'League of Legends.exe', signal: 'live_client_api' }],
     defaulted: [],
@@ -58,27 +63,53 @@ function outcome(overrides: Partial<UpdateSettingsOutcome> = {}): UpdateSettings
   };
 }
 
+describe('per-game highlight choices', () => {
+  it('only offers events that the watched executable can report', () => {
+    const groups = [
+      ['C:\\Games\\CS2.EXE', ['headshot', 'round_won', 'round_lost', 'round_mvp']],
+      ['dota2.exe', ['kill_streak', 'level_up']],
+      ['RocketLeague.exe', ['save', 'demolition', 'goal_assist']],
+      ['WoW.exe', ['boss_kill', 'wipe']],
+      ['League of Legends.exe', []],
+      ['unknown.exe', []],
+    ] as const;
+    const kinds = new Set<string>(groups.flatMap(([, choices]) => [...choices]));
+    for (const [exe, expected] of groups) {
+      const offered = highlightKinds({ name: 'Renamed', exe, signal: 'process' });
+      expect(offered.filter((kind) => kinds.has(kind)), exe).toEqual(expected);
+    }
+  });
+});
+
 describe('the settings notice', () => {
   it('says nothing changed when nothing did', () => {
     expect(describeSettingsUpdate(outcome())).toBe('No changes.');
   });
 
-  it('names the keys that were saved', () => {
+  it('names the settings that were saved', () => {
     expect(
       describeSettingsUpdate(outcome({ applied: ['encode.fps', 'mic.enabled'] })),
-    ).toBe('Saved encode.fps, mic.enabled.');
+    ).toBe('Saved frame rate and microphone.');
   });
 
-  it('carries the restart sentence the backend wrote', () => {
+  it('groups shortcut changes and preserves the restart instructions', () => {
+    const message = describeSettingsUpdate(outcome({
+      applied: ['hotkeys.clip', 'hotkeys.bookmark', 'games.watch'],
+      hotkey: 'Restart Replayed to use your shortcuts.',
+    }));
+    expect(message).toBe('Saved hotkeys and watched games. Restart Replayed to use your shortcuts.');
+  });
+
+  it('uses the setting label in the restart instructions', () => {
     expect(
       describeSettingsUpdate(
         outcome({
           applied: ['encode.fps'],
           restart_required: true,
-          restart_reason: 'a recording is running: encode.fps takes effect now',
+          restart_reason: 'Start again to apply encode.fps.',
         }),
       ),
-    ).toBe('Saved encode.fps. a recording is running: encode.fps takes effect now');
+    ).toBe('Saved frame rate. Start again to apply frame rate.');
   });
 });
 
@@ -88,16 +119,23 @@ describe('the capture drafts', () => {
     fps: 60,
     outputSize: '',
     micEnabled: false,
+    micForceMono: false,
     quality: 'balanced',
     monitor: 0,
     window: '',
     micDevice: '',
     outputDevice: '',
+    audioMode: 'app' as const,
     applicationAudio: '',
   };
 
   it('writes nothing for an untouched panel', () => {
     expect(captureUpdate(saved, same)).toEqual({});
+  });
+
+  it('saves mono independently of microphone permission and audio routing', () => {
+    expect(captureUpdate(saved, { ...same, micForceMono: true })).toEqual({ mic_force_mono: true });
+    expect(captureUpdate(settings({ mic_force_mono: true }), same)).toEqual({ mic_force_mono: false });
   });
 
   it('sends only the keys that changed, trimming the window title', () => {
@@ -179,12 +217,12 @@ describe('the settings notice', () => {
         },
       }),
     );
-    expect(message).toContain('Saved app.start_with_system.');
+    expect(message).toContain('Saved start with Windows.');
     expect(message).toContain('nothing to register');
   });
 
   it('adds nothing when no autostart change was made', () => {
-    expect(describeSettingsUpdate(outcome({ applied: ['encode.fps'] }))).toBe('Saved encode.fps.');
+    expect(describeSettingsUpdate(outcome({ applied: ['encode.fps'] }))).toBe('Saved frame rate.');
   });
 });
 
@@ -273,6 +311,23 @@ describe('the automatic-recording warning', () => {
 });
 
 describe('a hotkey chord', () => {
+  it('checks enabled shortcuts as a set and only sends edited bindings', () => {
+    const saved = settings({ bookmark_hotkey: 'ctrl+Shift+Q', screenshot_hotkey: 'F10' });
+    expect(hotkeyProblem(saved)).toBeNull();
+    expect(hotkeyProblem({ ...saved, clip_hotkey: ' ' })).toContain('cannot be empty');
+    expect(hotkeyProblem({ ...saved, toggle_recording_hotkey: ' Shift + ctrl + q ' }))
+      .toContain('Start or stop recording and Add bookmark both use Ctrl+Shift+Q');
+    expect(hotkeyProblem({ ...saved, screenshot_hotkey: 'Q' })).toContain('Add Ctrl or Alt');
+    expect(hotkeyProblem({ ...saved, bookmark_hotkey: 'Ctrl+Ctrl+K' })).toContain('only once');
+    const draft = { ...saved, clip_hotkey: 'f10', screenshot_hotkey: 'ctrl+f8', bookmark_hotkey: '   ' };
+    expect(hotkeyProblem(draft)).toBeNull();
+    expect(hotkeyUpdate(saved, draft)).toEqual({
+      clip_hotkey: 'F10', screenshot_hotkey: 'Ctrl+F8', bookmark_hotkey: '',
+    });
+    expect(hotkeyUpdate(saved, { ...saved, toggle_recording_hotkey: 'alt+t' }))
+      .toEqual({ toggle_recording_hotkey: 'Alt+T' });
+  });
+
   it('accepts the shapes the backend parser accepts', () => {
     for (const chord of ['Ctrl+F8', 'ctrl+f8', 'Alt+Shift+K', 'F12', 'Ctrl+5', 'Shift+Ctrl+Q']) {
       expect(chordProblem(chord), chord).toBeNull();

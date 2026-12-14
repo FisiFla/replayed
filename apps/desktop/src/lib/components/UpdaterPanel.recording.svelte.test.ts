@@ -26,7 +26,7 @@ vi.spyOn(Resource.prototype, 'close').mockResolvedValue(undefined);
 
 function status(running: boolean): RecordingStatus {
   return {
-    running, frames: 0, segments: 0, bytes: 0, span_ms: 0, dropped: 0, dropped_audio: 0, dropped_app_audio: 0, app_audio: false, missed_highlights: 0,
+    running, frames: 0, segments: 0, bytes: 0, span_ms: 0, dropped: 0, dropped_audio: 0, dropped_app_audio: 0, app_audio: false, game_audio_silent: false, app_audio_silent: false, missed_highlights: 0,
     saving_session: false, pending_clips: 0,
     skipped: 0, fps: 0, configured_fps: 60, effective_fps: 0, drift_ms: 0, clips: 0, error: null,
     watching_games: false, matched_game: null, recorder_mode: 'buffer', mic_enabled: false, ended: null, stalled_for_ms: null,

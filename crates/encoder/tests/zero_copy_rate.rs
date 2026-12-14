@@ -9,6 +9,8 @@
 //!
 //! * [`a_4k_60fps_feed_keeps_up_with_the_hardware_encoder`] is the encoder's own feed, with a
 //!   writer that paces each frame to the time it was captured, exactly as `pump_video` does.
+//! * [`a_4k_60fps_painted_feed_keeps_up_with_the_hardware_encoder`] feeds the detailed frames
+//!   from the stalled-reader case into that same paced sink without an ffmpeg child.
 //! * [`a_4k_60fps_recording_drops_nothing_across_a_segment_boundary`] is the whole thing: the same
 //!   feed, the real ffmpeg child, and the segment muxer writing a file a second, which is what a
 //!   recording does and what a quiet encoder never sees.
@@ -19,7 +21,7 @@
 //!   stop when the stall did.
 //!
 //! A pipeline that keeps up drops nothing: the writer burns the time the capture gives it, so the
-//! encoder's queue (two deep) fills only in a burst. A shortfall shows in
+//! encoder's bounded queue fills only in a burst. A shortfall shows in
 //! `Encoder::dropped_frames`, the count behind "frames never reached the hardware encoder".
 //!
 //! **Skipping is for absent hardware only.** A machine with no hardware encoder that takes
@@ -29,7 +31,7 @@
 #![cfg(windows)]
 #![allow(clippy::unwrap_used)]
 
-use replayed_capture::{Frame, GpuTexture, PixelFormat};
+use replayed_capture::{wgc::handover_capacity, Frame, GpuTexture, PixelFormat};
 use replayed_encoder::ffmpeg::VideoChunk;
 use replayed_encoder::mft::{
     create_recording_device, synthetic_capture_texture, MftEncoderParams, MftFeed,
@@ -54,13 +56,11 @@ const SIZE: (u32, u32) = (3840, 2160);
 const FPS: u32 = 60;
 /// The bitrate the panel asks for at 4K, so rate control budgets the real stream.
 const BITRATE_KBPS: u32 = 40_000;
-/// Capture hands out three textures in turn (`crates/capture/src/wgc.rs`).
-const HANDOVER_RING: usize = 3;
 
 /// How long the encoder gets to open before anything is counted.
 ///
 /// The hardware encoder opens on the first texture handed over, so the first frames wait in the
-/// two-deep queue while a driver enumerates and negotiates. A recording pays that once at start-up;
+/// input queue while a driver enumerates and negotiates. A recording pays that once at start-up;
 /// this is not what a shortfall during a recording looks like.
 const WARM_UP: Duration = Duration::from_secs(2);
 
@@ -73,6 +73,9 @@ struct Capture {
     started: Instant,
     index: u64,
     fps: u32,
+    late_slots: u64,
+    worst_lateness: Duration,
+    ring_misses: u64,
 }
 
 impl Capture {
@@ -81,6 +84,9 @@ impl Capture {
             started: Instant::now(),
             index: 0,
             fps,
+            late_slots: 0,
+            worst_lateness: Duration::ZERO,
+            ring_misses: 0,
         }
     }
 
@@ -88,16 +94,48 @@ impl Capture {
     fn next(&mut self) -> Duration {
         let offset = Duration::from_nanos(self.index * 1_000_000_000 / u64::from(self.fps));
         self.index += 1;
-        wait_until(self.started + offset);
+        let due = self.started + offset;
+        wait_until(due);
+        // Keep submitting every slot. Report scheduler-induced bursts separately
+        // from the encoder's drop counters, without excusing any lost frames.
+        let late = due.elapsed();
+        self.worst_lateness = self.worst_lateness.max(late);
+        if late >= Duration::from_secs(1) / self.fps {
+            self.late_slots += 1;
+        }
         offset
+    }
+
+    /// Honour the same leases as WGC. Creating a fresh owner around a busy
+    /// texture here would hide a dropped frame when the encoder holds it.
+    fn reserve(&mut self, slots: &mut [GpuTexture]) -> Option<GpuTexture> {
+        for offset in 0..slots.len() {
+            let at = (self.index as usize + offset) % slots.len();
+            if slots[at].is_exclusive() {
+                return Some(slots[at].clone());
+            }
+        }
+        self.ring_misses += 1;
+        None
+    }
+
+    fn begin_measurement(&mut self) -> u64 {
+        self.ring_misses = 0;
+        self.late_slots = 0;
+        self.worst_lateness = Duration::ZERO;
+        self.index
+    }
+
+    fn report(&self, warmup: u64) {
+        eprintln!(
+            "4K60 timing: {warmup} warm-up, {} measured, {} submitted at least one frame late, worst {:.2} ms, {} ring misses",
+            self.index - warmup, self.late_slots, self.worst_lateness.as_secs_f64() * 1_000.0, self.ring_misses
+        );
     }
 }
 
-/// A recording device and the three textures capture's handover ring holds.
-fn capture_inputs() -> Option<(
-    Vec<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
-    windows::Win32::Graphics::Direct3D11::ID3D11Device,
-)> {
+/// A recording device and the maximum set of handover textures at this size.
+fn capture_inputs(painted: bool) -> Option<(Vec<GpuTexture>, ID3D11Device)> {
     if let Some(reason) = replayed_encoder::mft::textures_refusal(
         Vendor::Nvenc,
         VideoCodec::H264,
@@ -109,11 +147,18 @@ fn capture_inputs() -> Option<(
         return None;
     }
     let device = create_recording_device().expect("the device capture creates");
-    let textures = (0..HANDOVER_RING)
-        .map(|_| {
-            synthetic_capture_texture(&device, SIZE, DXGI_FORMAT_B8G8R8A8_UNORM)
-                .expect("a synthetic captured frame")
+    let capacity = handover_capacity(&device, SIZE.0, SIZE.1);
+    eprintln!("4K60 available handover slots: {capacity}");
+    let textures = (0..capacity)
+        .map(|phase| {
+            if painted {
+                painted_texture(&device, phase as u32)
+            } else {
+                synthetic_capture_texture(&device, SIZE, DXGI_FORMAT_B8G8R8A8_UNORM)
+                    .expect("a synthetic captured frame")
+            }
         })
+        .map(GpuTexture::new)
         .collect::<Vec<_>>();
     Some((textures, device))
 }
@@ -123,7 +168,7 @@ fn capture_inputs() -> Option<(
 /// The zero-filled texture the other tests use compresses to almost nothing (~22 KB/s at 4K), so
 /// ffmpeg's stdout never fills the pipe and a stalled reader is invisible. A recording of a game
 /// puts several megabits a second through that pipe; diagonal bands shifted per frame stand in for
-/// it, and are cheap to paint once because the same three textures are reused as capture's ring.
+/// it, and are cheap to paint once because the same textures are reused as capture's ring.
 fn painted_texture(device: &ID3D11Device, phase: u32) -> ID3D11Texture2D {
     let (width, height) = SIZE;
     let mut pixels = vec![0u8; (width * height * 4) as usize];
@@ -164,13 +209,11 @@ fn painted_texture(device: &ID3D11Device, phase: u32) -> ID3D11Texture2D {
 }
 
 /// Hand the next captured frame to the encoder, at the capture's own pace.
-fn submit_frame(
-    encoder: &mut FfmpegEncoder,
-    capture: &mut Capture,
-    textures: &[windows::Win32::Graphics::Direct3D11::ID3D11Texture2D],
-) {
+fn submit_frame(encoder: &mut FfmpegEncoder, capture: &mut Capture, textures: &mut [GpuTexture]) {
     let pts = capture.next();
-    let texture = textures[capture.index as usize % textures.len()].clone();
+    let Some(texture) = capture.reserve(textures) else {
+        return;
+    };
     encoder
         .submit_video(Frame {
             data: Vec::new(),
@@ -178,7 +221,7 @@ fn submit_frame(
             width: SIZE.0,
             height: SIZE.1,
             format: PixelFormat::Bgra8,
-            texture: Some(GpuTexture::new(texture)),
+            texture: Some(texture),
         })
         .unwrap_or_else(|err| panic!("the encoder refused a frame: {err:#}"));
 }
@@ -186,10 +229,19 @@ fn submit_frame(
 /// The encoder's own feed, with the recording's writer on the other side.
 #[test]
 fn a_4k_60fps_feed_keeps_up_with_the_hardware_encoder() {
+    check_feed(false);
+}
+
+#[test]
+fn a_4k_60fps_painted_feed_keeps_up_with_the_hardware_encoder() {
+    check_feed(true);
+}
+
+fn check_feed(painted: bool) {
     let _hardware = HARDWARE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some((textures, _device)) = capture_inputs() else {
+    let Some((mut textures, _device)) = capture_inputs(painted) else {
         return;
     };
 
@@ -208,52 +260,61 @@ fn a_4k_60fps_feed_keeps_up_with_the_hardware_encoder() {
     // The recording's own writer: `pump_video`, over a sink that discards the bytes, so this test
     // is about the encoder's feed and not about ffmpeg or a disk.
     let writer = std::thread::spawn(move || {
-        let mut schedule = FrameSchedule::default();
+        let _scheduling = replayed_capture::platform::enter_capture_task();
+        let mut schedule = FrameSchedule::for_fps(FPS);
         let mut chunks = 0u64;
+        let mut bytes = 0u64;
         for chunk in rx {
             if let Some(captured_at) = chunk.captured_at {
-                let wait = schedule.wait_for(captured_at, Instant::now());
-                if !wait.is_zero() {
-                    wait_until(Instant::now() + wait);
-                }
+                schedule.pace(captured_at, chunk.writer_was_full);
             }
             chunks += 1;
+            bytes += chunk.bytes.len() as u64;
         }
-        chunks
+        (chunks, bytes)
     });
 
+    let scheduling = replayed_capture::platform::enter_capture_task();
+    eprintln!("4K60 multimedia scheduling: {}", scheduling.is_some());
     let mut capture = Capture::new(FPS);
     // Start-up: the encoder opens on the first frame. Not counted (see WARM_UP).
     while capture.started.elapsed() < WARM_UP {
         let pts = capture.next();
-        let texture = textures[capture.index as usize % textures.len()].clone();
-        feed.submit(GpuTexture::new(texture), pts)
+        let Some(texture) = capture.reserve(&mut textures) else {
+            continue;
+        };
+        feed.submit(texture, pts)
             .unwrap_or_else(|err| panic!("the feed refused a warm-up frame: {err:#}"));
     }
     let baseline = feed.dropped();
+    let warmup = capture.begin_measurement();
 
     // Measured: eight seconds of 4K60, the picture the owner's recording was.
     let measured = Instant::now();
     while measured.elapsed() < Duration::from_secs(8) {
         let pts = capture.next();
-        let texture = textures[capture.index as usize % textures.len()].clone();
-        feed.submit(GpuTexture::new(texture), pts)
+        let Some(texture) = capture.reserve(&mut textures) else {
+            continue;
+        };
+        feed.submit(texture, pts)
             .unwrap_or_else(|err| panic!("the feed refused a frame: {err:#}"));
     }
-    let dropped = feed.dropped() - baseline;
-    let fed = capture.index;
+    let dropped = feed.dropped() - baseline + capture.ring_misses;
+    let fed = capture.index - warmup;
+    let elapsed = measured.elapsed().as_secs_f64();
+    capture.report(warmup);
     feed.shutdown();
-    let chunks = writer.join().expect("the writer thread");
+    let (chunks, bytes) = writer.join().expect("the writer thread");
 
     eprintln!(
-        "4K60 feed: {fed} frames fed over {:.2}s, {dropped} dropped after warm-up, \
-         {chunks} chunk(s) written",
-        measured.elapsed().as_secs_f64()
+        "4K60 feed (painted={painted}): {fed} frames fed over {:.2}s, {dropped} dropped after warm-up, \
+         {chunks} chunk(s) written ({bytes} bytes)",
+        elapsed
     );
     assert_eq!(
         dropped, 0,
         "the feed dropped {dropped} of {fed} frames after warm-up: at 4K60 the encoder's queue is \
-         two deep, and a pipeline that keeps up fills it only in a burst"
+         as deep as the capture ring, and a pipeline that keeps up fills it only in a burst"
     );
     assert!(
         chunks > 0,
@@ -267,7 +328,7 @@ fn a_4k_60fps_recording_drops_nothing_across_a_segment_boundary() {
     let _hardware = HARDWARE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some((textures, _device)) = capture_inputs() else {
+    let Some((mut textures, _device)) = capture_inputs(false) else {
         return;
     };
     let bin = FfmpegBinaries::discover(None).expect("ffmpeg on PATH");
@@ -294,18 +355,23 @@ fn a_4k_60fps_recording_drops_nothing_across_a_segment_boundary() {
         "a zero-copy configuration is spawned for textures"
     );
 
+    let scheduling = replayed_capture::platform::enter_capture_task();
+    eprintln!("4K60 multimedia scheduling: {}", scheduling.is_some());
     let mut capture = Capture::new(FPS);
     while capture.started.elapsed() < WARM_UP {
-        submit_frame(&mut encoder, &mut capture, &textures);
+        submit_frame(&mut encoder, &mut capture, &mut textures);
     }
     let baseline = encoder.dropped_frames();
+    let warmup = capture.begin_measurement();
 
     let measured = Instant::now();
     while measured.elapsed() < Duration::from_secs(10) {
-        submit_frame(&mut encoder, &mut capture, &textures);
+        submit_frame(&mut encoder, &mut capture, &mut textures);
     }
-    let dropped = encoder.dropped_frames() - baseline;
-    let fed = capture.index;
+    let dropped = encoder.dropped_frames() - baseline + capture.ring_misses;
+    let fed = capture.index - warmup;
+    let elapsed = measured.elapsed().as_secs_f64();
+    capture.report(warmup);
     encoder
         .finish()
         .unwrap_or_else(|err| panic!("the recording did not finish cleanly: {err:#}"));
@@ -318,7 +384,7 @@ fn a_4k_60fps_recording_drops_nothing_across_a_segment_boundary() {
     eprintln!(
         "4K60 recording: {fed} frames fed over {:.2}s, {dropped} dropped after warm-up, \
          {segments} segment(s) written",
-        measured.elapsed().as_secs_f64()
+        elapsed
     );
     assert_eq!(
         dropped, 0,
@@ -339,7 +405,7 @@ fn a_4k_60fps_recording_drops_nothing_across_a_segment_boundary() {
 /// pipe unread for as long as the assembly takes, ffmpeg's stdout write blocks, and — with the
 /// muxer's packet queue at ffmpeg's default of eight packets — ffmpeg stops reading `pipe:0` too.
 /// The video queue (four encoded chunks, ~67ms at 60fps) then fills, the hardware encoder's
-/// two-deep feed fills behind it, and the recording drops a burst of frames while the user is only
+/// input queue fills behind it, and the recording drops a burst of frames while the user is only
 /// taking a clip.
 ///
 /// The stall here is deliberate and in the reader: the encoder side is exactly the shipping path,
@@ -349,12 +415,9 @@ fn a_stalled_output_reader_does_not_cost_the_encoder_frames() {
     let _hardware = HARDWARE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some((_plain, device)) = capture_inputs() else {
+    let Some((mut textures, _device)) = capture_inputs(true) else {
         return;
     };
-    let textures = (0..HANDOVER_RING)
-        .map(|phase| painted_texture(&device, phase as u32))
-        .collect::<Vec<_>>();
     let bin = FfmpegBinaries::discover(None).expect("ffmpeg on PATH");
     let dir = tempfile::tempdir().expect("a scratch directory");
     let mut cfg = EncodeConfig::hardware(
@@ -401,41 +464,56 @@ fn a_stalled_output_reader_does_not_cost_the_encoder_frames() {
         bytes
     });
 
+    let scheduling = replayed_capture::platform::enter_capture_task();
+    eprintln!("4K60 multimedia scheduling: {}", scheduling.is_some());
     let mut capture = Capture::new(FPS);
     while capture.started.elapsed() < WARM_UP {
-        submit_frame(&mut encoder, &mut capture, &textures);
+        submit_frame(&mut encoder, &mut capture, &mut textures);
     }
     let baseline = encoder.dropped_frames();
+    let warmup = capture.begin_measurement();
 
     let mut at_stall = None;
     let mut at_resume = None;
     let measured = Instant::now();
     while measured.elapsed() < Duration::from_secs(8) {
-        submit_frame(&mut encoder, &mut capture, &textures);
-        let dropped = encoder.dropped_frames();
+        submit_frame(&mut encoder, &mut capture, &mut textures);
+        let dropped = encoder.dropped_frames() + capture.ring_misses;
         if at_stall.is_none() && stalling.load(Ordering::SeqCst) {
-            at_stall = Some(dropped);
+            at_stall = Some((dropped, capture.index - warmup));
         } else if at_stall.is_some() && at_resume.is_none() && !stalling.load(Ordering::SeqCst) {
-            at_resume = Some(dropped);
+            at_resume = Some((dropped, capture.index - warmup));
         }
     }
-    let dropped = encoder.dropped_frames() - baseline;
-    let stalled = at_stall.expect("the reader's stall fell inside the measured window") - baseline;
-    let resumed = at_resume.expect("the reader came back inside the measured window") - baseline;
+    let dropped = encoder.dropped_frames() - baseline + capture.ring_misses;
+    let (stalled, before_count) =
+        at_stall.expect("the reader's stall fell inside the measured window");
+    let (resumed, resume_count) =
+        at_resume.expect("the reader came back inside the measured window");
+    let stalled = stalled - baseline;
+    let resumed = resumed - baseline;
     let after = dropped - resumed;
-    let fed = capture.index;
+    let stream_seconds = capture.started.elapsed().as_secs_f64();
+    let fed = capture.index - warmup;
+    let elapsed = measured.elapsed().as_secs_f64();
+    capture.report(warmup);
     encoder
         .finish()
         .unwrap_or_else(|err| panic!("the recording did not finish cleanly: {err:#}"));
     let bytes = reader.join().expect("the output reader");
+    eprintln!(
+        "4K60 submissions: {before_count} before, {} during, {} after stall",
+        resume_count - before_count,
+        fed - resume_count,
+    );
 
     eprintln!(
         "4K60 recording with a 2s reader stall: {fed} frames fed over {:.2}s, \
          {dropped} dropped after warm-up ({stalled} before the stall, {} during it, {after} \
          after the reader resumed), {bytes} byte(s) read ({:.2} MB/s)",
-        measured.elapsed().as_secs_f64(),
+        elapsed,
         resumed - stalled,
-        bytes as f64 / measured.elapsed().as_secs_f64() / 1_000_000.0
+        bytes as f64 / stream_seconds / 1_000_000.0
     );
     assert!(
         bytes > 0,

@@ -21,6 +21,43 @@ pub struct ClipOrganization {
 }
 
 impl Store {
+    /// An editor can outlive a removed row whose numeric id has since been reused.
+    pub fn is_active_video(&self, id: i64, created_at_ms: i64) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM clips
+             WHERE id = ?1 AND created_at = ?2 AND kind = 'clip'
+               AND NOT EXISTS (SELECT 1 FROM clip_trash WHERE clip_id = ?1)",
+            )?
+            .exists(params![id, created_at_ms])?)
+    }
+
+    /// Protect all the sources of a local edit together, or none. Check the original
+    /// timestamp as well as the id because a removed row's id can be reused.
+    pub fn protect_project_sources(&self, sources: &[(i64, i64)]) -> Result<()> {
+        ensure!(
+            (1..=64).contains(&sources.len()),
+            "Select 1 to 64 video clips."
+        );
+        let tx = self.immediate_tx()?;
+        {
+            let mut mark = tx.prepare(
+                "UPDATE clips SET favourite = 1
+                 WHERE id = ?1 AND created_at = ?2 AND kind = 'clip'
+                   AND NOT EXISTS (SELECT 1 FROM clip_trash WHERE clip_id = ?1)",
+            )?;
+            for &(id, created) in sources {
+                ensure!(
+                    mark.execute(params![id, created])? == 1,
+                    "A project clip changed, was deleted or is not a video. Check the library."
+                );
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// One statement for a consistent snapshot, reading only the two metadata tables.
     pub fn clip_organization(&self) -> Result<Vec<ClipOrganization>> {
         let mut stmt = self.conn.prepare(
@@ -52,11 +89,25 @@ impl Store {
 
     /// Move to trash or restore. Repeating the operation preserves the original timestamp.
     pub fn set_clip_trashed(&self, id: i64, trashed: bool) -> Result<()> {
+        self.set_trashed(id, None, trashed)
+    }
+
+    /// Check the version shown to the user while holding the same writer lock.
+    pub fn set_clip_trashed_if_current(
+        &self,
+        id: i64,
+        created_at_ms: i64,
+        trashed: bool,
+    ) -> Result<()> {
+        self.set_trashed(id, Some(created_at_ms), trashed)
+    }
+
+    fn set_trashed(&self, id: i64, created_at_ms: Option<i64>, trashed: bool) -> Result<()> {
         let tx = self.immediate_tx()?;
         ensure!(
-            tx.prepare("SELECT 1 FROM clips WHERE id = ?1")?
-                .exists([id])?,
-            "clip #{id} does not exist"
+            tx.prepare("SELECT 1 FROM clips WHERE id = ?1 AND (?2 IS NULL OR created_at = ?2)")?
+                .exists(params![id, created_at_ms])?,
+            "clip #{id} does not exist or has changed"
         );
         if trashed {
             tx.execute(
@@ -74,13 +125,36 @@ impl Store {
     /// Add to or remove from one named collection. Membership changes are idempotent.
     /// A missing or trashed item aborts the entire selection, including earlier changes.
     pub fn update_collection(&self, ids: &[i64], name: &str, add: bool) -> Result<()> {
+        self.edit_collection(ids.iter().map(|&id| (id, None)), name, add)
+    }
+
+    /// All selected items must still be the originals, including screenshots.
+    pub fn update_collection_if_current(
+        &self,
+        sources: &[(i64, i64)],
+        name: &str,
+        add: bool,
+    ) -> Result<()> {
+        self.edit_collection(
+            sources.iter().map(|&(id, stamp)| (id, Some(stamp))),
+            name,
+            add,
+        )
+    }
+
+    fn edit_collection(
+        &self,
+        ids: impl ExactSizeIterator<Item = (i64, Option<i64>)> + Clone,
+        name: &str,
+        add: bool,
+    ) -> Result<()> {
         ensure!(
             (1..=MAX_COLLECTION_BATCH).contains(&ids.len()),
             "select 1–{MAX_COLLECTION_BATCH} clips or screenshots"
         );
         let mut seen = HashSet::with_capacity(ids.len());
         ensure!(
-            ids.iter().all(|&id| id > 0 && seen.insert(id)),
+            ids.clone().all(|(id, _)| id > 0 && seen.insert(id)),
             "clip ids must be positive and unique"
         );
         ensure!(
@@ -96,7 +170,7 @@ impl Store {
         let tx = self.immediate_tx()?;
         {
             let mut active = tx.prepare(
-                "SELECT 1 FROM clips WHERE id = ?1
+                "SELECT 1 FROM clips WHERE id = ?1 AND (?2 IS NULL OR created_at = ?2)
                  AND NOT EXISTS (SELECT 1 FROM clip_trash WHERE clip_id = ?1)",
             )?;
             let mut edit = tx.prepare(if add {
@@ -105,8 +179,11 @@ impl Store {
             } else {
                 "DELETE FROM clip_collections WHERE clip_id = ?1 AND name = ?2"
             })?;
-            for &id in ids {
-                ensure!(active.exists([id])?, "clip #{id} is missing or in trash");
+            for (id, created_at_ms) in ids {
+                ensure!(
+                    active.exists(params![id, created_at_ms])?,
+                    "clip #{id} is missing or in trash, or has changed"
+                );
                 edit.execute(params![id, name])?;
             }
         }

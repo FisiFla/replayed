@@ -297,13 +297,13 @@
      */
     onSaved?: () => void;
     /**
-     * The two keys the Capture group shares with this panel, as that group last read them.
+     * Values shared with Capture and the settings backup, as last read from disk.
      *
-     * When Capture saves a new frame rate or size, this panel's picture of the file is stale; a
+     * When another section saves video settings, this panel has stale values and a
      * change here moves the baseline (and the draft, if the user had not edited it) so the panel
      * shows what the file says and only a real edit here is written back.
      */
-    shared?: { fps: number; output_size: string } | null;
+    shared?: Pick<EncoderSettings, 'fps' | 'output_size' | 'bitrate_kbps'> | null;
   }
 
   let { source, onSaved = () => {}, shared = null }: Props = $props();
@@ -369,7 +369,7 @@
     audioBitrateText = String(from.audio_bitrate_kbps);
   }
 
-  // The Capture group saved a frame rate or size: take it as the new baseline, and show it
+  // Use the new video settings as the baseline and show each saved value
   // unless the user has edited that field here, in which case the edit stays and is still sent.
   $effect(() => {
     const incoming = shared;
@@ -377,6 +377,10 @@
     untrack(() => {
       if (saved === null) return;
       const next = { ...saved };
+      if (incoming.bitrate_kbps !== saved.bitrate_kbps) {
+        if (parseNumber(bitrateText) === saved.bitrate_kbps) bitrateText = String(incoming.bitrate_kbps);
+        next.bitrate_kbps = incoming.bitrate_kbps;
+      }
       if (incoming.fps !== saved.fps) {
         if (fps === saved.fps) fps = incoming.fps;
         next.fps = incoming.fps;

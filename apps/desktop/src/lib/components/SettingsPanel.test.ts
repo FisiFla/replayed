@@ -30,12 +30,14 @@ function settings(overrides: Partial<SettingsDto> = {}): SettingsDto {
     fps: 60,
     output_size: '',
     mic_enabled: false,
+    mic_force_mono: false,
     mic_device: '',
-    output_device: '', application_audio: '',
+    output_device: '', application_audio: '', game_audio: 'app', audio_enabled: true,
     save_session: false,
     auto_record: false,
     clip_hotkey: 'Ctrl+F8',
-    start_with_system: false,
+    toggle_recording_hotkey: '', bookmark_hotkey: '', screenshot_hotkey: '',
+    start_with_system: false, watch_on_launch: false, warcraft_logs_enabled: false, clip_notifications: true, event_notifications: false,
     bitrate_kbps: 20_000,
     quality: 'balanced',
     capture_monitor: 0,
@@ -118,11 +120,97 @@ describe('the automatic-recording section', () => {
     select.dispatchEvent(new Event('change', { bubbles: true }));
   }
 
+  it('adds encounter support to the draft only and keeps its native folder request separate', async () => {
+    const { target, onApply, refresh } = await mountPanel(settings({ watch_games: [CS2] }));
+    const wow = { name: 'World of Warcraft', exe: 'Wow.exe', signal: 'process' } as const;
+    const add = () => target.querySelector<HTMLButtonElement>('[aria-label="Add World of Warcraft"]');
+    add()!.click();
+    await settle();
+    expect(add()).toBeNull();
+    expect(listed(target)).toContain(wow.name);
+    chooseMode(target, wow, 'highlights');
+    await settle();
+    expect(text(target)).toContain('boss defeated');
+    expect(text(target)).toContain('encounter failed');
+    expect(text(target)).not.toContain('install the game integration below');
+    expect(onApply).not.toHaveBeenCalled();
+    button(target, 'Choose Logs folder')!.click();
+    expect(onApply).toHaveBeenCalledWith({ warcraft_logs_enabled: true });
+    refresh(settings({ watch_games: [CS2], warcraft_logs_enabled: true }));
+    await settle();
+    expect(listed(target)).toContain(wow.name);
+    button(target, 'Disconnect logs')!.click();
+    expect(onApply).toHaveBeenCalledWith({ warcraft_logs_enabled: false });
+  });
+
+  it('never widens recording to desktop sound without an explicit change', async () => {
+    const { target, onApply, refresh } = await mountPanel(settings());
+    const select = target.querySelector<HTMLSelectElement>('[aria-describedby="audio-mode-help"]')!;
+    const set = async (value: string) => {
+      select.value = value;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      await tick();
+    };
+    expect(select.value).toBe('app');
+    expect(text(target)).toContain('its track stays silent');
+    await set('system');
+    expect(text(target)).toContain('including calls and notifications');
+    button(target, 'Apply capture')!.click();
+    expect(onApply).toHaveBeenLastCalledWith({ game_audio: 'system' });
+    refresh(settings({ game_audio: 'system' }));
+    await tick();
+    await set('off');
+    button(target, 'Apply capture')!.click();
+    expect(onApply).toHaveBeenLastCalledWith({ audio_enabled: false });
+    refresh(settings({ game_audio: 'system', audio_enabled: false }));
+    await tick();
+    await set('app');
+    button(target, 'Apply capture')!.click();
+    expect(onApply).toHaveBeenLastCalledWith({ audio_enabled: true, game_audio: 'app' });
+  });
+
+  it('shows Force mono only for an enabled mic and keeps the preference when the mic is off', async () => {
+    const { target, onApply, refresh } = await mountPanel(settings());
+    const mic = [...target.querySelectorAll('label.check')]
+      .find((label) => label.textContent?.includes('Record microphone'))!.querySelector('input')!;
+    const mono = () => target.querySelector<HTMLInputElement>('[aria-describedby="mic-mono-help"]');
+    expect(mono()).toBeNull();
+    mic.click();
+    await tick();
+    expect(mono()!.checked).toBe(false);
+    mono()!.click();
+    await tick();
+    button(target, 'Apply capture')!.click();
+    expect(onApply).toHaveBeenLastCalledWith({ mic_enabled: true, mic_force_mono: true });
+    refresh(settings({ mic_enabled: true, mic_force_mono: true }));
+    await tick();
+    mic.click();
+    await tick();
+    expect(mono()).toBeNull();
+    button(target, 'Apply capture')!.click();
+    expect(onApply).toHaveBeenLastCalledWith({ mic_enabled: false });
+    refresh(settings({ mic_force_mono: true }));
+    await tick();
+    mic.click();
+    await tick();
+    expect(mono()!.checked).toBe(true);
+  });
+
+  it('blocks conflicting audio tracks until the operator explicitly clears them', async () => {
+    const { target } = await mountPanel(settings({ application_audio: 'Chat.exe' }));
+    const select = target.querySelector<HTMLSelectElement>('[aria-describedby="audio-mode-help"]')!;
+    select.value = 'system';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    await tick();
+    expect(button(target, 'Apply capture')!.disabled).toBe(true);
+    expect(field(target, 'Separate application audio')!.value).toBe('Chat.exe');
+  });
+
   it('keeps unsaved privacy and hotkey edits while applying another section', async () => {
     const saved = settings({ application_audio: 'Discord.exe' });
     const { target, onApply, refresh } = await mountPanel(saved);
     const appAudio = field(target, 'Separate application audio')!;
-    const chord = field(target, 'Chord')!;
+    const chord = field(target, 'Save clip')!;
     appAudio.value = '';
     appAudio.dispatchEvent(new Event('input', { bubbles: true }));
     chord.value = ' shift+ctrl+q ';
@@ -140,7 +228,7 @@ describe('the automatic-recording section', () => {
     refresh(settings({ watch_games }));
     await tick();
     expect(chord.value).toBe(' shift+ctrl+q ');
-    button(target, 'Apply hotkey')!.click();
+    button(target, 'Apply hotkeys')!.click();
     expect(onApply).toHaveBeenLastCalledWith({ clip_hotkey: 'Ctrl+Shift+Q' });
     refresh(settings({ watch_games, clip_hotkey: 'Ctrl+Shift+Q' }));
     await tick();
@@ -215,6 +303,60 @@ describe('the automatic-recording section', () => {
     }] });
   });
 
+  it.each(['full_session', 'full_match'] as const)('opts into separate %s clips and keeps the recording mode', async (mode) => {
+    const { target, onApply, refresh } = await mountPanel(settings({ auto_record: true }));
+    const option = (name: string) => target.querySelector<HTMLInputElement>(
+      '[aria-label="' + name + ' for Counter-Strike 2"]',
+    )!;
+    const click = async (label: string) => {
+      option(label).click();
+      await tick();
+    };
+    const automatic = 'Save automatic clips';
+    chooseMode(target, CS2, mode);
+    await tick();
+    expect(option(automatic).checked).toBe(false);
+    expect(option('Save kill')).toBeNull();
+    await click(automatic);
+    expect(!!option('Save game end')).toBe(mode === 'full_session');
+    for (const kind of ['kill', 'death', 'assist']) await click('Save ' + kind);
+    expect(option(automatic).checked).toBe(false);
+    expect(applyAutomatic(target)!.disabled).toBe(false);
+    await click('Save headshot');
+    expect(option(automatic).checked).toBe(true);
+
+    for (const [side, invalid, valid] of [['before', '121', '120'], ['after', '61', '60']] as const) {
+      const input = option('Seconds ' + side + ' headshot');
+      for (const value of ['', invalid, '1.5', valid]) {
+        input.value = value;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        await tick();
+        expect(applyAutomatic(target)!.disabled).toBe(value !== valid);
+      }
+    }
+
+    chooseMode(target, CS2, 'manual');
+    await tick();
+    expect(option(automatic)).toBeNull();
+    chooseMode(target, CS2, mode);
+    await tick();
+    expect(option('Seconds before headshot').value).toBe('120');
+    await click(automatic);
+    applyAutomatic(target)!.click();
+    expect(onApply).toHaveBeenLastCalledWith({ watch_games: [LEAGUE, { ...CS2, capture: { mode, events: [] } }] });
+    await click(automatic);
+    applyAutomatic(target)!.click();
+    const watch_games = [LEAGUE, { ...CS2, capture: {
+      mode, events: [{ kind: 'headshot', pre_seconds: 120, post_seconds: 60 }],
+    } }];
+    expect(onApply).toHaveBeenLastCalledWith({ watch_games });
+    refresh(settings({ auto_record: true, watch_games }));
+    await tick();
+    expect(option(automatic).checked).toBe(true);
+    applyAutomatic(target)!.click();
+    expect(onApply).toHaveBeenLastCalledWith({});
+  });
+
   it('offers only match-wide Rocket League events and opts into goals first', async () => {
     const rocket = { ...CS2, exe: 'ROCKETleague.exe', name: 'Rocket League' };
     const { target, onApply } = await mountPanel(settings({ watch_games: [rocket] }));
@@ -228,10 +370,17 @@ describe('the automatic-recording section', () => {
     );
     expect(save('goal')?.checked).toBe(true);
     expect(save('kill')).toBeNull();
-    expect(save('crossbar hit')?.checked).toBe(false);
+    for (const label of ['crossbar hit', 'goal save', 'demolition', 'goal assist']) {
+      expect(save(label)?.checked).toBe(false);
+    }
+    save('goal save')!.click();
+    await tick();
     applyAutomatic(target)!.click();
     expect(onApply).toHaveBeenCalledWith({ watch_games: [{ ...rocket,
-      capture: { mode: 'highlights', events: [{ kind: 'goal', pre_seconds: 30, post_seconds: 5 }] },
+      capture: { mode: 'highlights', events: [
+        { kind: 'goal', pre_seconds: 30, post_seconds: 5 },
+        { kind: 'save', pre_seconds: 30, post_seconds: 5 },
+      ] },
     }] });
   });
 
@@ -240,6 +389,11 @@ describe('the automatic-recording section', () => {
     const { target, onApply } = await mountPanel(settings({ watch_games: [other, LEAGUE] }));
     const select = target.querySelector<HTMLSelectElement>('[aria-label="Capture mode for Other"]')!;
     expect([...select.options].map((o) => o.value)).toEqual(['default', 'manual', 'full_session']);
+    chooseMode(target, other, 'full_session');
+    await tick();
+    expect(target.querySelector('[aria-label="Save automatic clips for Other"]')).toBeNull();
+    chooseMode(target, other, 'default');
+    await tick();
     chooseMode(target, LEAGUE, 'highlights');
     await tick();
     expect(target.querySelector('[aria-label="Save pentakill for League of Legends"]')).not.toBeNull();
@@ -388,11 +542,11 @@ describe('the automatic-recording section', () => {
     });
     await settle();
 
-    expect(text(target)).toContain('In force now: Ctrl+F8');
-    field(target, 'Chord')!.value = ' shift+ctrl+q ';
-    field(target, 'Chord')!.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(text(target)).toContain('current clip hotkey is Ctrl+F8');
+    field(target, 'Save clip')!.value = ' shift+ctrl+q ';
+    field(target, 'Save clip')!.dispatchEvent(new Event('input', { bubbles: true }));
     await settle();
-    button(target, 'Apply hotkey')!.click();
+    button(target, 'Apply hotkeys')!.click();
     await settle();
 
     expect(onApply.mock.calls[0]![0]).toEqual({ clip_hotkey: 'Ctrl+Shift+Q' });
@@ -400,13 +554,56 @@ describe('the automatic-recording section', () => {
 
   it('refuses a chord the backend could not install, before sending it', async () => {
     const { target, onApply } = await mountPanel(settings());
-    field(target, 'Chord')!.value = 'Ctrl+Hovercraft';
-    field(target, 'Chord')!.dispatchEvent(new Event('input', { bubbles: true }));
+    field(target, 'Save clip')!.value = 'Ctrl+Hovercraft';
+    field(target, 'Save clip')!.dispatchEvent(new Event('input', { bubbles: true }));
     await settle();
 
     expect(text(target)).toContain('is not a key');
-    expect(button(target, 'Apply hotkey')!.disabled).toBe(true);
+    expect(button(target, 'Apply hotkeys')!.disabled).toBe(true);
     expect(onApply).not.toHaveBeenCalled();
+  });
+
+  it('edits all optional hotkeys together, keeping drafts through unrelated saves', async () => {
+    const saved = settings({ bookmark_hotkey: 'Ctrl+F9', screenshot_hotkey: 'Alt+S' });
+    const { target, onApply, refresh } = await mountPanel(saved);
+    const apply = button(target, 'Apply hotkeys')!;
+    const edit = (label: string, value: string) => {
+      const input = field(target, label)!;
+      input.value = value;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    expect(field(target, 'Add bookmark')!.value).toBe('Ctrl+F9');
+    expect(field(target, 'Take screenshot')!.value).toBe('Alt+S');
+    expect(text(target)).toContain('Quit and reopen');
+    edit('Start or stop', ' ctrl + f9 ');
+    await tick();
+    expect(apply.disabled).toBe(true);
+    expect(text(target)).toContain('both use Ctrl+F9');
+    edit('Add bookmark', 'shift+alt+b');
+    edit('Take screenshot', ' ');
+    refresh({ ...saved, fps: 30 });
+    await tick();
+    expect(apply.disabled).toBe(false);
+    apply.click();
+    expect(onApply).toHaveBeenCalledWith({
+      toggle_recording_hotkey: 'Ctrl+F9', bookmark_hotkey: 'Alt+Shift+B', screenshot_hotkey: '',
+    });
+    refresh({ ...saved, fps: 30, ...onApply.mock.calls[0]![0] });
+    await tick();
+    expect(field(target, 'Start or stop')!.value).toBe('Ctrl+F9');
+    expect(field(target, 'Add bookmark')!.value).toBe('Alt+Shift+B');
+    expect(field(target, 'Take screenshot')!.value).toBe('');
+  });
+
+  it('keeps game event notifications opt-in and saves both controls independently of capture', async () => {
+    const { target, onApply } = await mountPanel(settings());
+    const boxes = target.querySelectorAll<HTMLInputElement>('#settings-notifications input[type=checkbox]');
+    expect([...boxes].map((box) => box.checked)).toEqual([true, false]);
+    boxes[0]!.click();
+    boxes[1]!.click();
+    await settle();
+    button(target, 'Apply notifications')!.click();
+    expect(onApply).toHaveBeenCalledWith({ clip_notifications: false, event_notifications: true });
   });
 
   it('persists the start-with-Windows switch on its own Apply', async () => {
@@ -425,11 +622,31 @@ describe('the automatic-recording section', () => {
     expect(onApply.mock.calls[0]![0]).toEqual({ start_with_system: true });
   });
 
+  it('requires explicit launch consent and clears it when automatic recording is disabled', async () => {
+    const { target, onApply, refresh } = await mountPanel(settings());
+    const auto = target.querySelector<HTMLInputElement>('#settings-automatic input[type=checkbox]')!;
+    const launch = target.querySelector<HTMLInputElement>('[aria-describedby="launch-watcher-note"]')!;
+    expect(launch.disabled).toBe(true);
+    auto.click();
+    await tick();
+    expect(launch.checked).toBe(false);
+    launch.click();
+    await tick();
+    applyAutomatic(target)!.click();
+    expect(onApply).toHaveBeenLastCalledWith({ auto_record: true, watch_on_launch: true });
+    refresh(settings({ auto_record: true, watch_on_launch: true }));
+    await settle();
+    auto.click();
+    await tick();
+    expect(launch.checked).toBe(false);
+    expect(launch.disabled).toBe(true);
+    applyAutomatic(target)!.click();
+    expect(onApply).toHaveBeenLastCalledWith({ auto_record: false, watch_on_launch: false });
+  });
+
   it('sends the toggles alone when only a toggle changed', async () => {
     const { target, onApply } = await mountPanel(settings());
-    const toggles = [...target.querySelectorAll<HTMLInputElement>('input[type=checkbox]')];
-    // The automatic section's two checkboxes are the last two of the panel.
-    const autoRecord = toggles[toggles.length - 2]!;
+    const autoRecord = target.querySelector<HTMLInputElement>('#settings-automatic input[type=checkbox]')!;
     autoRecord.checked = true;
     autoRecord.dispatchEvent(new Event('change', { bubbles: true }));
     await settle();

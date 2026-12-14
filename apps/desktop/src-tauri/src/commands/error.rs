@@ -37,6 +37,8 @@ pub enum ErrorCode {
     /// done: the caller has to stop the recording, or say that stopping it is fine, first. The
     /// update install asks (`prepare_for_update`), because the installer ends this process.
     RecordingActive,
+    /// A manual or automatic review already owns the session scanner.
+    ScanBusy,
     /// A filesystem operation failed.
     Io,
 }

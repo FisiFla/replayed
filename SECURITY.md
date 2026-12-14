@@ -40,6 +40,13 @@ loopback — **with one exception, the update check, described below**.
   process using the same name can impersonate the game. The reader sends no payload,
   accepts bounded JSON objects, and retains no player identity in emitted events. Enabling
   the game's own socket can allow other clients to send commands. Replayed never enables it.
+- the **World of Warcraft Retail reader** is disabled by default. It requires a local
+  Logs folder, automatic recording, a qualifying `Wow.exe` profile and a running
+  process with that image name. It reads only recognised combat log filenames. Like
+  other process-name checks, this does not authenticate the game or log writer. A
+  local writer can forge markers or trigger recordings. The reader bounds the scan,
+  validates records, and emits no raw fields or names. Log rotation, invalid data and
+  interrupted encounters can end a match without a result. No API connection is needed.
 - the **audio transport to ffmpeg** — a link the encoder listens on and the ffmpeg child
   dials, and the encoder uses a connection only if the operating system says its peer **is
   the child it spawned**. Loopback is not enough: another program on the machine that dials
@@ -301,7 +308,7 @@ treated as untrusted input, not as the application.
   The Rust shell mediates folder selection, notifications and updates. No filesystem,
   shell, HTTP, dialog, notification or updater plugin commands are granted to the page.
   The CSP limits `connect-src` to `ipc: http://ipc.localhost`.
-- **The asset protocol is the window's only read channel**, so its scope is the boundary.
+- **The asset protocol serves managed media.**
   The static scope is the default layout
   (`$LOCALDATA/replayed/clips/**`, `$LOCALDATA/replayed/thumbnails/**`) and the runtime
   scope is set to the resolved clips directory and thumbnails
@@ -310,6 +317,25 @@ treated as untrusted input, not as the application.
   and the approval is a directory the **user picked in a native folder picker the backend
   runs** (`choose_clips_dir` / `pick_clips_folder` / `approve_clips_root` /
   `clips_dir_allowed`). A path the webview names is not one it may name for itself.
+- **Full-session playback** grants a file at a time. Rust checks the indexed session ID,
+  start time, local path, ownership and recorded size of a closed MP4. Only that file
+  enters the runtime asset scope. Closing the player releases its media element.
+  The file grant lasts for the app process. The sessions directory, import source
+  and backup directories are never added to asset scope by these operations.
+  Frame previews and visual scans return rendered results through commands.
+- **Overlay commands are restricted by window label** in `src-tauri/src/overlay.rs`.
+  Only the main window has the default core capability. Status and dashboard
+  windows can request live recording status. Dashboards also receive aggregate
+  clip usage, the storage cap, counts of running and failed event sources and the
+  active recording ID. Clip and bookmark requests require the current dashboard,
+  an explicit controls setting and a matching recording ID. These commands return
+  no file paths. Camera windows can additionally
+  report camera readiness and loss. A camera is enabled by the person at the
+  machine during a recording, asks for video only and closes with that recording.
+  Replayed requires native confirmation that a previous camera window was
+  destroyed before starting another recording, including automatic restarts.
+  The chosen device ID stays in the camera window. These ordinary desktop windows
+  and system notifications can appear in a monitor recording.
 - **The webview cannot forge log lines.** What arrives from the webview is untrusted text, so
   it is flattened to one line and capped: control characters, a newline among them, become
   spaces, and every frontend line is tagged `[webview]` so a forged backend line is
@@ -411,6 +437,50 @@ League, the match scoreboard with every player's name, champion, team and an `is
 flag. The GSI token and the footage are never in the index or the log.
 
 ---
+
+## Import, backup and local projects
+
+- The import command accepts a job identifier. The native picker supplies the file.
+  A selected local MP4 passes to FFmpeg and FFprobe through an open file descriptor.
+  The reader is restricted to that descriptor and the MOV demuxer with external
+  references disabled. The app copies supported H.264 and optional AAC packets
+  into a private staging directory, checks the streams and decodes the copy
+  before publishing it without replacement. File length, duration, stream count,
+  dimensions, space and execution time are bounded. The media parser still handles
+  untrusted bytes. Use current reviewed binaries and import from trusted sources.
+- Reconnecting a file requires a native file selection. The destination comes
+  from an eligible, unambiguous missing entry in a configured recording root.
+  Replayed checks the recorded size, PNG or MP4 structure and any known video
+  duration (within 250 ms). A new SHA-256 digest verifies the copy. The index
+  has no original digest, so this cannot authenticate a selected original.
+  Replayed rechecks the directory and entry and refuses to replace existing
+  files. Keep the original until you have checked playback.
+- Backup and restore use an explicit native directory selection, a recording
+  lock, a bounded typed manifest and SHA-256 per managed file. Restore requires
+  an empty library. It rebuilds paths in the current media roots, checks local
+  files, links and references and commits the metadata in one transaction.
+  A checksum detects accidental corruption. A person able to replace a backup
+  can replace its manifest too. Only restore trusted, private copies. Backups
+  are unencrypted and include player data and recently deleted items.
+- Recording setup export reads an allowlist of saved settings. The unencrypted
+  JSON includes game labels, executable basenames, profiles, shortcuts and video
+  presets. Keep sensitive text out of game labels. Native pickers select the
+  folder or file. The reader caps the file at 256 KiB and rejects unknown fields.
+  Preview has no side effects on the recorder. Applying selected groups uses the
+  normal settings validators. It cannot grant a new media path or enable the mic.
+- Edits use private working folders and publish finished files without replacing
+  anything at the destination. Cleanup skips files and folders it cannot identify.
+  A partial output can remain for manual review. These guards address ordinary
+  file replacement and concurrent edits. Someone running as the same user can
+  still modify files, including content already open for reading.
+- Edit projects and small visual templates live in the local webview profile.
+  They are outside the backup. A project stores cuts and clip identities.
+  Saving one marks the referenced source videos as favourites. The user can
+  still delete the originals. Visual cues can include pixels from a recording.
+  A selected Dota match file is processed locally. No action counter reads input.
+- An ordinary quit requests cancellation and allows five seconds for transfer
+  cleanup before continuing. A crash, a forced exit or stalled storage can leave
+  an unfinished copy. Keep the original until restore and playback are verified.
 
 ## Supply chain
 

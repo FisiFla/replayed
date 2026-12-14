@@ -52,6 +52,73 @@ fn fixture(dir: &std::path::Path) -> std::path::PathBuf {
 }
 
 #[test]
+fn recording_inputs_reject_a_still_image_but_the_image_probe_accepts_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = ffmpeg();
+    let src = fixture(dir.path());
+    let image = dir.path().join("frame.jpg");
+    edit::thumbnail(&bin, &src, 100, &image).unwrap();
+    assert_eq!(
+        MediaInfo::probe(&bin, &image).unwrap().video.unwrap().codec,
+        "mjpeg"
+    );
+    assert!(MediaInfo::probe_recording(&bin, &image).is_err());
+    assert!(replayed_media::probe::stream_layout(&bin, &image).is_err());
+    assert!(replayed_media::probe::keyframes_before(&bin, &image, &[0]).is_err());
+    let invalid = dir.path().join("second.jpg");
+    assert!(edit::thumbnail(&bin, &image, 0, &invalid).is_err());
+    assert!(!invalid.exists());
+    let list = dir.path().join("segments.txt");
+    edit::write_concat_list(&[image], &list).unwrap();
+    assert!(edit::concat_lossless(&bin, &list, &dir.path().join("joined.mp4")).is_err());
+}
+
+#[test]
+fn editing_never_replaces_or_unlinks_an_occupied_scratch_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = ffmpeg();
+    let src = fixture(dir.path());
+    let before = std::fs::read(&src).unwrap();
+    let marks = [edit::Chapter {
+        start_ms: 0,
+        title: "Opening".into(),
+    }];
+    let levels = [edit::SequencePiece {
+        path: src.clone(),
+        duration_ms: 3000,
+        levels: vec![(0, 5000)],
+    }];
+    // Test the last step first, leaving each occupied path in place for the next one.
+    for extension in [
+        "chapters.mp4",
+        "levels.txt",
+        "chapters.txt",
+        "concat.txt",
+        "jpg",
+    ] {
+        let occupied = src.with_extension(extension);
+        std::fs::write(&occupied, b"existing").unwrap();
+        match extension {
+            "concat.txt" => {
+                assert!(edit::write_concat_list(std::slice::from_ref(&src), &occupied).is_err());
+            }
+            "jpg" => assert!(edit::thumbnail(&bin, &src, 100, &occupied).is_err()),
+            _ => {
+                assert!(edit::finish_sequence(&bin, &src, &marks, 3000, &levels, 0).is_err());
+                if extension != "chapters.txt" {
+                    assert!(!src.with_extension("chapters.txt").exists());
+                }
+                if extension == "chapters.mp4" {
+                    assert!(!src.with_extension("levels.txt").exists());
+                }
+            }
+        }
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"existing");
+        assert_eq!(std::fs::read(&src).unwrap(), before);
+    }
+}
+
+#[test]
 fn remux_preserves_codec_and_produces_playable_output() {
     let dir = tempfile::tempdir().unwrap();
     let bin = ffmpeg();

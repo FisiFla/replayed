@@ -13,24 +13,27 @@
  *    turns an absolute path into the `asset:` URL that `<video>` can play, and Tauri's
  *    protocol handler checks it against the scope configured in `tauri.conf.json` (and
  *    extended at runtime in `src/lib.rs`). There is no file server in this application,
- *    and no command returns file contents.
+ *    and opening a finished session grants only that validated video file.
  * 3. **Every failed command is written to the application's log here**, by the one wrapper
  *    below, before the rejection reaches the caller. The components turn failures into a
  *    banner for whoever is in front of the window; the log is for whoever is not, and a
  *    shipped window has no console anyone can read.
  */
 
-import { type Channel, convertFileSrc, invoke as tauriInvoke } from '@tauri-apps/api/core';
+import type { Annotation, VisualRegion, VisualHit, VisualTemplate } from './visual';
+import { Channel, convertFileSrc, invoke as tauriInvoke } from '@tauri-apps/api/core';
 import type {
   AppStatus,
   ClipDto,
   SequenceCut,
+  SequenceFraming,
   CommandError,
   DeleteOutcome,
   DeleteSessionOutcome,
   ErrorCode,
   ClipAudioLayout,
   ExportAudioMix,
+  ExportVideoEdits,
   ExportOutcome,
   GsiGame,
   GsiInstallOutcome,
@@ -44,6 +47,7 @@ import type {
   UpdatePreparation,
   SessionDto,
   SessionEvent,
+  PortableSetup,
   SettingsDto,
   SettingsUpdate,
   StorageStats,
@@ -99,6 +103,27 @@ export interface EncoderCapabilities {
   max_bitrate_kbps: number;
 }
 
+export interface MissingRecording {
+  kind: 'clip' | 'session' | 'screenshot';
+  id: number;
+  stamp_ms: number;
+  name: string;
+  size_bytes: number;
+}
+
+export type TransferOperation = 'backup' | 'restore';
+export interface TransferReport {
+  folder: string | null;
+  summary: {
+    bytes: number;
+    clips: number;
+    screenshots: number;
+    sessions: number;
+    session_files: number;
+    events: number;
+  };
+}
+
 /** Which encoder the backend would use, and what it can do. */
 export interface EncoderStatus {
   /** The vendor the settings ask for — `"auto"` means "probe this machine". */
@@ -151,27 +176,60 @@ export interface DiagnosticsReport {
   log_tail: string;
 }
 
+export type OverlayMode = 'status' | 'dashboard_portrait' | 'dashboard_landscape' | 'camera' | 'camera_status';
+export interface OverlayPlacement {
+  mode: OverlayMode;
+  display: number;
+  corner: 'top_left' | 'top_right' | 'bottom_left' | 'bottom_right';
+  camera_size?: 'standard' | 'compact';
+  controls?: boolean;
+}
+export interface DashboardInfo {
+  controls: boolean;
+  run_id: number | null;
+  clip_bytes: number | null;
+  clip_limit_bytes: number;
+  sources: number;
+  failed_sources: number;
+}
+export type DashboardAction = 'clip' | 'bookmark';
+
+export interface OverlayOptions { displays: string[]; active: OverlayPlacement | null }
+
 /** The commands this window can call, as an interface. */
 export interface ClipSource {
+  overlayOptions(): Promise<OverlayOptions>;
+  setOverlay(placement: OverlayPlacement | null): Promise<void>;
+  dashboardInfo(): Promise<DashboardInfo>;
+  dashboardAction(runId: number, action: DashboardAction): Promise<void>;
+  cameraOverlayReady(): Promise<void>;
+  cameraOverlayLost(): Promise<void>;
   listClips(): Promise<ClipDto[]>;
-  setClipTrashed(id: number, trashed: boolean): Promise<void>;
-  updateCollection(ids: number[], name: string, add: boolean): Promise<void>;
+  setClipTrashed(id: number, createdAtMs: number, trashed: boolean): Promise<void>;
+  updateCollection(sources: [number, number][], name: string, add: boolean): Promise<void>;
   assembleSequence(cuts: SequenceCut[]): Promise<ClipDto>;
+  renderSequence(cuts: SequenceCut[], framing: SequenceFraming, jobId: number): Promise<ClipDto | null>;
+  protectProjectSources(sources: [number, number][]): Promise<void>;
+  importClip(jobId: number): Promise<ClipDto | null>;
+  transferLibrary(operation: TransferOperation, jobId: number, progress: (bytes: [number, number]) => void): Promise<TransferReport | null>;
+  cancelTransfer(jobId: number): Promise<void>;
   storageStats(): Promise<StorageStats>;
-  setFavourite(id: number, favourite: boolean): Promise<ClipDto>;
+  listMissing(): Promise<MissingRecording[]>;
+  reconnectRecording(item: MissingRecording, jobId: number, progress: (bytes: [number, number]) => void): Promise<boolean>;
+  setFavourite(id: number, createdAtMs: number, favourite: boolean): Promise<ClipDto>;
   /** Set the clip's display title (blank clears it). The file keeps its name. */
-  setClipTitle(id: number, title: string): Promise<ClipDto>;
+  setClipTitle(id: number, createdAtMs: number, title: string): Promise<ClipDto>;
   /** Replace the clip's tags. */
-  setClipTags(id: number, tags: string[]): Promise<ClipDto>;
+  setClipTags(id: number, createdAtMs: number, tags: string[]): Promise<ClipDto>;
   /** Put the clip's file on the system clipboard, as a file. */
-  copyClipToClipboard(id: number): Promise<void>;
+  copyClipToClipboard(id: number, createdAtMs: number): Promise<void>;
   /** Show the clip's file in the system file manager. */
-  revealClip(id: number): Promise<void>;
+  revealClip(id: number, createdAtMs: number): Promise<void>;
   /** Start a native drag of the clip's file out of the window. */
-  dragClipOut(id: number): Promise<void>;
-  trimClip(id: number, startMs: number, endMs: number): Promise<ClipDto>;
+  dragClipOut(id: number, createdAtMs: number): Promise<void>;
+  trimClip(id: number, createdAtMs: number, startMs: number, endMs: number): Promise<ClipDto>;
   thumbnail(id: number, atMs: number): Promise<ThumbnailRef>;
-  deleteClip(id: number): Promise<DeleteOutcome>;
+  deleteClip(id: number, createdAtMs: number): Promise<DeleteOutcome>;
   /**
    * Remove the index rows whose files are gone, from both libraries. This is the one command
    * that rewrites the index from the filesystem's evidence, so the Storage panel asks for
@@ -187,13 +245,15 @@ export interface ClipSource {
    * and inside the library, and they must share a stream layout — mixed codecs or sizes are
    * refused rather than concatenated into a file with a truncated track.
    */
-  combineClips(ids: number[]): Promise<ClipDto>;
+  combineClips(sources: [number, number][]): Promise<ClipDto>;
   /**
-   * Export a clip with a preset into a new file beside it. Not added to the library:
-   * an export is an artefact to upload, not more footage under the storage cap.
+   * Export a new file beside the clip. This copy stays outside the library storage cap.
+   * The IPC request contains only clip identities and typed edits.
    */
-  exportClip(id: number, preset: string, audio?: ExportAudioMix): Promise<ExportOutcome>;
-  clipAudioLayout(id: number): Promise<ClipAudioLayout>;
+  exportClip(
+    id: number, createdAtMs: number, preset: string, audio?: ExportAudioMix, video?: ExportVideoEdits,
+  ): Promise<ExportOutcome>;
+  clipAudioLayout(id: number, createdAtMs: number): Promise<ClipAudioLayout>;
   /**
    * Take one frame of the configured capture target and save it as a PNG in the library.
    *
@@ -224,20 +284,29 @@ export interface ClipSource {
    * League, the end-of-game scoreboard. Empty for a session with no game markers.
    */
   sessionMatches(sessionId: number): Promise<MatchDto[]>;
+  sessionVideo(sessionId: number, startedAtMs: number): Promise<string>;
+  sessionFrame(sessionId: number, startedAtMs: number, atMs: number): Promise<ArrayBuffer>;
+  sampleVisual(sessionId: number, startedAtMs: number, atMs: number, region: VisualRegion): Promise<VisualTemplate>;
+  scanVisual(sessionId: number, startedAtMs: number, jobId: number, templates: VisualTemplate[], threshold: number,
+    cooldownMs: number, onProgress: (progress: number) => void): Promise<VisualHit[]>;
+  cancelVisual(jobId: number): Promise<void>;
+  editMarkers(sessionId: number, startedAtMs: number, additions: Annotation[], removeIds: number[]): Promise<number>;
   /** Cut one match out of a **finished** session as a clip. */
-  extractMatch(sessionId: number, matchIndex: number): Promise<ClipDto>;
-  extractHighlights(sessionId: number, matchIndex: number | null, kinds: string[], beforeSecs: number, afterSecs: number): Promise<ClipDto>;
-  setSessionFavourite(sessionId: number, favourite: boolean): Promise<SessionDto>;
+  extractMatch(sessionId: number, startedAtMs: number, matchIndex: number): Promise<ClipDto>;
+  extractHighlights(sessionId: number, startedAtMs: number, matchIndex: number | null, kinds: string[], beforeSecs: number, afterSecs: number): Promise<ClipDto>;
+  setSessionFavourite(sessionId: number, startedAtMs: number, favourite: boolean): Promise<SessionDto>;
   /** Delete a session: its row, then its segments and its recorded file. */
-  deleteSession(sessionId: number): Promise<DeleteSessionOutcome>;
+  deleteSession(sessionId: number, startedAtMs: number): Promise<DeleteSessionOutcome>;
   /** Cut a clip out of a **finished** session, losslessly. Refused while it is recording. */
-  extractClip(sessionId: number, startMs: number, endMs: number): Promise<ClipDto>;
+  extractClip(sessionId: number, startedAtMs: number, startMs: number, endMs: number): Promise<ClipDto>;
   /**
    * The settings the window shows and edits (`config.toml`, read at startup everywhere
    * else). Read-only apart from `updateSettings` — the engine that writes a session is
    * the recorder, not this window.
    */
   getSettings(): Promise<SettingsDto>;
+  exportSetup(): Promise<string | null>;
+  previewSetup(): Promise<PortableSetup | null>;
   /**
    * Validate and write edited keys. Every field optional; absent fields are left alone.
    * `storage.clips_dir` applies immediately (future writes); fps, output size, mic and
@@ -253,12 +322,15 @@ export interface ClipSource {
    * webview may read. The chosen path comes back for the panel to show and apply.
    */
   chooseClipsDir(): Promise<string>;
+  /** A native picker returns a file name only. Cancel leaves the draft unchanged. */
+  chooseGameExe(): Promise<string | null>;
   /**
    * Recording, through the same engine the CLI drives (`replayed-recorder`). These four
    * are the only commands that make the shell capture anything, and none of them is
    * called by this window on its own initiative: the user presses the button.
    */
   startRecording(): Promise<RecordingStatus>;
+  startScreenRecording(desktopAudio: boolean): Promise<RecordingStatus>;
   stopRecording(): Promise<RecordingStatus>;
   recordingStatus(): Promise<RecordingStatus>;
   clipNow(): Promise<RecordedClip>;
@@ -367,6 +439,7 @@ async function invoke<T>(command: string, args?: Record<string, unknown>): Promi
  */
 const EXPECTED_REFUSALS: Record<string, ErrorCode[]> = {
   choose_clips_dir: ['invalid_input'],
+  scan_visual: ['recording_active', 'scan_busy'],
   // "A recording is running": the answer that sends the updater to ask the user, not a fault.
   prepare_for_update: ['recording_active'],
   install_update: ['recording_active'],
@@ -399,25 +472,44 @@ function logFailure(command: string, err: unknown): void {
 
 /** The real IPC, backed by the Tauri runtime. */
 export const tauriIpc: ClipSource = {
+  overlayOptions: () => invoke<OverlayOptions>('overlay_options'),
+  setOverlay: (placement) => invoke<void>('set_overlay', { placement }),
+  dashboardInfo: () => invoke<DashboardInfo>('dashboard_info'),
+  dashboardAction: (runId, action) => invoke<void>('dashboard_action', { run_id: runId, action }),
+  cameraOverlayReady: () => invoke<void>('camera_overlay_ready'),
+  cameraOverlayLost: () => invoke<void>('camera_overlay_lost'),
   listClips: () => invoke<ClipDto[]>('list_clips'),
-  setClipTrashed: (id, trashed) => invoke<void>('set_clip_trashed', { id, trashed }),
-  updateCollection: (ids, name, add) => invoke<void>('update_collection', { ids, name, add }),
+  setClipTrashed: (id, createdAtMs, trashed) => invoke<void>('set_clip_trashed', { id, created_at_ms: createdAtMs, trashed }),
+  updateCollection: (sources, name, add) => invoke<void>('update_collection', { sources, name, add }),
   assembleSequence: (cuts) => invoke<ClipDto>('assemble_sequence', { cuts }),
+  renderSequence: (cuts, framing, jobId) =>
+    invoke<ClipDto | null>('render_sequence', { cuts, framing, job_id: jobId }),
+  protectProjectSources: (sources) => invoke<void>('protect_project_sources', { sources }),
+  importClip: (jobId) => invoke<ClipDto | null>('import_clip', { job_id: jobId }),
+  transferLibrary: (operation, jobId, onProgress) => invoke<TransferReport | null>('transfer_library', {
+    operation, job_id: jobId, progress: new Channel<[number, number]>(onProgress),
+  }),
+  cancelTransfer: (jobId) => invoke<void>('cancel_transfer', { job_id: jobId }),
   storageStats: () => invoke<StorageStats>('storage_stats'),
-  setFavourite: (id, favourite) => invoke<ClipDto>('set_favourite', { id, favourite }),
-  setClipTitle: (id, title) => invoke<ClipDto>('set_clip_title', { id, title }),
-  setClipTags: (id, tags) => invoke<ClipDto>('set_clip_tags', { id, tags }),
-  copyClipToClipboard: (id) => invoke<void>('copy_clip_to_clipboard', { id }),
-  revealClip: (id) => invoke<void>('reveal_clip', { id }),
-  dragClipOut: (id) => invoke<void>('drag_clip_out', { id }),
-  trimClip: (id, startMs, endMs) =>
-    invoke<ClipDto>('trim_clip', { id, start_ms: startMs, end_ms: endMs }),
+  listMissing: () => invoke<MissingRecording[]>('list_missing'),
+  reconnectRecording: ({ kind, id, stamp_ms }, jobId, onProgress) => invoke<boolean>('reconnect_recording', {
+    selection: { kind, id, stamp_ms }, job_id: jobId, progress: new Channel<[number, number]>(onProgress),
+  }),
+  setFavourite: (id, createdAtMs, favourite) => invoke<ClipDto>('set_favourite', { id, created_at_ms: createdAtMs, favourite }),
+  setClipTitle: (id, createdAtMs, title) => invoke<ClipDto>('set_clip_title', { id, created_at_ms: createdAtMs, title }),
+  setClipTags: (id, createdAtMs, tags) => invoke<ClipDto>('set_clip_tags', { id, created_at_ms: createdAtMs, tags }),
+  copyClipToClipboard: (id, createdAtMs) => invoke<void>('copy_clip_to_clipboard', { id, created_at_ms: createdAtMs }),
+  revealClip: (id, createdAtMs) => invoke<void>('reveal_clip', { id, created_at_ms: createdAtMs }),
+  dragClipOut: (id, createdAtMs) => invoke<void>('drag_clip_out', { id, created_at_ms: createdAtMs }),
+  trimClip: (id, createdAtMs, startMs, endMs) =>
+    invoke<ClipDto>('trim_clip', { id, created_at_ms: createdAtMs, start_ms: startMs, end_ms: endMs }),
   thumbnail: (id, atMs) => invoke<ThumbnailRef>('thumbnail', { id, at_ms: atMs }),
-  deleteClip: (id) => invoke<DeleteOutcome>('delete_clip', { id }),
+  deleteClip: (id, createdAtMs) => invoke<DeleteOutcome>('delete_clip', { id, created_at_ms: createdAtMs }),
   pruneMissing: () => invoke<PruneOutcome>('prune_missing'),
-  combineClips: (ids) => invoke<ClipDto>('combine_clips', { ids }),
-  clipAudioLayout: (id) => invoke<ClipAudioLayout>('clip_audio_layout', { id }),
-  exportClip: (id, preset, audio) => invoke<ExportOutcome>('export_clip', { id, preset, audio: audio ?? null }),
+  combineClips: (sources) => invoke<ClipDto>('combine_clips', { sources }),
+  clipAudioLayout: (id, createdAtMs) => invoke<ClipAudioLayout>('clip_audio_layout', { id, created_at_ms: createdAtMs }),
+  exportClip: (id, createdAtMs, preset, audio, video) =>
+    invoke<ExportOutcome>('export_clip', { id, created_at_ms: createdAtMs, preset, audio: audio ?? null, video: video ?? null }),
   openDataDir: () => invoke<void>('open_data_dir'),
   screenshotNow: () => invoke<ClipDto>('screenshot_now'),
   listSessions: () => invoke<SessionDto[]>('list_sessions'),
@@ -426,27 +518,49 @@ export const tauriIpc: ClipSource = {
     invoke<SessionEvent[]>('session_events', { session_id: sessionId }),
   sessionMatches: (sessionId) =>
     invoke<MatchDto[]>('session_matches', { session_id: sessionId }),
-  extractHighlights: (sessionId, matchIndex, kinds, beforeSecs, afterSecs) =>
-    invoke<ClipDto>('extract_highlights', {
-      session_id: sessionId, match_index: matchIndex, kinds, before_secs: beforeSecs, after_secs: afterSecs,
+  sessionVideo: (sessionId, startedAtMs) => invoke<string>('session_video', {
+    session_id: sessionId, started_at_ms: startedAtMs,
+  }),
+  sessionFrame: (sessionId, startedAtMs, atMs) => invoke<ArrayBuffer>('session_frame', {
+    session_id: sessionId, started_at_ms: startedAtMs, at_ms: atMs,
+  }),
+  sampleVisual: (sessionId, startedAtMs, atMs, region) => invoke<VisualTemplate>('sample_visual', {
+    session_id: sessionId, started_at_ms: startedAtMs, at_ms: atMs, region,
+  }),
+  scanVisual: (sessionId, startedAtMs, jobId, templates, threshold, cooldownMs, onProgress) =>
+    invoke<VisualHit[]>('scan_visual', {
+      session_id: sessionId, started_at_ms: startedAtMs, job_id: jobId, templates, threshold, cooldown_ms: cooldownMs,
+      progress: new Channel<number>(onProgress),
     }),
-  extractMatch: (sessionId, matchIndex) =>
-    invoke<ClipDto>('extract_match', { session_id: sessionId, match_index: matchIndex }),
-  setSessionFavourite: (sessionId, favourite) =>
-    invoke<SessionDto>('set_session_favourite', { session_id: sessionId, favourite }),
-  deleteSession: (sessionId) =>
-    invoke<DeleteSessionOutcome>('delete_session', { session_id: sessionId }),
-  extractClip: (sessionId, startMs, endMs) =>
-    invoke<ClipDto>('extract_clip', { session_id: sessionId, start_ms: startMs, end_ms: endMs }),
+  cancelVisual: (jobId) => invoke<void>('cancel_visual', { job_id: jobId }),
+  editMarkers: (sessionId, startedAtMs, additions, removeIds) => invoke<number>('edit_markers', {
+    session_id: sessionId, started_at_ms: startedAtMs, additions, remove_ids: removeIds,
+  }),
+  extractHighlights: (sessionId, startedAtMs, matchIndex, kinds, beforeSecs, afterSecs) =>
+    invoke<ClipDto>('extract_highlights', {
+      session_id: sessionId, started_at_ms: startedAtMs, match_index: matchIndex, kinds, before_secs: beforeSecs, after_secs: afterSecs,
+    }),
+  extractMatch: (sessionId, startedAtMs, matchIndex) =>
+    invoke<ClipDto>('extract_match', { session_id: sessionId, started_at_ms: startedAtMs, match_index: matchIndex }),
+  setSessionFavourite: (sessionId, startedAtMs, favourite) =>
+    invoke<SessionDto>('set_session_favourite', { session_id: sessionId, started_at_ms: startedAtMs, favourite }),
+  deleteSession: (sessionId, startedAtMs) =>
+    invoke<DeleteSessionOutcome>('delete_session', { session_id: sessionId, started_at_ms: startedAtMs }),
+  extractClip: (sessionId, startedAtMs, startMs, endMs) =>
+    invoke<ClipDto>('extract_clip', { session_id: sessionId, started_at_ms: startedAtMs, start_ms: startMs, end_ms: endMs }),
   startRecording: () => invoke<RecordingStatus>('start_recording'),
+  startScreenRecording: (desktopAudio) => invoke<RecordingStatus>('start_screen_recording', { desktop_audio: desktopAudio }),
   stopRecording: () => invoke<RecordingStatus>('stop_recording'),
   recordingStatus: () => invoke<RecordingStatus>('recording_status'),
   clipNow: () => invoke<RecordedClip>('clip_now'),
   appStatus: () => invoke<AppStatus>('app_status'),
   getSettings: () => invoke<SettingsDto>('get_settings'),
+  exportSetup: () => invoke<string | null>('export_setup'),
+  previewSetup: () => invoke<PortableSetup | null>('preview_setup'),
   updateSettings: (update: SettingsUpdate) =>
     invoke<UpdateSettingsOutcome>('update_settings', { update }),
   chooseClipsDir: () => invoke<string>('choose_clips_dir'),
+  chooseGameExe: () => invoke<string | null>('choose_game_exe'),
   health: () => invoke<Health>('health'),
   encoderSettings: () => invoke<EncoderSettings>('encoder_settings'),
   updateEncoderSettings: (settings: Partial<EncoderSettings>) =>

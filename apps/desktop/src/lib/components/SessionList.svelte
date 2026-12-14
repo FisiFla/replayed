@@ -15,15 +15,16 @@
   interface Props {
     sessions: SessionView[];
     selectedId: number | null;
+    activeSession?: [number, number] | null;
     onSelect: (id: number) => void;
-    onFavourite: (id: number, favourite: boolean) => void;
-    onDelete: (id: number) => void;
+    onFavourite: (id: number, startedAtMs: number, favourite: boolean) => void;
+    onDelete: (id: number, startedAtMs: number) => void;
   }
 
-  let { sessions, selectedId, onSelect, onFavourite, onDelete }: Props = $props();
+  let { sessions, selectedId, activeSession = null, onSelect, onFavourite, onDelete }: Props = $props();
 
   /** The session whose delete button is armed, if any. */
-  let confirming = $state<number | null>(null);
+  let confirming = $state<string | null>(null);
 </script>
 
 {#if sessions.length === 0}
@@ -33,7 +34,8 @@
   </div>
 {:else}
   <ul>
-    {#each sessions as session (session.id)}
+    {#each sessions as session (session.id + '-' + session.startedAtMs)}
+      {@const identity = session.id + '-' + session.startedAtMs}
       <li class:selected={session.id === selectedId}>
         <button
           class="row"
@@ -46,7 +48,13 @@
           <span class="when muted">{formatDateTime(session.startedAtMs)}</span>
           <span class="facts mono muted">
             {sessionLengthLabel(session)}
-            {#if session.running}<span class="live">· recording</span>{/if}
+            {#if session.running}
+              {#if activeSession?.[0] === session.id && activeSession[1] === session.startedAtMs}
+                <span class="live">· recording</span>
+              {:else}
+                · not finalized
+              {/if}
+            {/if}
             · {formatBytes(session.sizeBytes)}
           </span>
         </button>
@@ -60,13 +68,13 @@
             title={session.favourite
               ? 'Favourite: protected from both session retention rules'
               : 'Protect this session from the retention rules'}
-            onclick={() => onFavourite(session.id, !session.favourite)}
+            onclick={() => onFavourite(session.id, session.startedAtMs, !session.favourite)}
           >
             <Icon name="star" size={14} />
           </button>
 
-          {#if confirming === session.id}
-            <button type="button" class="danger" onclick={() => { confirming = null; onDelete(session.id); }}>
+          {#if confirming === identity}
+            <button type="button" class="danger" onclick={() => { confirming = null; onDelete(session.id, session.startedAtMs); }}>
               Confirm
             </button>
             <button type="button" onclick={() => (confirming = null)}>Cancel</button>
@@ -76,7 +84,7 @@
               class="icon"
               aria-label="Delete this session"
               title="Delete this session"
-              onclick={() => (confirming = session.id)}
+              onclick={() => (confirming = identity)}
             >
               <Icon name="trash-2" size={14} />
             </button>

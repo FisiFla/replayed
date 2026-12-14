@@ -51,16 +51,18 @@ const stats: StorageStats = {
   planned_deletions: 0, bytes_after: 5_000_000, clips_dir: '/c', warnings: [],
 };
 const settings: SettingsDto = {
-  clips_dir: '/c', clips_dir_resolved: '/c', fps: 60, output_size: '1080p', mic_enabled: false,
-  mic_device: '', output_device: '', application_audio: '', save_session: false,
-  auto_record: true, clip_hotkey: 'Ctrl+F8', start_with_system: false, watch_games: [{ name: 'Valorant', exe: 'VALORANT-Win64-Shipping.exe', signal: 'process' }], defaulted: [], config_exists: true,
+  clips_dir: '/c', clips_dir_resolved: '/c', fps: 60, output_size: '1080p', mic_enabled: false, mic_force_mono: false,
+  mic_device: '', output_device: '', application_audio: '', game_audio: 'app', audio_enabled: true, save_session: false,
+  auto_record: true, clip_hotkey: 'Ctrl+F8',
+  toggle_recording_hotkey: '', bookmark_hotkey: '', screenshot_hotkey: '',
+  start_with_system: false, watch_on_launch: false, warcraft_logs_enabled: false, clip_notifications: true, event_notifications: false, watch_games: [{ name: 'Valorant', exe: 'VALORANT-Win64-Shipping.exe', signal: 'process' }], defaulted: [], config_exists: true,
   config_path: '/cfg/config.toml', bitrate_kbps: 8000, quality: 'balanced', capture_monitor: 0,
   capture_window: '',
 };
 /** Running, so that the recorder bar offers to take a clip. */
 const recording: RecordingStatus = {
   saving_session: false, pending_clips: 0,
-  running: true, frames: 0, segments: 0, bytes: 0, span_ms: 0, dropped: 0, dropped_audio: 0, dropped_app_audio: 0, app_audio: false, missed_highlights: 0,
+  running: true, frames: 0, segments: 0, bytes: 0, span_ms: 0, dropped: 0, dropped_audio: 0, dropped_app_audio: 0, app_audio: false, game_audio_silent: false, app_audio_silent: false, missed_highlights: 0,
   skipped: 0, fps: 0, configured_fps: 60, effective_fps: 0, drift_ms: 0, clips: 0, error: null,
   watching_games: false, matched_game: null, recorder_mode: 'buffer', mic_enabled: false, ended: null, stalled_for_ms: null,
 };
@@ -223,14 +225,14 @@ describe('the window and the recorder', () => {
     await tick();
     target.querySelector<HTMLButtonElement>('[data-region="combine-bar"] button[type=submit]')!.click();
     await settle();
-    expect(updateCollection).toHaveBeenCalledWith([1, 2], 'Weekend', true);
+    expect(updateCollection).toHaveBeenCalledWith([[1, clipA.created_at_ms], [2, clipB.created_at_ms]], 'Weekend', true);
     expect(buttons()).toBeUndefined();
   });
 
   it('hides removed clips from normal views and restores without permanent deletion', async () => {
     let rows = [clipA, { ...clipB, collections: ['Weekend'] }];
-    const setClipTrashed = vi.fn(async (id: number, trashed: boolean) => {
-      rows = rows.map((row) => row.id === id ? { ...row, trashed_at_ms: trashed ? 100 : null } : row);
+    const setClipTrashed = vi.fn(async (id: number, stamp: number, trashed: boolean) => {
+      rows = rows.map((row) => row.id === id && row.created_at_ms === stamp ? { ...row, trashed_at_ms: trashed ? 100 : null } : row);
     });
     const deleteClip = vi.fn();
     const target = mountApp(fakeSource({ listClips: async () => rows, setClipTrashed, deleteClip }));
@@ -249,14 +251,14 @@ describe('the window and the recorder', () => {
     await tick();
     target.querySelector<HTMLButtonElement>('[title="Move to Recently deleted"]')!.click();
     await settle();
-    expect(setClipTrashed).toHaveBeenCalledWith(2, true);
+    expect(setClipTrashed).toHaveBeenCalledWith(2, clipB.created_at_ms, true);
     expect(grid()).not.toContain('b.mp4');
     expect(grid()).toContain('a.mp4');
     await setView('deleted');
     expect(grid()).toContain('b.mp4');
     target.querySelector<HTMLButtonElement>('.restore')!.click();
     await settle();
-    expect(setClipTrashed).toHaveBeenCalledWith(2, false);
+    expect(setClipTrashed).toHaveBeenCalledWith(2, clipB.created_at_ms, false);
     expect(deleteClip).not.toHaveBeenCalled();
     await setView('collection:Weekend');
     expect(grid()).toContain('b.mp4');
@@ -286,6 +288,141 @@ describe('the window and the recorder', () => {
     expect(bar()).not.toContain('Saving 2 clips');
     expect(bar()).toContain('2 clips saved');
     expect(bar()).toContain('1 highlight could not be saved');
+  });
+
+  it('saves a one-off silent recording without arming the configured watcher', async () => {
+    const idle = { ...recording, running: false };
+    const startScreenRecording = vi.fn(async () => ({ ...recording, saving_session: true }));
+    const startRecording = vi.fn(async () => recording);
+    const listSessions = vi.fn(async () => [] as SessionDto[]);
+    const target = mountApp(fakeSource({
+      recordingStatus: async () => idle, listSessions, startRecording, startScreenRecording,
+    }));
+    await settle();
+    const reads = listSessions.mock.calls.length;
+    recorderButton(target, 'Record screen').click();
+    await tick();
+    recorderButton(target, 'Record video only').click();
+    await settle();
+    expect(startScreenRecording).toHaveBeenCalledWith(false);
+    expect(startRecording).not.toHaveBeenCalled();
+    expect(listSessions.mock.calls.length).toBeGreaterThan(reads);
+    expect(recorderButton(target, 'Record screen')).toBeUndefined();
+    expect(recorderButton(target, 'Stop recording').disabled).toBe(false);
+  });
+
+  it.each([{ ...recording }, { ...recording, running: false, watching_games: true }])(
+    'keeps transfers and screen capture unavailable during an active recording or watcher',
+    async (status) => {
+      const target = mountApp(fakeSource({ recordingStatus: async () => status }));
+      await settle();
+      expect(recorderButton(target, 'Record screen')).toBeUndefined();
+      navButton(target, 'Storage').click();
+      await settle();
+      const controls = target.querySelectorAll<HTMLButtonElement>('[data-region="backups"] button');
+      expect(controls.length).toBe(2);
+      expect([...controls].every((button) => button.disabled)).toBe(true);
+    },
+  );
+
+  it('ties progress and cancellation to the backup and keeps recording disabled until it finishes', async () => {
+    let finish = () => {};
+    const transferLibrary = vi.fn<ClipSource['transferLibrary']>(async (_, __, report) => {
+      report([100, 500]);
+      await new Promise<void>((resolve) => { finish = resolve; });
+      return null;
+    });
+    const cancelTransfer = vi.fn(async () => {});
+    const target = mountApp(fakeSource({
+      recordingStatus: async () => ({ ...recording, running: false }),
+      transferLibrary, cancelTransfer,
+    }));
+    await settle();
+    navButton(target, 'Storage').click();
+    await settle();
+    const buttons = target.querySelectorAll<HTMLButtonElement>('[data-region="backups"] button');
+    const backup = buttons.item(0);
+    const restore = buttons.item(1);
+    expect(restore.disabled).toBe(true);
+    backup.click();
+    await settle();
+    expect(transferLibrary).toHaveBeenCalledWith('backup', expect.any(Number), expect.any(Function));
+    expect(target.querySelector('progress')?.position).toBe(0.2);
+    expect(recorderButton(target, 'Record screen').disabled).toBe(true);
+    const cancel = target.querySelector<HTMLButtonElement>('.transfer button')!;
+    cancel.click();
+    await tick();
+    expect(cancelTransfer).toHaveBeenCalledWith(transferLibrary.mock.calls[0]![1]);
+    expect(cancel.disabled).toBe(true);
+    finish();
+    await settle();
+    expect(target.querySelector('.transfer')).toBeNull();
+    expect(recorderButton(target, 'Start recording').disabled).toBe(false);
+  });
+
+  it('only reconnects the selected missing row and refreshes the library after the copy', async () => {
+    const original = { id: 1, stamp_ms: clipA.created_at_ms, kind: 'clip' as const, name: 'a.mp4', size_bytes: 4096 };
+    const shot = { ...original, kind: 'screenshot' as const, name: 'shot.png', id: 5 };
+    let found = false;
+    const reconnectRecording = vi.fn<ClipSource['reconnectRecording']>(async () => {
+      found = true;
+      return true;
+    });
+    const pruneMissing = vi.fn();
+    const target = mountApp(fakeSource({
+      recordingStatus: async () => ({ ...recording, running: false }),
+      listClips: async () => found ? [clipA] : [],
+      listMissing: async () => [shot, original],
+      storageStats: async () => ({ ...stats, missing_count: found ? 1 : 2 }),
+      reconnectRecording, pruneMissing,
+    }));
+    await settle();
+    navButton(target, 'Storage').click();
+    await settle();
+    const button = (text: string) => [...target.querySelectorAll<HTMLButtonElement>('.reconcile button')]
+      .find((button) => button.textContent?.includes(text))!;
+    button('Locate missing files').click();
+    await settle();
+    const select = target.querySelector<HTMLSelectElement>('[data-region="locate"] select')!;
+    select.selectedIndex = 1;
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    await tick();
+    button('Choose original').click();
+    await settle();
+    expect(reconnectRecording).toHaveBeenCalledWith(original, expect.any(Number), expect.any(Function));
+    expect(target.textContent).toContain('Reconnected a.mp4');
+    expect(pruneMissing).not.toHaveBeenCalled();
+    navButton(target, 'Library').click();
+    await settle();
+    expect(target.querySelector('[data-region="clip-grid"]')?.textContent).toContain('a.mp4');
+  });
+
+  it('offers restore only to an empty library and shows the restored items', async () => {
+    let restored = false;
+    const transferLibrary = vi.fn<ClipSource['transferLibrary']>(async () => {
+      restored = true;
+      return { folder: null, summary: { bytes: 42, sessions: 0, events: 0, session_files: 0, clips: 1, screenshots: 0 } };
+    });
+    const target = mountApp(fakeSource({
+      recordingStatus: async () => ({ ...recording, running: false }), transferLibrary,
+      listClips: async () => restored ? [clipA] : [],
+      storageStats: async () => ({ ...stats, clip_count: restored ? 1 : 0 }),
+    }));
+    await settle();
+    navButton(target, 'Storage').click();
+    await settle();
+    const buttons = target.querySelectorAll<HTMLButtonElement>('[data-region="backups"] button');
+    const backup = buttons.item(0);
+    const restore = buttons.item(1);
+    expect(backup.disabled).toBe(true);
+    restore.click();
+    await settle();
+    expect(transferLibrary).toHaveBeenCalledWith('restore', expect.any(Number), expect.any(Function));
+    expect(target.textContent).toContain('Library restored');
+    expect(restore.disabled).toBe(true);
+    navButton(target, 'Library').click();
+    await settle();
+    expect(target.querySelectorAll('[data-region="clip-grid"] button.row')).toHaveLength(1);
   });
 
   it('can stop an armed watcher before a game starts', async () => {
@@ -329,6 +466,68 @@ describe('the window and the recorder', () => {
 
     expect(listSessions.mock.calls.length).toBeGreaterThan(before.sessions);
     expect(storageStats.mock.calls.length).toBeGreaterThan(before.stats);
+  });
+
+  it('cancels the current MP4 check and leaves the library ready for another import', async () => {
+    let finish!: (value: null) => void;
+    const importClip = vi.fn((_id: number) => new Promise<null>((resolve) => { finish = resolve; }));
+    const cancelTransfer = vi.fn(async (_id: number) => { finish(null); });
+    const target = mountApp(fakeSource({ importClip, cancelTransfer }));
+    await settle();
+    const button = (label: string) => [...target.querySelectorAll('button')].find((b) => b.textContent.trim() === label)!;
+    button('Import MP4').click();
+    await settle();
+    button('Cancel import').click();
+    await settle();
+    expect(cancelTransfer).toHaveBeenCalledWith(importClip.mock.calls[0]![0]);
+    expect(button('Import MP4').disabled).toBe(false);
+    expect(target.textContent).not.toContain('Imported ');
+  });
+
+  it('refreshes after a native import and leaves cancellation silent', async () => {
+    const listClips = vi.fn(async () => [clipA]);
+    const importClip = vi.fn(async (): Promise<ClipDto | null> => null);
+    const target = mountApp(fakeSource({ listClips, importClip }));
+    await settle();
+    const button = [...target.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Import MP4')!;
+    const reads = listClips.mock.calls.length;
+    button.click();
+    await settle();
+    expect(listClips).toHaveBeenCalledTimes(reads);
+    expect(target.textContent).not.toContain('Imported ');
+    importClip.mockResolvedValueOnce(clipB);
+    listClips.mockResolvedValueOnce([clipB, clipA]);
+    button.click();
+    await settle();
+    expect(importClip).toHaveBeenLastCalledWith(expect.any(Number));
+    expect(target.textContent).toContain('The original file is unchanged');
+    expect(target.querySelectorAll('[data-region="clip-grid"] button.row')).toHaveLength(2);
+  });
+
+  it('catches up on a whole session missed in the tray even when recorder flags are unchanged', async () => {
+    const listSessions = vi.fn(async (): Promise<SessionDto[]> => []);
+    const target = mountApp(fakeSource({
+      listSessions,
+      recordingStatus: async () => ({ ...recording, running: false }),
+    }));
+    await settle();
+    const reads = listSessions.mock.calls.length;
+    let hidden = true;
+    const visibility = vi.spyOn(document, 'hidden', 'get').mockImplementation(() => hidden);
+    try {
+      document.dispatchEvent(new Event('visibilitychange'));
+      listSessions.mockResolvedValueOnce([sessionRow(17)]);
+      hidden = false;
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new Event('focus'));
+      await settle();
+      expect(listSessions).toHaveBeenCalledTimes(reads + 1);
+      navButton(target, 'Sessions').click();
+      await settle();
+      expect(target.textContent).toContain('Game 17');
+    } finally {
+      visibility.mockRestore();
+    }
   });
 
   it('reads the sessions again after Start, which inserted the session row', async () => {

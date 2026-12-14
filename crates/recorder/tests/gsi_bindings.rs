@@ -25,6 +25,7 @@ const DOTA2_APP_ID: u32 = 570;
 fn events(port: u16, ephemeral: bool) -> EventsSection {
     EventsSection {
         lol_poll_enabled: false,
+        warcraft_logs: String::new(),
         gsi_port: port,
         gsi_ephemeral_port: ephemeral,
         mute_clips: Vec::new(),

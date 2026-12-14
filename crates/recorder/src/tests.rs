@@ -135,6 +135,31 @@ fn wait_for(
 }
 
 #[test]
+fn live_markers_are_bounded_relative_to_the_current_recording_and_ordered_by_play_time() {
+    let status = SharedStatus::new();
+    status.publish_recording(60, 60, None, 2_000, (1, 100));
+    for id in 1..=12 {
+        status
+            .live_markers()
+            .push(id, "assist", 2_000 + id as u64 * 100);
+    }
+    // Post-roll can publish an earlier event after a newer one. A tied
+    // timestamp uses the same event ordering as the stored timeline.
+    status.live_markers().push(13, "kill", 3_100);
+    status.live_markers().push(14, "bookmark", 1_000);
+    let list = status.live_markers().entries.clone();
+    assert_eq!(list.len(), 8);
+    assert_eq!(list[0].offset_ms, 1_200);
+    assert_eq!(list[1].id, 13);
+    assert_eq!(list[2].id, 11);
+    assert_eq!(list[7].id, 6);
+    status.publish_recording(60, 60, None, 9_000, (2, 200));
+    assert!(status.live_markers().entries.is_empty());
+    status.live_markers().push(15, "bookmark", 8_000);
+    assert_eq!(status.live_markers().entries[0].offset_ms, 0);
+}
+
+#[test]
 fn a_new_recording_replaces_the_previous_games_clock_and_counters() {
     let status = SharedStatus::new();
     status.media_ms.store(91_000, Ordering::Relaxed);
@@ -142,17 +167,21 @@ fn a_new_recording_replaces_the_previous_games_clock_and_counters() {
     status.publish_rates(910, 1, 2, 3, 10.0, 100);
     status.clips.store(4, Ordering::Relaxed);
     status.missed_highlights.store(2, Ordering::Relaxed);
+    status.game_audio_silent.store(true, Ordering::Relaxed);
+    status.app_audio_silent.store(true, Ordering::Relaxed);
 
-    status.publish_recording(60, 60, None, 0);
+    status.publish_recording(60, 60, None, 0, (1, 100));
     assert_eq!(status.media_ms.load(Ordering::Relaxed), 0);
     assert_eq!(status.span_ms.load(Ordering::Relaxed), 0);
     assert_eq!(status.frames.load(Ordering::Relaxed), 0);
     assert_eq!(status.clips.load(Ordering::Relaxed), 0);
+    assert!(!status.game_audio_silent.load(Ordering::Relaxed));
+    assert!(!status.app_audio_silent.load(Ordering::Relaxed));
     // Misses count since Start, across all watched games.
     assert_eq!(status.missed_highlights.load(Ordering::Relaxed), 2);
 
     // A session with existing footage keeps its media epoch, even across a resize.
-    status.publish_recording(60, 60, None, 2_000);
+    status.publish_recording(60, 60, None, 2_000, (1, 100));
     status.publish_encoder(60, 50, None);
     assert_eq!(status.media_ms.load(Ordering::Relaxed), 2_000);
 }
@@ -897,7 +926,7 @@ fn options(mode: RecordingMode, mic: bool) -> RecorderOptions {
         save_session: false,
         mic: MicSection {
             enabled: mic,
-            device: String::new(),
+            ..MicSection::default()
         },
         games: GamesSection::default(),
         game: None,
@@ -1558,6 +1587,93 @@ fn a_full_session_records_into_its_own_directory_and_keeps_every_segment() {
 }
 
 #[test]
+fn force_mono_centres_only_the_opted_in_microphone_in_saved_audio() {
+    // Both simulated devices emit a left-only tone. The game must stay stereo.
+    struct LeftOnly(StubMicrophone);
+    impl AudioBackend for LeftOnly {
+        fn start(&mut self) -> Result<()> {
+            self.0.start()
+        }
+
+        fn next_buffer(&mut self, timeout: Duration) -> Result<Option<AudioBuffer>> {
+            let mut next = self.0.next_buffer(timeout)?;
+            if let Some(block) = &mut next {
+                for frame in block.data.as_chunks_mut::<4>().0 {
+                    frame[2..].fill(0);
+                }
+            }
+            Ok(next)
+        }
+
+        fn stop(&mut self) -> Result<()> {
+            self.0.stop()
+        }
+    }
+    let source = || {
+        Box::new(LeftOnly(StubMicrophone::new(
+            MICROPHONE_FORMAT,
+            MIC_BLOCK_MS,
+        )))
+    };
+    for mono in [false, true] {
+        let (_tmp, root) = application_data_dir(&format!("mic-mono-{mono}"));
+        let cfg = stub_config(&root);
+        let db = cfg.db_path();
+        let bins = cfg.bin.clone();
+        let mut opts = options(RecordingMode::FullSession, true);
+        opts.mic.force_mono = mono;
+        opts.audio_backends = opts
+            .audio_backends
+            .game_audio(source())
+            .microphone(source());
+        let recorder = Recorder::start_with_options(cfg, opts).unwrap();
+        wait_for(
+            &recorder,
+            Duration::from_secs(30),
+            "a stereo fixture",
+            |s| s.span_ms >= 1_000,
+        );
+        recorder.stop().unwrap();
+        let path = wait_for_finished_session(&bins, &db).final_path.unwrap();
+        for track in [0, 1] {
+            let output = std::process::Command::new(&bins.ffmpeg)
+                .args(["-v", "error", "-i"])
+                .arg(&path)
+                .args([
+                    "-map",
+                    &format!("0:a:{track}"),
+                    "-t",
+                    "1",
+                    "-f",
+                    "s16le",
+                    "-",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let (frames, tail) = output.stdout.as_chunks::<4>();
+            assert!(tail.is_empty() && frames.len() >= 24_000);
+            let (mut left, mut right) = (0_u64, 0_u64);
+            for &[l0, l1, r0, r1] in frames {
+                left += u64::from(i16::from_le_bytes([l0, l1]).unsigned_abs());
+                right += u64::from(i16::from_le_bytes([r0, r1]).unsigned_abs());
+            }
+            assert!(left > 1_000 * frames.len() as u64, "silent track {track}");
+            // AAC is lossy. Compare channel levels, not exact decoded samples.
+            if mono && track == 1 {
+                assert!(left.abs_diff(right) < left / 100, "mic {left}/{right}");
+            } else {
+                assert!(right < left / 10, "track {track} {left}/{right}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_full_session_with_a_microphone_concatenates_both_audio_tracks() {
     let (_tmp, app_data_dir) = application_data_dir("session-mic");
     let cfg = stub_config(&app_data_dir);
@@ -1684,6 +1800,10 @@ fn the_session_row_is_opened_before_capture_and_kept_current_while_it_records() 
     assert_eq!(rows.len(), 1, "one session row: {rows:?}");
     let running = &rows[0];
     assert!(running.ended_at_ms.is_none(), "it is still recording");
+    assert_eq!(
+        recorder.status().active_session,
+        Some((running.id, running.started_at_ms))
+    );
     assert_eq!(running.mode, SESSION_MODE_SESSION);
     assert!(
         running.size_bytes > 0,
@@ -1698,6 +1818,7 @@ fn the_session_row_is_opened_before_capture_and_kept_current_while_it_records() 
     drop(store);
 
     recorder.stop().expect("stop must succeed");
+    assert_eq!(recorder.status().active_session, None);
     recorder
         .stop()
         .expect("a second stop is a no-op, not an error");
@@ -2054,6 +2175,74 @@ fn a_game_that_already_exited_during_shutdown_never_starts_a_recording() {
     assert!(rows
         .iter()
         .all(|row| row.game.as_deref() != Some("Already gone")));
+}
+
+#[test]
+fn each_watched_run_must_pass_the_capture_guard_before_opening_a_source() {
+    let (_tmp, root) = application_data_dir("capture-guard");
+    let mut cfg = stub_config(&root);
+    cfg.audio_enabled = Some(false);
+    cfg.encode.adapt_fps = false;
+    let opts = options_with_capture(RecordingMode::ReplayBuffer, ScriptedCapture::new());
+    let source = opts.capture_backend.clone();
+    let (presence, changes) = mpsc::channel();
+    let checks = Arc::new(AtomicU64::new(0));
+    let count = Arc::clone(&checks);
+    let recorder = Recorder::start_inner_guarded(
+        cfg,
+        opts,
+        &|_| unreachable!(),
+        Some((changes, None)),
+        Box::new(move || {
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            anyhow::ensure!(n == 1 || n == 3, "camera pending on attempt {n}");
+            Ok(())
+        }),
+    )
+    .unwrap();
+    assert_eq!(checks.load(Ordering::SeqCst), 0);
+    let game = WatchedGame::by_process("Test", "test.exe");
+    let budget = Duration::from_secs(30);
+    presence
+        .send(PresenceChange::Started(game.clone()))
+        .unwrap();
+    wait_for(&recorder, budget, "first guard rejection", |s| {
+        s.error.is_some()
+    });
+    assert!(
+        source.0.lock().unwrap().is_some(),
+        "guard must precede capture"
+    );
+    assert!(recorder.active_run_id().is_none());
+    presence
+        .send(PresenceChange::Started(game.clone()))
+        .unwrap();
+    wait_for(&recorder, budget, "permitted run", |s| {
+        s.running && s.frames > 0
+    });
+    assert!(source.0.lock().unwrap().is_none());
+    let first = recorder.active_run_id().unwrap();
+    // Queue the next game immediately, before any UI refresh can be relied on.
+    presence
+        .send(PresenceChange::Stopped(game.clone()))
+        .unwrap();
+    presence
+        .send(PresenceChange::Started(game.clone()))
+        .unwrap();
+    wait_for(&recorder, budget, "new run rejected", |s| {
+        s.error
+            .as_deref()
+            .is_some_and(|e| e.contains("camera pending on attempt 2"))
+    });
+    assert!(recorder.active_run_id().is_none());
+    assert_eq!(checks.load(Ordering::SeqCst), 3);
+    presence.send(PresenceChange::Started(game)).unwrap();
+    wait_for(&recorder, budget, "permitted next run", |s| {
+        s.running && s.frames > 0
+    });
+    assert_ne!(recorder.active_run_id().unwrap(), first);
+    assert_eq!(checks.load(Ordering::SeqCst), 4);
+    recorder.stop().unwrap();
 }
 
 /// A start that fails must not take the recorder's index connection with it.
@@ -3398,6 +3587,35 @@ fn a_microphone_with_the_game_audio_off_is_refused_at_start() {
 }
 
 #[test]
+fn invalid_audio_cannot_arm_a_watcher_or_open_the_library_for_retention() {
+    for key in [
+        "[audio] enabled = false",
+        "mic.device",
+        "capture.output_device",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = stub_config(dir.path());
+        let mut opts = options(RecordingMode::ReplayBuffer, true);
+        opts.games.auto_record = true;
+        match key {
+            "mic.device" => opts.mic.device = "microphone\0other".into(),
+            "capture.output_device" => {
+                cfg.capture.game_audio = replayed_capture::GameAudioSource::System;
+                cfg.capture.output_device = "headphones\0other".into();
+            }
+            _ => cfg.audio_enabled = Some(false),
+        }
+        let db_path = cfg.db_path();
+        let (_presence, changes) = mpsc::channel();
+        let err = Recorder::start_inner(cfg, opts, &|_| unreachable!(), Some((changes, None)))
+            .err()
+            .expect("reject invalid audio before waiting for a game");
+        assert!(format!("{err:#}").contains(key), "{err:#}");
+        assert!(!db_path.exists());
+    }
+}
+
+#[test]
 fn a_clip_window_is_clamped_to_the_buffers_ceiling_and_defaults_to_the_configured_one() {
     // (default pre, default post, max pre, max post), all in ms.
     let resolve = |w: ClipWindow| w.resolve(2_000, 1_000, 4_000, 1_000);
@@ -3659,6 +3877,49 @@ fn every_audio_backend_runs_on_a_thread_of_its_own() {
         game[0].1, mic[0].1,
         "the game audio and the microphone run on threads of their own"
     );
+}
+
+#[test]
+fn silent_inputs_warn_independently_and_clear_on_either_channel() {
+    let status = SharedStatus::new();
+    let mut game = SilenceMonitor {
+        frames: 0,
+        silent: status.game_audio_silent.clone(),
+    };
+    let mut app = SilenceMonitor {
+        frames: 0,
+        silent: status.app_audio_silent.clone(),
+    };
+    let mut block = AudioBuffer {
+        data: [1, 0, 0xff, 0xff].repeat(480), // ±1 LSB is noise.
+        frames: 480,
+        pts: Duration::ZERO,
+        format: AudioFormat::default(),
+    };
+    for _ in 0..999 {
+        game.observe("game audio", &block);
+    }
+    assert!(!status.game_audio_silent.load(Ordering::Relaxed));
+    game.observe("game audio", &block);
+    assert!(status.game_audio_silent.load(Ordering::Relaxed));
+    assert!(!status.app_audio_silent.load(Ordering::Relaxed));
+
+    block.data.fill(0);
+    for _ in 0..1000 {
+        app.observe("application audio", &block);
+    }
+    assert!(status.app_audio_silent.load(Ordering::Relaxed));
+    block.data[2..4].copy_from_slice(&i16::MIN.to_le_bytes());
+    game.observe("game audio", &block);
+    assert!(!status.game_audio_silent.load(Ordering::Relaxed));
+    assert!(status.app_audio_silent.load(Ordering::Relaxed));
+    block.data[0..4].copy_from_slice(&[9, 0, 0, 0]);
+    app.observe("application audio", &block);
+    assert!(!status.app_audio_silent.load(Ordering::Relaxed));
+
+    block.data.fill(0);
+    game.observe("game audio", &block);
+    assert!(!status.game_audio_silent.load(Ordering::Relaxed));
 }
 
 /// An audio backend whose open never returns.
@@ -4173,6 +4434,179 @@ fn full_match_waits_for_the_right_gsi_game_and_keeps_only_the_match() {
         .collect();
     kinds.sort();
     assert_eq!(kinds, ["game_end", "game_start", "kill"]);
+}
+
+#[test]
+fn full_session_starts_without_a_feed_and_keeps_selected_clips_when_events_arrive() {
+    saved_recording_with_automatic_clip("full_session");
+}
+
+#[test]
+fn full_match_keeps_selected_clips_without_changing_its_boundaries() {
+    saved_recording_with_automatic_clip("full_match");
+}
+
+#[test]
+fn full_match_keeps_the_highlight_sent_immediately_before_the_end() {
+    use crate::event_driver::{drive, EventSources, EventsSection, Policy};
+    use replayed_events::Source;
+
+    let (_tmp, root) = application_data_dir("encounter-finish");
+    let cfg = stub_config(&root);
+    let db = cfg.db_path();
+    let mut opts = options(RecordingMode::ReplayBuffer, false);
+    opts.games = toml::from_str(
+        r#"
+        auto_record = true
+        [[watch]]
+        name = "WoW"
+        exe = "Wow.exe"
+        signal = "process"
+        [watch.capture]
+        mode = "full_match"
+        [[watch.capture.events]]
+        kind = "boss_kill"
+        pre_seconds = 2
+        post_seconds = 1
+        "#,
+    )
+    .unwrap();
+    let policy = Policy::new(&EventsSection::default(), PRE_SECONDS).unwrap();
+    let game = opts.games.watch[0].clone();
+    let (presence, changes) = mpsc::channel();
+    let recorder =
+        Recorder::start_inner(cfg, opts, &|_| unreachable!(), Some((changes, None))).unwrap();
+    let (tx, events) = mpsc::channel();
+    let sources = EventSources {
+        events,
+        _lol: None,
+        _gsi: None,
+        reports: Vec::new(),
+    };
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let driver = scope.spawn(|| {
+            let on_clip: crate::event_driver::ClipHook = Box::new(|_| {});
+            drive(&recorder, sources, &stop, &policy, &on_clip)
+        });
+        let send = |kind| tx.send(GameEvent::bare(Source::Warcraft, kind)).unwrap();
+        presence.send(PresenceChange::Started(game)).unwrap();
+        send(EventKind::GameStart);
+        wait_for(&recorder, Duration::from_secs(30), "the encounter", |s| {
+            s.saving_session && s.span_ms >= 3000
+        });
+        // Both events come from a single ENCOUNTER_END line.
+        send(EventKind::BossKill);
+        send(EventKind::GameEnd);
+        wait_for(&recorder, Duration::from_secs(30), "the match end", |s| {
+            !s.running
+        });
+        stop.store(true, Ordering::Release);
+        drop(tx);
+        driver.join().unwrap();
+    });
+    recorder.stop().unwrap();
+
+    let store = open_clip_index(&db).unwrap();
+    let events = store.list_events().unwrap();
+    let clips = store.list_clips().unwrap();
+    assert_eq!(clips.len(), 1, "{events:?}");
+    assert!(events
+        .iter()
+        .any(|e| e.kind == "boss_kill" && e.clip_id == Some(clips[0].id)));
+    for kind in ["game_start", "game_end"] {
+        assert_eq!(events.iter().filter(|e| e.kind == kind).count(), 1);
+    }
+}
+
+fn saved_recording_with_automatic_clip(mode: &str) {
+    use crate::event_driver::{act_on_burst, EventsSection, Policy};
+    use replayed_events::Source;
+    let (_tmp, root) = application_data_dir(&format!("automatic-{mode}"));
+    let cfg = stub_config(&root);
+    let db = cfg.db_path();
+    let mut opts = options(RecordingMode::ReplayBuffer, false);
+    opts.games = toml::from_str(&format!(
+        r#"
+        auto_record = true
+        [[watch]]
+        name = "Renamed"
+        exe = "cs2.exe"
+        signal = "process"
+        [watch.capture]
+        mode = "{mode}"
+        [[watch.capture.events]]
+        kind = "headshot"
+        pre_seconds = 3
+        post_seconds = 0
+    "#
+    ))
+    .unwrap();
+    let section = EventsSection::default();
+    section.validate_profiles(&opts.games).unwrap();
+    let policy = Policy::new(&section, PRE_SECONDS).unwrap();
+    let game = opts.games.watch[0].clone();
+    let (presence, changes) = mpsc::channel();
+    let recorder =
+        Recorder::start_inner(cfg, opts, &|_| unreachable!(), Some((changes, None))).unwrap();
+    let (_sender, events) = mpsc::channel();
+    let emit = |name, kind| {
+        let event = GameEvent::new(Source::Gsi, kind, serde_json::json!({"game": name}));
+        act_on_burst(&recorder, event, &events, &policy).unwrap()
+    };
+    presence
+        .send(PresenceChange::Started(game.clone()))
+        .unwrap();
+    if mode == "full_match" {
+        assert!(emit("cs2", EventKind::GameStart).is_none());
+    }
+    wait_for(
+        &recorder,
+        Duration::from_secs(30),
+        "a saved recording with enough lead",
+        |s| s.running && s.saving_session && s.span_ms >= 3500,
+    );
+    assert!(emit("dota2", EventKind::Headshot).is_none());
+    assert!(emit("cs2", EventKind::Assist).is_none());
+    let clip = emit("cs2", EventKind::Headshot).expect("one selected automatic clip");
+    // The profile asks for a full second more than the global buffer.
+    assert!(clip.metadata.duration_ms >= 2900, "{:?}", clip.metadata);
+    assert!(emit("cs2", EventKind::GameEnd).is_none());
+    if mode == "full_session" {
+        let before = recorder.status().frames;
+        wait_for(
+            &recorder,
+            Duration::from_secs(30),
+            "more video after the end marker",
+            |s| s.running && s.saving_session && s.frames > before + u64::from(FPS),
+        );
+        presence.send(PresenceChange::Stopped(game)).unwrap();
+    }
+    wait_for(
+        &recorder,
+        Duration::from_secs(30),
+        "the end of the saved recording",
+        |s| !s.running,
+    );
+    assert!(recorder.is_armed());
+    recorder.stop().unwrap();
+
+    let store = open_clip_index(&db).unwrap();
+    let sessions = store.list_sessions().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert!(Path::new(sessions[0].final_path.as_deref().unwrap()).is_file());
+    assert_eq!(store.list_clips().unwrap().len(), 1);
+    let events = store.list_events().unwrap();
+    assert_eq!(events.iter().filter(|e| e.kind == "headshot").count(), 1);
+    assert!(events
+        .iter()
+        .any(|e| e.kind == "headshot" && e.clip_id == clip.id));
+    for kind in ["assist", "game_end"] {
+        assert!(
+            events.iter().any(|e| e.kind == kind && e.clip_id.is_none()),
+            "{kind}"
+        );
+    }
 }
 
 #[test]

@@ -425,11 +425,8 @@ pub fn finalise(
         application,
         |audio| {
             let list = out.with_extension("concat.txt");
-            std::fs::File::create_new(&list)
-                .with_context(|| format!("claiming {}", list.display()))?;
-            let concat = edit::write_concat_list(&files, &list).and_then(|total_bytes| {
-                edit::concat_lossless_sized(bin, &list, out, total_bytes, audio)
-            });
+            let total_bytes = edit::write_concat_list(&files, &list)?;
+            let concat = edit::concat_lossless_sized(bin, &list, out, total_bytes, audio);
             let _ = std::fs::remove_file(&list);
             concat.with_context(|| {
                 format!(

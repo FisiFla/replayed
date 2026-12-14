@@ -209,7 +209,12 @@ mod tests {
     fn early_league_or_stats_api_markers_survive_presence_confirmation_and_split_matches() {
         let league = GamesSection::default().watch.remove(0);
         let rocket = WatchedGame::by_process("Rocket League", "RocketLeague.exe");
-        for (mut game, source) in [(league, Source::Lol), (rocket, Source::RocketLeague)] {
+        let wow = WatchedGame::by_process("World of Warcraft", "Wow.exe");
+        for (mut game, source) in [
+            (league, Source::Lol),
+            (rocket, Source::RocketLeague),
+            (wow, Source::Warcraft),
+        ] {
             game.capture = Some(CaptureProfile {
                 mode: CaptureMode::FullMatch,
                 events: vec![],

@@ -100,15 +100,23 @@ OBS-style recorder uses. By default that is the primary monitor; *Settings → C
 another monitor by index, or record one window instead by naming its title. One display or one
 window at a time, never both.
 
-**Game audio.** With the default `[capture] game_audio = "app"`, Windows captures the
-watched game and its child processes where process loopback is supported. **When the game is
-absent or process loopback is unavailable, the default can capture the entire desktop.**
-Choosing `"system"` always records the output device. Set `[audio] enabled = false` with
-both optional sources off to record video only.
+**Audio.** Open **Settings → Capture** and choose what the next recording may hear.
+
+| Option | What to expect |
+|---|---|
+| Game only (default) | A watched game and its child processes. A missing game produces silence. Process loopback requires Windows build 20348 or later. If unavailable, Replayed refuses to start in this mode. |
+| All desktop sound | All applications on the selected output, including calls and notifications. Use this explicitly when process capture is unavailable or you want the entire mix. |
+| Video only | No game, application or microphone audio. Turn off the extra sources before applying. |
+
+If a game or separate app track is nearly silent for ten seconds the recorder shows a
+warning. It clears when sound returns. Check that the selected executable actually owns
+the sound. A game launcher often has a different name from the game.
 
 **Microphone.** Off by default. When enabled it has a separate track. A missing microphone
 at startup stops recording from starting. Unplugging it during a session inserts silence
-until it returns.
+until it returns. If your microphone records your voice on one side, enable **Force mono**.
+It averages both channels and sends the result to both ears. With only one live channel
+the result is quieter. Game and application audio keep their stereo channels.
 
 **Separate application audio.** In *Settings → Capture*, enter one executable name such
 as `Discord.exe` and apply the change. The setting affects every recording until cleared.
@@ -127,16 +135,11 @@ match mode can use an event to start the recording. See the [game list](#the-gam
 
 ### What it does not do
 
-- **Automatic highlights require an integration.** Replayed supports manual clips and
-  full sessions for Valorant, Rainbow Six Siege, Overwatch 2, Fortnite and Apex Legends.
-  It does not detect individual events in those games. See the list of games with
-  automatic highlights under
-  [The games that are supported](#the-games-that-are-supported).
-- It does not upload, share or sync anything: no account, no cloud, no public profile. A clip
-  leaves the machine when you copy it somewhere.
-- It has no effects editor — no transitions, filters, speed ramps or keyframes. A trim is a
-  lossless cut, and an export that re-encodes is not one.
-- It does not add a webcam overlay.
+- **Live events need a supported feed.** For other titles, including Rainbow Six
+  Siege and Valorant, save a full session and use [visual review](#watch-a-session-and-find-highlights).
+  A visual match is an estimate based on saved video.
+- There are no accounts, cloud uploads or social features. Backups and exports are local files.
+- The camera appears in a separate window. There is no independent webcam video track.
 - It does not fall back to a software encoder in a release build: if the hardware encoder
   cannot keep up, the app says so rather than silently switching to a slower path.
 - It does not send anything anywhere on its own. Its running traffic is to your own machine: a
@@ -159,7 +162,9 @@ lives in the database and in the log file — see [Reporting a problem](#how-do-
 
 ## Where the files are
 
-Everything is under one per-user folder:
+Recordings and the library index use this per-user folder by default. Edit projects and
+visual cues live separately in the desktop app’s local WebView2 profile. Resetting that
+profile removes them. Back up your work as finished clips before resetting the app.
 
 ```
 %LOCALAPPDATA%\replayed\
@@ -230,6 +235,40 @@ find the clip in the grid — so nothing here has to be remembered from a manual
 5. **Close the window whenever you like.** Closing it hides it; it does not quit and it does not
    end the recording. Quit from the tray menu.
 
+### Record the screen or show an overlay
+
+For a single recording outside the game watcher, select **Record screen** while idle.
+Confirm the monitor or window shown in the menu. **Record video only** saves a silent
+session. **Include all desktop sound this time** adds the selected output for this run.
+The microphone, separate app track and automatic game events stay off. **Stop recording**
+finishes the video in **Sessions**. This leaves your normal recording settings untouched.
+
+**Overlay** can show a compact status indicator, a dashboard, a camera or a camera
+with status. Choose a display and corner. **Dashboard** has portrait and landscape
+layouts for a second display. It shows live recording health, recent markers, indexed
+clip storage against your cap and the number of enabled or failed game event sources.
+A running event source can still be waiting for game data. By default clicks pass
+through. Turn on **Enable clip and bookmark buttons** to save clips or drop markers
+on the current recording. The interactive dashboard can take focus when clicked.
+
+For a camera, start a recording, pick a size and choose **Show overlay**. Select the
+camera in the overlay and click **Turn on camera**. Accept the system permission if
+prompted. If additional devices appear after permission, select one and click again.
+Replayed asks only for video. The overlay becomes click-through.
+Use **Overlay → Hide overlay** to close it. A camera overlay closes when that recording ends.
+A new recording needs fresh consent. Replayed waits up to 1.5 seconds for Windows to
+confirm that the old camera window closed. If the next recording is blocked, close
+the overlay and retry. Restart Replayed if the window stays open.
+
+The overlay is a desktop window. Display capture can include it if it is visible on the
+recorded monitor. A game-window recording excludes it. An exclusive full-screen game
+may hide it. Make a short private test first.
+
+**Settings → Notifications** controls two kinds of Windows alerts. Clip alerts show
+the file name and start enabled. Captured game events are opt-in. They group recent
+events by name and leave out player identities. Monitor recordings can include both.
+Choose **Apply notifications** to change them without restarting the recorder.
+
 ### Clips are deleted after 7 days by default
 
 **Out of the box, a clip that is not a favourite is deleted when it is more than 7 days old.**
@@ -288,12 +327,118 @@ inside Recently deleted. Session deletion and automatic storage cleanup bypass t
 These resize and close paths are covered by tests with a fake capture; none has been watched on a
 real Windows game yet.
 
+### Import, back up and restore
+
+- **Library → Import MP4** copies one local video into your library. The original stays
+  where it is. The copy has the `imported` tag and is subject to normal cleanup. It
+  retains encoded media packets and discards container tags, chapters and subtitle
+  tracks. Spoken or visible private information remains in the video.
+- Supported imports are progressive H.264 (8-bit 4:2:0, square pixels, no rotation),
+  up to 4K, 240 fps, two hours and 4 GiB. Use silence or one mono/stereo AAC-LC track at
+  44.1 or 48 kHz. A full decode checks for unreadable media. Large files can hit the
+  five-minute processing limit. **Cancel import** stops the check. If a render
+  or import fails and Replayed cannot confirm ownership of a partial file,
+  it keeps the working folder for review. Check the log and the folder contents
+  before removing anything.
+- **If you moved or renamed a recording**, stop recording or watching and open
+  **Storage → Locate missing files…** before you remove its library entry. Select
+  the missing clip, screenshot or finished session and click **Choose original…**.
+  Pick the MP4 or PNG, even if you changed its name. Replayed copies it into its
+  original library location without overwriting an existing file. Markers, favourites
+  and project references stay attached. **Cancel transfer** stops a copy in progress.
+  Check the result in the library before discarding your separate copy.
+- Replayed checks the type, file size and any known video duration. A matching file
+  could still contain a different recording. The checksum verifies the transfer.
+  Older entries have no original checksum to compare against. Turn on the original
+  drive and restore the folder setting first if the item is missing from the picker.
+  Recently deleted items, working files and ambiguous paths are ineligible.
+- To make a backup, stop recording or watching, finish any import, then open
+  **Storage → Back up or restore recordings → Create backup**. Choose a local folder
+  outside your library. Keep the entire new `replayed-backup-…` folder together.
+- A backup includes MP4 clips, PNG screenshots, closed session history and videos,
+  markers, tags, collections, favourites and Recently deleted items. **It can include
+  private audio, footage and player names.** It is unencrypted. Store it privately.
+  Settings, credentials, thumbnails, edit projects, visual cues and separate export
+  copies are excluded. Pending cleanup, missing files or unsupported media can prevent
+  a complete backup. A backup can only read the currently configured recording folders.
+  Check for older clips left in a previous folder before you change locations.
+- **Restore from folder** requires an empty library. Select the backup folder itself.
+  Only use backups you trust. Checksums detect damaged copies, but anyone with write
+  access could change both the files and the checksums. Replayed uses the current
+  recording folders and cleanup limits. Existing files are never overwritten.
+  Cancel an in-progress copy with **Cancel transfer**.
+
+### Back up recording settings
+
+Use **Settings → Settings backup → Back up settings…** and choose a local folder
+outside the library. Replayed creates a new `replayed-setup-….json` file from
+your saved settings. Keep it private. It includes game names, executable names,
+clip rules, the four hotkeys, frame rate, output size and the selected quality
+preset. It leaves out custom bitrates, paths, devices, account details, tokens,
+audio choices, notifications and startup or recording switches.
+
+To restore, select **Review backup…** and check the game list and event timings.
+Select **Video**, **Hotkeys** or **Replace game profiles** and choose
+**Apply selected** while idle. The game list replaces the existing list in full.
+Turn off automatic recording and watching on launch before replacing it.
+Set up game integrations and audio devices on the new machine separately.
+Restart Replayed to use changed shortcuts. A custom bitrate in the source
+backup leaves the destination bitrate unchanged.
+
+### Watch a session and find highlights
+
+Open a finished recording in **Sessions**. Under **Extract a range**, choose **Watch
+session**. The player starts muted. Click a marker or scrub to a moment, then choose
+**Set start here** and **Set end here**. **Extract clip** creates a new library item.
+The original session is unchanged.
+
+**Session activity** summarizes markers and busy periods. Select a period to jump to it.
+K/D/A depends on the events available. For Dota 2 you can load a local OpenDota match
+JSON file to see recorded player activity. Replayed does not count your keyboard or mouse
+input. Activity from a file describes that match, independently of your recording.
+
+To find a recurring on-screen indicator even in games without a feed, use **Find visual highlights**.
+
+1. Pause on a frame showing the indicator. Drag around its fixed text or symbol and
+   select an event type. Avoid player names and changing numbers. Press **Save cue**.
+2. **Scan session** checks four frames per second. Review the confidence scores, preview
+   matches and add only the markers you want. Short flashes and layout changes can
+   produce misses. Similar text can produce false matches.
+3. **Add marker here** creates a manual annotation. **Remove** is available for your
+   manual and visual annotations. Original game and clip markers stay intact.
+4. Optionally enable automatic visual markers for future recordings of this named game.
+   You can also save a reel using ten seconds before and five seconds after matching
+   event types. The reel can include existing markers of those types. Scanning runs on
+   saved footage while idle. If recording resumes, the interrupted scan waits its turn.
+
+Replayed keeps up to eight small grayscale cue samples per game in the local webview
+profile. Remove cues you no longer want. A buffer-only session has no source video to scan.
+
 ### Combining clips, and exporting one
 
 - Choose two or more videos in the Library and press **Combine** for a straight join.
 - Choose one or more videos and press **Edit sequence** to set in and out times in seconds.
-  Preview a cut, duplicate it to use another section of the same clip, move it up or down,
-  or remove it. **Save as new clip** writes a separate library item.
+  Preview, split at the playhead, duplicate, reorder or remove cuts. Use **Library clip →
+  Add clip** to bring in another source. **Undo**, **Redo** and **Action history** cover
+  up to 50 edits. Making a fresh edit after undo clears the future steps.
+- **Cut volume** controls the current cut and **Project volume** applies to all of them.
+  They multiply. For example, 50% on a cut and 80% on the project plays that cut at 40%.
+  Use **Mute** to silence a cut or the whole project. **Reset** returns that control to 100%.
+- Choose **Projects**, enter a name and save. This marks every source as a favourite.
+  Reopen from **Library → Projects**. Removing a project leaves those favourites in place.
+  Manual deletion of a source can still break the project. Projects live in the local
+  webview profile. Choose the output before saving if you want to keep those settings.
+- **Output → Copy video** keeps the original video and audio tracks. At 100% volume
+  it copies the audio too. Changing levels re-encodes each audio track. Choose **Save
+  as new clip** to add the result to your library.
+- For different clip sizes, frame rates or audio layouts, choose **Landscape** (1920×1080),
+  **Portrait** (1080×1920) or **Square** (1080×1080) under **Output**. On each cut,
+  **Fit inside** shows the entire picture with black bars where needed. **Fill and crop**
+  keeps the centre. **Render MP4** writes a new 30 fps H.264 clip to your library. It uses
+  the default audio mix and adds silence under silent cuts. A project with no audio stays
+  video only. Use **Cancel render** to keep editing. Leave space on the clips drive
+  for the output and temporary files. Each cut needs an intermediate video with
+  uncompressed audio until the final MP4 is ready.
 - In **Sessions**, open a finished recording to see the timeline, match durations, marker
   counts, and any result and scoreboard supplied by the game. Your K/D/A appears when
   exactly one local player has complete figures. Marker counts cover the captured
@@ -303,8 +448,8 @@ real Windows game yet.
   combines overlapping ranges, shows an estimate, and saves the result as a new clip
   when you press **Create highlight reel**.
 
-These edits copy the original video. Use compatible video and audio layouts for joins.
-Sequences and reels are limited to 64 cuts and 30 minutes. A lossless cut can start at
+Sequences and reels are limited to 64 cuts and 30 minutes. A rendered project rounds
+cuts to whole frames. For lossless joins use compatible video and audio layouts. A lossless cut can start at
 the preceding keyframe and timing can change by a packet or a frame. A player may hide
 lead-in that is still in the file. **Do not rely on a lossless cut to redact private footage.**
 
@@ -313,10 +458,16 @@ its storage limits. Save a trim or sequence first to export just that part.
 
 | Format | Output |
 |---|---|
-| Original resolution | MP4 with the video copied directly |
-| Discord | H.264 video fitted inside 1280×720 |
-| Vertical 9:16 | H.264 at 1080×1920 with a centre crop |
+| Original resolution | MP4 with stream-copied video when no effects are applied |
+| Compact MP4 | H.264 video fitted inside 1280×720 |
+| Vertical 9:16 | H.264 at 1080×1920 with adjustable framing |
 | GIF | 480 px wide, 15 fps, silent |
+
+Use the muted preview to check zoom (100–300%), framing, speed (0.5×–2×), colour
+and fades of up to two seconds. A second library video can play as a muted picture
+in a corner at 10–45% width. It disappears when it ends. Applying video effects
+re-encodes the export, including at the original resolution. Speed changes adjust
+the running time, audio tempo and MP4 chapter positions. Keep the original for future edits.
 
 For MP4 choose the default audio, silence, or **Adjust levels**. Set each identified
 source from 0 to 100%. The export carries one audio track at most. A zero level excludes
@@ -326,9 +477,10 @@ mixing is unavailable. The library original keeps all its tracks.
 
 ### The hotkey
 
-`Ctrl+F8` is the default. Rebind it in **Settings → Clip hotkey**: type a chord (`Ctrl+F8`,
-`Alt+Shift+K`, `F9`), press *Apply hotkey*, and it is written to `[hotkeys] clip` in
-`config.toml`.
+**Settings → Hotkeys** lists four actions. The default **Save clip** shortcut is
+`Ctrl+F8`. Type the new shortcuts, choose **Apply hotkeys** and restart Replayed.
+Clear any of the three optional fields to turn that action off. The app validates
+the whole set together so you can swap two shortcuts in one edit.
 
 A chord is Ctrl, Alt and Shift in any combination plus one key: `F1` to `F24`, one letter or one
 digit. **A letter or a digit must carry Ctrl or Alt.** The chord is claimed system-wide, so a
@@ -377,7 +529,7 @@ trim and no export, because there is nothing to play or cut. It cannot be combin
 
 ### The optional chords
 
-Three more chords exist and are **off unless you set them** in the same file:
+The three optional actions are off by default. You can also set them in `config.toml`.
 
 ```toml
 [hotkeys]
@@ -406,16 +558,22 @@ is per-user (no elevation) and only this application's value is touched, so a Ru
 by hand survives. Applying on a non-Windows build saves the setting and registers nothing, and
 the notice says so.
 
+To arm the game watcher on each launch, enable both **Record watched games automatically**
+and **Watch for games when replayed opens** under **Settings → Automatic recording**.
+This is separate from **Start with Windows**. A game already running at launch can
+trigger recording with your saved audio settings. **Stop watching** disarms it for
+this run. Turning off automatic recording in Settings clears the launch choice.
+
 ### Where the settings live
 
 Two places, and they are not the same thing:
 
-- the **Settings page** in the window — *Library*, *Startup*, *Capture*, *Encoder*,
-  *Automatic recording*, *Game integrations* and *Updates*. It edits the clips directory, the
-  start-with-Windows entry, the frame rate, the resolution, the quality preset, the monitor and
+- the **Settings page** in the window — *Library*, *Startup*, *Hotkeys*, *Capture*, *Encoder*,
+  *Automatic recording*, *Game integrations*, *Notifications* and *Updates*. It edits the clips directory, the
+  start-with-Windows entry, the four hotkeys, frame rate, resolution, quality preset, monitor and
   window to capture, microphone and application audio, output device, session and watcher
   switches, watched games, capture modes and per-event highlight windows.
-- **`config.toml`** also controls the extra hotkeys, GSI port and global event rules.
+- **`config.toml`** also controls the GSI port and global event rules.
 
 Both the desktop app and CLI honor `[audio] enabled = false` for video-only recording.
 Leave `[mic] enabled = false` and `[capture] application_audio = ""` in this mode. Enabling the microphone without game audio
@@ -439,9 +597,12 @@ above the display's own, the panel says what that costs (*"a rate above 60 fps r
 never shows"*), because the frames are real and the display simply never shows them. A rate your
 operating system does not really report is shown as *not reported* rather than guessed at.
 
-Recording above 60 fps at 4K asks more of the machine than 4K at 60 does, and a frame that
-cannot be encoded in time is dropped rather than held — the panel's live counters say so while
-it happens.
+If **dropped frames** keeps rising, lower the frame rate or output resolution.
+For example, try 4K30 or 1080p60 if a game is already using most of your GPU.
+The counter includes frames lost while waiting for a free GPU surface or a place
+in the encoder queue. Brief freezes can result. **Skipped frames** are normal
+when the game supplies more frames than the recording needs. The initial speed
+test cannot predict every load change during play.
 
 **The quality preset is a target, not a cap: expect about 1.8–2× the bitrate it names.** Two
 paired runs on the test machine, both asked for 20 Mbit/s, wrote 39.6 Mbit/s with H.264 (1.98×)
@@ -460,10 +621,11 @@ The integrations below have been tested with fixtures. Live games remain unverif
 
 | Game | Detection | Match signal and selectable events |
 |---|---|---|
-| Counter-Strike 2 | `cs2.exe` | Valve GSI. Kills, deaths, assists, bomb planted or defused, game end. Round changes are markers. |
-| Dota 2 | `dota2.exe` | Valve GSI. Kills, deaths, assists and game end. |
+| Counter-Strike 2 | `cs2.exe` | Valve GSI. Kills, deaths, assists, headshots, round wins and losses, round MVP, bomb planted or defused and game end. Round changes are markers. |
+| Dota 2 | `dota2.exe` | Valve GSI. Kills, deaths, assists, reaching a three-kill streak, level changes upwards and game end. |
 | League of Legends | Live Client Data API | Personal combat events, objectives, milestones and game end. |
-| Rocket League | `RocketLeague.exe`, added manually | Optional Stats API. Goals by either team, crossbar hits and game end. |
+| Rocket League | `RocketLeague.exe` | Optional Stats API. Goals, assists, saves, demolitions, crossbar hits and game end. Events cover both teams. |
+| World of Warcraft Retail | `Wow.exe` | Local combat log. Boss defeated and encounter failed. One boss attempt counts as a match. |
 | Other games, including Valorant, Rainbow Six Siege and Overwatch 2 | Watched executable | Manual clips and full sessions. |
 
 ### What each integration actually reports
@@ -473,6 +635,9 @@ dragons, barons, heralds, void grubs, first turret, other turrets and inhibitors
 markers describe the match as a whole. A missing player identity suppresses personal
 events. The first snapshot establishes a baseline so joining mid-match does not create
 clips for earlier plays. Only events the local client actually reports are available.
+In CS2, a missing team or spectator information can prevent a personal round result.
+A Dota streak marker fires when the reported streak crosses three. It can fire again
+after the streak resets. In Rocket League a save or assist can belong to any player.
 
 **League is read-only, and that is the point.** The app issues a `GET` to
 `https://127.0.0.1:2999/liveclientdata/allgamedata` — the game's own local API — and reads the
@@ -481,6 +646,31 @@ answer. To decide whether a match is running at all it also reads
 the game process. The project's [anti-cheat policy](anti-cheat.md) says the same thing and
 names the rules it holds itself to. If you run a kernel-level anti-cheat, read that file
 before you run the app.
+
+### Recording World of Warcraft encounters
+
+1. While the recorder is idle, open **Settings → Game integrations → World of Warcraft Retail**.
+   Use **Choose Logs folder** and select the local `_retail_\Logs` folder. This choice
+   is also available as `warcraft_logs` in the `[events]` section of `config.toml`.
+2. Under **Automatic recording**, add **World of Warcraft**. Choose **Highlights** for
+   clips, **Full match** for a video of each attempt or **Full session** to keep the
+   time between attempts. For either full recording mode, enable **Save automatic clips**
+   to save separate clips of victories, failures or both. Save the list and start watching.
+3. Enable combat logging in the game before the attempt. The in-game `/combatlog`
+   command toggles it. Check the message in the game and the reader status in **Health**.
+   Replayed leaves the game's logging settings alone.
+
+The Windows reader follows new Retail v22 records while `Wow.exe` is present. It looks
+for the newest `WoWCombatLog.txt` or `WoWCombatLog-MMDDYY_HHMMSS.txt`. It ignores old
+attempts and saves no character names or log lines. Start watching before the pull.
+If the file rotates, logging stalls for a minute, or the end is missing or invalid,
+the open recording can close without a result. The reader also limits an attempt
+to one hour. Replayed cannot recover footage from before the start signal. Full match
+can shorten the last clip because recording ends at the encounter result.
+
+To stop reading logs, switch to **Manual clips** or **Use default** and choose
+**Disconnect logs** while idle. Full session with no automatic clips also works
+without a selected folder. Classic and other log formats have no encounter support.
 
 ### Installing the CS2 / Dota 2 integration
 
@@ -533,9 +723,10 @@ previous settings with the game closed.
 
 ### Adding a game to the watch list
 
-**Settings → Automatic recording → Watched games.** Type the executable name (`RainbowSix.exe`),
-optionally a name to show in the tray, and press *Add game*; *Apply automatic recording* writes
-the list to `config.toml`. Use the trash icon beside a game to remove it. The list cannot be emptied: with
+**Settings → Automatic recording → Watched games.** Type the executable name
+(`RainbowSix.exe`) or select **Browse for game…**. The picker uses only the file name.
+It does not launch the game. Add an optional name for the tray, press **Add game** and
+then **Apply automatic recording** to write the list to `config.toml`. Use the trash icon beside a game to remove it. The list cannot be emptied: with
 no entries the six default titles are watched, so the panel refuses to write an empty list
 rather than bring them back without saying so.
 
@@ -553,7 +744,9 @@ substring, so `notcs2.exe` and `cs2.exe.bak` do not match `cs2.exe`. `signal` is
 every title except League, which Riot publishes a local game-state API for. Two entries with the
 same executable are one game, and both the panel and a start refuse the list.
 
-Use the game executable itself. A custom title without an integration supports manual
+Use the game executable itself. The **+** buttons add missing watch entries for the
+five supported event feeds. They do not install integrations or change game settings.
+A custom title without an integration supports manual
 clips and automatic full-session recording.
 
 The default list is six titles: League of Legends, Counter-Strike 2, Dota 2, Rainbow Six
@@ -567,14 +760,15 @@ feature: with it off, no watcher thread exists at all and nothing is watched on 
 Turn it on in *Settings → Automatic recording*, or with `games.auto_record = true` in
 `config.toml`.
 
-After applying the settings, press **Start recording** to arm the watcher. Changes to the
+Press **Start recording** to arm the watcher now. To arm it on future launches,
+[enable the separate launch switch](#starting-with-windows). Changes to the
 watch list take effect the next time you start watching. Detection needs two consecutive
 polls, and encoder startup takes time. The opening seconds of a match can be missing.
 One recording runs at a time.
 
 | Capture mode | What you keep |
 |---|---|
-| Use default | Existing global event settings and the *Also save the full session* switch. Rocket League events stay off. |
+| Use default | Existing global event settings and the *Also save the full session* switch. Rocket League and Warcraft events stay off. |
 | Manual clips | A rolling buffer for the hotkey and Save clip. No automatic clips, game markers or full-session file. |
 | Highlights | A rolling buffer with a clip for each selected event or short burst. Other events remain as timeline markers. |
 | Full match | A separate video per detected match, plus markers and hotkey clips. Requires presence and the corresponding event feed. |
@@ -585,7 +779,12 @@ signal is available during a game, so Full session with this signal also exclude
 Use the Live Client signal and enable event polling for League Full match. Install the GSI file
 for each Valve title. A match with a missing start signal may never start recording.
 
-For Highlights, choose at least one event. Set 1–120 whole seconds before each event and
+In **Full session** and **Full match**, turn on **Save automatic clips** to keep
+selected highlights alongside the video. This option starts off. Full match closes
+at game end, so its game-end event is a marker only. Full session can continue
+when an integration stops sending events as long as detection stays active.
+
+For **Highlights**, choose at least one event. Set 1–120 whole seconds before each event and
 0–60 after. A zero-second tail still includes the whole video segment containing the
 event. A short burst uses the longest requested lead and tail. The recorder sizes its
 buffer for that profile. Memory limits and a recording ending early can shorten the clip.
@@ -674,8 +873,9 @@ Other reasons a clip is not there:
 - **The clip is shorter than you expected.** The pre-roll is clamped to what the buffer
   actually held, so a clip taken in the first seconds of a recording is short. The log says
   so: "only Nms of pre-roll was buffered for a 30000ms request".
-- **The file is gone but the row is not.** The library skips rows whose file is missing, and the
-  Storage page reports how many.
+- **The file is gone but the row remains.** The library skips missing files.
+  Use **Storage → Locate missing files…** to reconnect a moved original. Removing
+  the entry prevents recovery of its metadata through this tool.
 
 ### The app does not start
 
@@ -814,7 +1014,8 @@ Only the same build has been reinstalled over itself.
 
 ## Privacy
 
-There is **no telemetry, no crash reporting, no analytics, no account and no cloud**.
+There is **no telemetry, crash reporting, account or cloud upload**. Session summaries,
+visual matching and optional match-file analysis run locally.
 While watching or recording, the app uses local connections for League, Valve's Game
 State Integration and optionally Rocket League. The only external requests happen when
 you check for updates or choose to download one from GitHub. See [Updating](#updating).

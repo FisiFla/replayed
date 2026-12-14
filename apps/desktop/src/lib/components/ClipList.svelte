@@ -21,14 +21,14 @@
     thumbnails: Record<number, string>;
     selectedId: number | null;
     onSelect: (id: number) => void;
-    onFavourite: (id: number, favourite: boolean) => void;
-    onDelete: (id: number) => void;
-    onRestore?: (id: number) => void;
+    onFavourite: (id: number, createdAtMs: number, favourite: boolean) => void;
+    onDelete: (id: number, createdAtMs: number) => void;
+    onRestore?: (id: number, createdAtMs: number) => void;
     busy?: boolean;
-    onCopy: (id: number) => void;
-    onReveal: (id: number) => void;
+    onCopy: (id: number, createdAtMs: number) => void;
+    onReveal: (id: number, createdAtMs: number) => void;
     /** The pointer dragged a row: hand the clip's file to a native drag. */
-    onDragOut: (id: number) => void;
+    onDragOut: (id: number, createdAtMs: number) => void;
     /** A filter is hiding clips, so an empty list is not "no clips". */
     filtering?: boolean;
     /** Clip ids ticked for combining, in the order they were ticked. */
@@ -58,19 +58,19 @@
   }: Props = $props();
 
   /** Where the primary button went down on a row, until it is released or becomes a drag. */
-  let press: { id: number; x: number; y: number } | null = $state(null);
+  let press: { id: number; stamp: number; x: number; y: number } | null = $state(null);
 
   function pointerMove(event: PointerEvent) {
     if (press === null) return;
     if (shouldStartDrag(press, { x: event.clientX, y: event.clientY }, event.buttons)) {
-      const id = press.id;
+      const { id, stamp } = press;
       press = null;
-      onDragOut(id);
+      onDragOut(id, stamp);
     }
   }
 
   /** The clip whose menu is open, and whether its delete is armed. */
-  let menuFor = $state<number | null>(null);
+  let menuFor = $state<ClipView | null>(null);
   let confirming = $state(false);
   let list = $state<HTMLUListElement>();
 
@@ -96,15 +96,20 @@
   });
 
   function closeMenu(refocus = false) {
-    const id = menuFor;
+    const id = menuFor?.id;
     menuFor = null;
     confirming = false;
-    if (refocus && id !== null) list?.querySelector<HTMLElement>(`[data-menu-for="${id}"]`)?.focus();
+    if (refocus && id !== undefined) list?.querySelector<HTMLElement>(`[data-menu-for="${id}"]`)?.focus();
   }
 
-  function toggleMenu(id: number) {
-    if (menuFor === id) return closeMenu();
-    menuFor = id;
+  function isOpen(clip: ClipView) {
+    return menuFor?.id === clip.id && menuFor.createdAtMs === clip.createdAtMs &&
+      menuFor.trashedAtMs === clip.trashedAtMs;
+  }
+
+  function toggleMenu(clip: ClipView) {
+    if (isOpen(clip)) return closeMenu();
+    menuFor = clip;
     confirming = false;
   }
 
@@ -175,10 +180,10 @@
   </div>
 {:else}
   <ul bind:this={list}>
-    {#each clips as clip, index (clip.id)}
+    {#each clips as clip, index (clip.id + ':' + clip.createdAtMs)}
       {@const thumbnail = thumbnails[clip.id]}
       {@const deleted = clip.trashedAtMs !== null}
-      <li class:selected={clip.id === selectedId} class:menu-open={menuFor === clip.id}>
+      <li class:selected={clip.id === selectedId} class:menu-open={isOpen(clip)}>
         <button
           class="row"
           type="button"
@@ -186,7 +191,7 @@
           onclick={() => onSelect(clip.id)}
           onkeydown={(e) => cardKey(e, index)}
           onpointerdown={(e) => {
-            if (e.button === 0) press = { id: clip.id, x: e.clientX, y: e.clientY };
+            if (e.button === 0) press = { id: clip.id, stamp: clip.createdAtMs, x: e.clientX, y: e.clientY };
           }}
           onpointermove={pointerMove}
           onpointerup={() => (press = null)}
@@ -234,7 +239,7 @@
 
         <div class="actions">
           {#if deleted && onRestore}
-            <button type="button" class="restore" disabled={busy} onclick={() => onRestore?.(clip.id)}>Restore</button>
+            <button type="button" class="restore" disabled={busy} onclick={() => onRestore?.(clip.id, clip.createdAtMs)}>Restore</button>
           {:else}
             <input
               class="pick"
@@ -252,7 +257,7 @@
             aria-pressed={clip.favourite}
             aria-label={clip.favourite ? 'Remove from favourites' : 'Add to favourites'}
             title="Favourites are exempt from the storage policy's cap and age rules"
-            onclick={() => onFavourite(clip.id, !clip.favourite)}
+            onclick={() => onFavourite(clip.id, clip.createdAtMs, !clip.favourite)}
           >
             <Icon name="star" size={16} />
           </button>
@@ -263,13 +268,13 @@
               type="button"
               aria-label="More actions"
               aria-haspopup="true"
-              aria-expanded={menuFor === clip.id}
+              aria-expanded={isOpen(clip)}
               data-menu-for={clip.id}
-              onclick={() => toggleMenu(clip.id)}
+              onclick={() => toggleMenu(clip)}
             >
               <Icon name="ellipsis" size={16} />
             </button>
-            {#if menuFor === clip.id}
+            {#if isOpen(clip)}
               <div class="menu" role="menu" tabindex="-1" aria-label="Clip actions" use:focusFirst onkeydown={menuKey}>
                 {#if confirming}
                   <button
@@ -279,7 +284,7 @@
                     title="Permanently remove this item and its file"
                     disabled={busy}
                     onclick={() => {
-                      onDelete(clip.id);
+                      onDelete(clip.id, clip.createdAtMs);
                       closeMenu();
                     }}
                   >
@@ -293,7 +298,7 @@
                     title="Copy the clip file to the clipboard"
                     aria-label="Copy clip file"
                     onclick={() => {
-                      onCopy(clip.id);
+                      onCopy(clip.id, clip.createdAtMs);
                       closeMenu(true);
                     }}
                   >
@@ -305,7 +310,7 @@
                     title="Show the clip file in the file manager"
                     aria-label="Show in folder"
                     onclick={() => {
-                      onReveal(clip.id);
+                      onReveal(clip.id, clip.createdAtMs);
                       closeMenu(true);
                     }}
                   >
@@ -320,7 +325,7 @@
                     onclick={() => {
                       if (deleted) confirming = true;
                       else {
-                        onDelete(clip.id);
+                        onDelete(clip.id, clip.createdAtMs);
                         closeMenu();
                       }
                     }}

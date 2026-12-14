@@ -93,6 +93,8 @@ describe('what can be done to a session', () => {
   it('refuses a session that is still recording, and says why', () => {
     const view = toSessionView(dto({ ended_at_ms: null }));
     expect(view.running).toBe(true);
+    expect(describeSession(view)).toContain('not finalized');
+    expect(describeSession(view)).not.toContain('still recording');
     expect(canExtract(view)).toBe(false);
     expect(extractionBlocker(view)).toContain('still recording');
   });

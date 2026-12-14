@@ -45,9 +45,9 @@
 //!
 //! This matters next to kernel-level anti-cheat. Enumerating image names is what every
 //! launcher and overlay does and is the least invasive way to answer the question, but it is
-//! still a new capability, so it is off by default: [`GamesSection::auto_record`] is `false`,
-//! and with it off nothing is polled, no snapshot taken and no request made
-//! ([`GamesSection::start`] returns `None`).
+//! still a new capability. The idle watcher is off by default ([`GamesSection::start`]
+//! returns `None`). While recording with process audio, [`running_audio_pid`] also uses
+//! the snapshot's process and parent IDs to find one unambiguous audio tree.
 //!
 //! # Unverified on Windows
 //!
@@ -235,18 +235,92 @@ pub fn pid_in(watched: &[WatchedGame], observed: &[(String, u32)]) -> Option<u32
 
 /// The process id of a running watched title, from the same snapshot [`ProcessWatcher`] takes.
 ///
-/// For per-application audio capture, which hands the id to the audio service. The id is only
-/// read out of the snapshot: the process is never opened.
+/// Used by the Rocket League peer check. Audio uses [`running_audio_pid`], since selecting
+/// one matching helper process can miss the audio from its siblings.
 pub fn running_game_pid(watched: &[WatchedGame]) -> Result<Option<u32>> {
     #[cfg(windows)]
     {
-        Ok(pid_in(watched, &processes()?))
+        Ok(pid_in(watched, &processes(|name, pid, _| (name, pid))?))
     }
     #[cfg(not(windows))]
     {
         let _ = watched;
         bail!("finding a game's process needs the Windows process-list snapshot")
     }
+}
+
+/// A single matching process tree for a WASAPI input. Never walk into a launcher
+/// with a different name. The separate app and other configured games must stay
+/// outside this tree because Windows includes all of its descendants.
+pub fn running_audio_pid(allowed: &[String], excluded: &[String]) -> Result<Option<u32>> {
+    #[cfg(windows)]
+    {
+        let snapshot = processes(|name, pid, parent| (name, pid, parent))?;
+        Ok(audio_pid_in(allowed, excluded, &snapshot))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (allowed, excluded);
+        bail!("process audio requires the Windows process-list snapshot")
+    }
+}
+
+#[cfg(any(test, windows))]
+fn audio_pid_in(
+    allowed: &[String],
+    excluded: &[String],
+    snapshot: &[(String, u32, u32)],
+) -> Option<u32> {
+    let by_pid: std::collections::HashMap<_, _> = snapshot.iter().map(|row| (row.1, row)).collect();
+    if by_pid.len() != snapshot.len() {
+        return None;
+    }
+    let matches =
+        |list: &[String], name: &str| list.iter().any(|exe| image_name_matches(exe, name));
+    let mut selected = None;
+    for (name, pid, parent) in snapshot {
+        if !matches(allowed, name) {
+            continue;
+        }
+        let mut root = *pid;
+        let mut next = *parent;
+        // A PID may have been reused after a parent exited. Never follow a
+        // different image or accept a cycle, even if its names all match.
+        let mut remaining = snapshot.len();
+        while let Some((image, id, parent)) = by_pid.get(&next) {
+            if !image_name_matches(name, image) {
+                break;
+            }
+            remaining = remaining.checked_sub(1)?;
+            root = *id;
+            next = *parent;
+        }
+        if matches!(root, 0 | 4 | u32::MAX) || selected.replace(root).is_some_and(|old| old != root)
+        {
+            return None;
+        }
+    }
+    let root = selected?;
+    for (name, pid, _) in snapshot {
+        if !matches(excluded, name) {
+            continue;
+        }
+        let mut id = *pid;
+        // Reject even indirect overlap, e.g. app -> launcher -> game.
+        for _ in 0..snapshot.len() {
+            if id == root {
+                return None;
+            }
+            let Some((_, _, parent)) = by_pid.get(&id) else {
+                break;
+            };
+            if *parent == 0 {
+                break;
+            }
+            id = *parent;
+        }
+    }
+    Some(root)
 }
 
 /// Whether an observed image name is the file `configured` names. Exactly:
@@ -310,7 +384,7 @@ impl GamePresence for ProcessWatcher {
     fn poll(&mut self) -> Result<Vec<Presence>> {
         #[cfg(windows)]
         {
-            let observed: Vec<String> = processes()?.into_iter().map(|(name, _)| name).collect();
+            let observed = processes(|name, _, _| name)?;
             Ok(presences_in(&self.watched, &observed))
         }
         #[cfg(not(windows))]
@@ -326,7 +400,8 @@ impl GamePresence for ProcessWatcher {
     }
 }
 
-/// One snapshot of every process's image name and id: the only Windows code in this module.
+/// One snapshot of image names, process IDs and parent IDs. Each caller retains
+/// only the fields needed for that poll.
 ///
 /// `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)` is Task Manager's enumeration: the kernel
 /// returns a copy of the process list as `PROCESSENTRY32W` records and this copies the image
@@ -335,8 +410,8 @@ impl GamePresence for ProcessWatcher {
 /// is the snapshot's own, closed before return. Kept to four calls because this half cannot
 /// be tested on the development machine.
 #[cfg(windows)]
-fn processes() -> Result<Vec<(String, u32)>> {
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+fn processes<T>(mut select: impl FnMut(String, u32, u32) -> T) -> Result<Vec<T>> {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, HANDLE};
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
@@ -378,10 +453,13 @@ fn processes() -> Result<Vec<(String, u32)>> {
             Some(len) => String::from_utf16_lossy(&entry.szExeFile[..len]),
             None => String::from_utf16_lossy(&entry.szExeFile),
         };
-        names.push((name, entry.th32ProcessID));
-        // A failure here is the documented end of the list, how a `Process32*` walk always ends.
-        if unsafe { Process32NextW(snapshot.0, &mut entry) }.is_err() {
-            break;
+        names.push(select(name, entry.th32ProcessID, entry.th32ParentProcessID));
+        // Never mistake a partial walk for a complete list with only one audio target.
+        if let Err(error) = unsafe { Process32NextW(snapshot.0, &mut entry) } {
+            if error.code() == ERROR_NO_MORE_FILES.to_hresult() {
+                break;
+            }
+            return Err(anyhow!("reading the process-list snapshot: {error}"));
         }
     }
     Ok(names)
@@ -1231,6 +1309,73 @@ mod tests {
     }
 
     #[test]
+    fn audio_selects_the_shared_root_of_same_name_helpers_in_any_order() {
+        let target = ["Discord.exe".to_owned()];
+        let mut rows = vec![
+            ("Discord.exe".to_owned(), 70, 50),
+            ("discord.EXE".to_owned(), 51, 42),
+            ("DISCORD.exe".to_owned(), 50, 42),
+            ("Discord.exe".to_owned(), 42, 33),
+            ("launcher.exe".to_owned(), 33, 22),
+        ];
+        assert_eq!(audio_pid_in(&target, &[], &rows), Some(42));
+        rows.reverse();
+        assert_eq!(audio_pid_in(&target, &[], &rows), Some(42));
+        rows.push(("Discord.exe".to_owned(), 80, 33));
+        assert_eq!(
+            audio_pid_in(&target, &[], &rows),
+            None,
+            "two distinct roots"
+        );
+    }
+
+    #[test]
+    fn audio_rejects_reused_names_cycles_and_overlapping_tracks() {
+        let game = ["game.exe".to_owned()];
+        let app = ["app.exe".to_owned()];
+        let mut rows = vec![
+            ("game.exe".to_owned(), 42, 21),
+            ("helper.exe".to_owned(), 50, 42),
+            ("app.exe".to_owned(), 51, 50),
+        ];
+        assert_eq!(
+            audio_pid_in(&game, &app, &rows),
+            None,
+            "app is a descendant"
+        );
+        assert_eq!(audio_pid_in(&app, &game, &rows), Some(51));
+        rows[2].2 = 21;
+        assert_eq!(audio_pid_in(&game, &app, &rows), Some(42));
+        rows[0].0 = "unrelated.exe".to_owned();
+        assert_eq!(
+            audio_pid_in(&game, &app, &rows),
+            None,
+            "changed image at same PID"
+        );
+        rows[0].0 = "game.exe".to_owned();
+        rows.push(("game.exe".to_owned(), 21, 42));
+        assert_eq!(audio_pid_in(&game, &app, &rows), None, "stale parent cycle");
+        rows.push(("unrelated.exe".to_owned(), 42, 21));
+        assert_eq!(audio_pid_in(&app, &game, &rows), None, "ambiguous PID");
+    }
+
+    #[test]
+    fn manual_audio_waits_on_concurrent_games_and_a_profile_never_switches_titles() {
+        let both = ["one.exe".to_owned(), "two.exe".to_owned()];
+        let first = &both[..1];
+        let second = &both[1..];
+        let rows = [
+            ("one.exe".to_owned(), 45, 50),
+            ("two.exe".to_owned(), 51, 50),
+        ];
+        assert_eq!(audio_pid_in(&both, &[], &rows), None);
+        assert_eq!(audio_pid_in(first, second, &rows), Some(45));
+        assert_eq!(audio_pid_in(first, second, &rows[1..]), None);
+        assert_eq!(audio_pid_in(second, first, &rows), Some(51));
+        assert_eq!(audio_pid_in(&both, &[], &rows[1..]), Some(51));
+    }
+
+    #[test]
     fn the_default_watch_list_is_the_titles_the_project_names() {
         let watch = default_watch();
         let named: Vec<(&str, &str, Signal)> = watch
@@ -1870,15 +2015,35 @@ mod tests {
 
     #[test]
     fn the_composite_answers_for_every_title_it_can() {
-        let watch = default_watch();
+        // Use the test process and fictitious names so the answer is the
+        // same when a real game happens to be open. Keep the Live Client on
+        // the refused loopback fixture as well.
+        let executable = std::env::current_exe().expect("test executable");
+        let this_process = executable.file_name().unwrap().to_string_lossy();
+        let mut watch = default_watch();
+        let mut processes = watch.iter_mut().filter(|g| g.signal == Signal::Process);
+        processes.next().unwrap().exe = this_process.to_string();
+        for (i, game) in processes.enumerate() {
+            game.exe = format!("replayed_missing_{}_{i}.exe", std::process::id());
+        }
         let mut composite = CompositePresence::new(watch.clone()).expect("a validated list");
+        let endpoint =
+            Endpoint::loopback("127.0.0.1:1".parse().unwrap(), "/liveclientdata/gamestats")
+                .unwrap();
+        composite.live = Some(LiveClientPresence::for_endpoint(&watch, endpoint).unwrap());
         let presences = composite.poll().expect("a poll answers");
         assert_eq!(
             presences.len(),
             if cfg!(windows) { watch.len() } else { 1 },
             "every title on Windows; only the Live Client's answer where the enumeration is absent"
         );
-        assert!(presences.iter().all(|presence| !presence.running));
+        for presence in presences {
+            assert_eq!(
+                presence.running,
+                presence.game.exe == this_process,
+                "{presence:?}"
+            );
+        }
     }
 
     // ---- configuration ----------------------------------------------------------------

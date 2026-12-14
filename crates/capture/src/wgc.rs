@@ -69,7 +69,8 @@ use crate::watch::{
     StallWatch, DEVICE_RETRIES, DEVICE_RETRY_INTERVAL,
 };
 use crate::{
-    clock_base, take_or_wait, CaptureBackend, CaptureLost, Frame, FrameSignal, PixelFormat,
+    clock_base, take_or_wait, CaptureBackend, CaptureLost, Frame, FrameSignal, GpuTexture,
+    PixelFormat,
 };
 use anyhow::{bail, Context, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -138,6 +139,8 @@ pub struct WgcCapture {
     /// Whether the caller asked for textures rather than pixels. Held here too so the answer survives
     /// `stop`/`start` and can be given before `start`, when an encoder decides whether it can take one.
     want_textures: bool,
+    /// Valid frames closed because the encoder still had every handover slot.
+    handover_drops: u64,
     /// Time spent inside `poll_frame` (the copy), accumulated. See [`replayed_capture::FrameTimings`].
     copying: Duration,
     /// Time blocked waiting for the frame pool to say a frame arrived, accumulated.
@@ -180,44 +183,219 @@ struct Recovery {
     reason: String,
 }
 
+/// Quick Sync can require three inputs before returning its first output.
+const BASE_SLOTS: usize = 3;
+/// One retained input plus a quarter second of 60 fps. Short GPU stalls have
+/// taken over 200 ms across consecutive input-credit waits. Growth is lazy.
+pub const HANDOVER_SLOTS: usize = 16;
+
+fn slot_limit(width: u32, height: u32, headroom: u64) -> usize {
+    // Limit optional BGRA storage both absolutely and as a fraction of the
+    // process's remaining local budget. At 4K one frame is 31.6 MiB.
+    let budget = (headroom / 16).min(416 * 1024 * 1024);
+    let bytes = (u64::from(width) * u64::from(height)).saturating_mul(4);
+    let extra = budget.checked_div(bytes).unwrap_or(0) as usize;
+    HANDOVER_SLOTS.min(BASE_SLOTS + extra)
+}
+
+/// Use the capture adapter's own memory budget. A driver without budget data
+/// gets the original three slots and never allocates optional textures.
+pub fn handover_capacity(device: &ID3D11Device, width: u32, height: u32) -> usize {
+    use windows::Win32::Graphics::Dxgi::{
+        IDXGIAdapter3, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
+    };
+    let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    // SAFETY: this is our D3D device, node zero of its adapter, and a valid
+    // output structure. The query makes no memory reservation.
+    let result = unsafe {
+        device
+            .cast::<IDXGIDevice>()
+            .and_then(|d| d.GetAdapter())
+            .and_then(|a| a.cast::<IDXGIAdapter3>())
+            .and_then(|adapter| {
+                adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+            })
+    };
+    if let Err(error) = result {
+        tracing::debug!(%error, "capture texture budget unavailable");
+        return BASE_SLOTS;
+    }
+    slot_limit(width, height, info.Budget.saturating_sub(info.CurrentUsage))
+}
+
 /// The ring of textures a session hands to an encoder that asked for them.
 ///
 /// Sized on first use and recreated if the geometry changes, as for the staging texture: the
 /// capture item's size can change with the display mode.
 #[derive(Default)]
 struct Handover {
-    ring: Vec<ID3D11Texture2D>,
+    ring: Vec<GpuTexture>,
+    limit: usize,
+    grew_at: Option<Instant>,
     next: usize,
     size: (u32, u32),
     format: DXGI_FORMAT,
+    full_since: Option<Instant>,
 }
 
 impl Handover {
-    /// Textures in the ring: a hardware encoder's one or two frames in flight plus the one being copied into.
-    const DEPTH: usize = 3;
+    /// Surface a stuck transform after the same six seconds as three encoder timeouts.
+    /// Capture never waits for a slot. Each failed checkout closes and counts one frame.
+    const STUCK: Duration = Duration::from_secs(6);
+    const KEEP_SPARES: Duration = Duration::from_secs(10);
 
-    /// The next texture in the ring, building it if there is none or the geometry changed.
+    /// Reserve a slot only after all readers, including the MFT's buffer, have released it.
     fn texture(
         &mut self,
         device: &ID3D11Device,
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
-    ) -> Result<ID3D11Texture2D> {
+    ) -> Result<Option<GpuTexture>> {
         if self.ring.is_empty() || self.size != (width, height) || self.format != format {
-            let mut ring = Vec::with_capacity(Self::DEPTH);
-            for _ in 0..Self::DEPTH {
-                ring.push(create_handover_texture(device, width, height, format)?);
+            let mut ring = Vec::with_capacity(HANDOVER_SLOTS);
+            for _ in 0..BASE_SLOTS {
+                ring.push(GpuTexture::new(create_handover_texture(
+                    device, width, height, format,
+                )?));
             }
             self.ring = ring;
+            self.limit = handover_capacity(device, width, height);
+            self.grew_at = None;
             self.next = 0;
             self.size = (width, height);
             self.format = format;
         }
-        let picked = self.next % self.ring.len();
-        self.next = picked + 1;
-        Ok(self.ring[picked].clone())
+        // Do not retain startup or transient burst memory for an entire game.
+        if self
+            .grew_at
+            .is_some_and(|at| at.elapsed() >= Self::KEEP_SPARES)
+            && self.ring[BASE_SLOTS..]
+                .iter_mut()
+                .all(GpuTexture::is_exclusive)
+        {
+            self.ring.truncate(BASE_SLOTS);
+            self.next %= BASE_SLOTS;
+            self.grew_at = None;
+            self.limit = handover_capacity(device, width, height);
+        }
+        for _ in 0..self.ring.len() {
+            let picked = self.next;
+            self.next = (picked + 1) % self.ring.len();
+            if self.ring[picked].is_exclusive() {
+                self.full_since = None;
+                return Ok(Some(self.ring[picked].clone()));
+            }
+        }
+        if self.ring.len() < self.limit {
+            match create_handover_texture(device, width, height, format) {
+                Ok(texture) => {
+                    let slot = GpuTexture::new(texture);
+                    self.ring.push(slot.clone());
+                    self.grew_at = Some(Instant::now());
+                    self.full_since = None;
+                    return Ok(Some(slot));
+                }
+                Err(error)
+                    if error
+                        .downcast_ref::<windows::core::Error>()
+                        .is_some_and(|e| e.code() == windows::Win32::Foundation::E_OUTOFMEMORY) =>
+                {
+                    // Keep the existing slots and count this miss. Repeated allocation
+                    // attempts on every incoming frame would compound memory pressure.
+                    self.limit = self.ring.len();
+                    tracing::warn!(
+                        slots = self.limit,
+                        "no GPU memory for another capture texture"
+                    );
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if self.full_since.get_or_insert_with(Instant::now).elapsed() >= Self::STUCK {
+            bail!("the hardware encoder has held every capture texture for {:?} without releasing one", Self::STUCK);
+        }
+        Ok(None)
     }
+}
+
+/// A busy ring still means a real frame arrived. End the poll and account for it immediately.
+enum PolledFrame {
+    Ready(Frame),
+    Skipped,
+}
+
+#[test]
+fn burst_slots_are_bounded_by_count_and_extra_pixel_storage() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    assert_eq!(slot_limit(1280, 720, 2 * GIB), HANDOVER_SLOTS);
+    assert_eq!(slot_limit(3840, 2160, 8 * GIB), HANDOVER_SLOTS);
+    assert_eq!(slot_limit(3840, 2160, 2 * GIB), BASE_SLOTS + 4);
+    assert_eq!(slot_limit(3840, 2160, 100_000), BASE_SLOTS);
+    assert_eq!(slot_limit(7680, 4320, u64::MAX), BASE_SLOTS + 3);
+    assert_eq!(slot_limit(u32::MAX, u32::MAX, u64::MAX), BASE_SLOTS);
+}
+
+/// Synthetic D3D surfaces only. This never opens WGC or reads a desktop or window.
+#[test]
+fn a_full_handover_ring_waits_for_the_last_queue_and_buffer_references() {
+    let Ok((device, context)) = create_device() else {
+        eprintln!("no hardware D3D11 device for the handover ring");
+        return;
+    };
+    let threading = context
+        .cast::<ID3D11Multithread>()
+        .expect("a shareable context");
+    // SAFETY: this is the context returned by create_device.
+    assert!(unsafe { threading.GetMultithreadProtected() }.as_bool());
+    let mut ring = Handover::default();
+    let reserve = |ring: &mut Handover| ring.texture(&device, 64, 64, DXGI_FORMAT_B8G8R8A8_UNORM);
+    let first = reserve(&mut ring)
+        .expect("allocate ring")
+        .expect("first slot");
+    let queued = first.clone();
+    let second = reserve(&mut ring).expect("reserve").expect("second slot");
+    let media_owner = second.owner();
+    let second_id = second.as_raw().as_raw();
+    let third = reserve(&mut ring).expect("reserve").expect("third slot");
+    assert_ne!(first, second);
+    assert_ne!(second, third);
+    assert_eq!(ring.ring.len(), BASE_SLOTS);
+    // Simulate enough headroom independently of the test GPU’s current budget.
+    ring.limit = HANDOVER_SLOTS;
+    let burst: Vec<_> = (BASE_SLOTS..HANDOVER_SLOTS)
+        .map(|_| reserve(&mut ring).expect("extend").expect("burst slot"))
+        .collect();
+    drop(first);
+    drop(second);
+    for _ in 0..10 {
+        assert!(reserve(&mut ring).expect("a busy ring").is_none());
+    }
+    assert_eq!(ring.ring.len(), HANDOVER_SLOTS);
+    ring.full_since = Some(Instant::now() - Handover::STUCK);
+    assert!(
+        reserve(&mut ring).is_err(),
+        "a permanently full ring must surface a fault"
+    );
+
+    drop(media_owner);
+    let released = reserve(&mut ring)
+        .expect("resume")
+        .expect("the released slot");
+    assert_eq!(released.as_raw().as_raw(), second_id);
+    assert!(ring.full_since.is_none());
+    assert!(reserve(&mut ring).expect("full again").is_none());
+    drop(queued);
+    ring.grew_at = Some(Instant::now() - Handover::KEEP_SPARES);
+    assert!(reserve(&mut ring).expect("queue release").is_some());
+    assert_eq!(
+        ring.ring.len(),
+        HANDOVER_SLOTS,
+        "a burst texture is still held"
+    );
+    drop(burst);
+    assert!(reserve(&mut ring).expect("after burst").is_some());
+    assert_eq!(ring.ring.len(), BASE_SLOTS, "spares must return to the GPU");
 }
 
 /// One texture for the handover ring.
@@ -337,6 +515,7 @@ impl WgcCapture {
             size: (0, 0),
             session: None,
             want_textures: false,
+            handover_drops: 0,
             copying: Duration::ZERO,
             waiting: Duration::ZERO,
             signal: Arc::new(FrameSignal::new()),
@@ -602,7 +781,18 @@ impl CaptureBackend for WgcCapture {
             None => self.stall.idle(now),
         };
         self.note_liveness(liveness);
-        Ok(frame)
+        match frame {
+            Some(PolledFrame::Ready(frame)) => Ok(Some(frame)),
+            Some(PolledFrame::Skipped) => {
+                self.handover_drops = self.handover_drops.saturating_add(1);
+                Ok(None)
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn take_handover_drops(&mut self) -> u64 {
+        std::mem::take(&mut self.handover_drops)
     }
 
     fn stop(&mut self) -> Result<()> {
@@ -780,7 +970,7 @@ impl Session {
     }
 
     /// One poll of the frame pool. `Ok(None)` means nothing is available yet.
-    fn poll_frame(&mut self) -> Result<Option<Frame>> {
+    fn poll_frame(&mut self) -> Result<Option<PolledFrame>> {
         let frame = match self.pool.TryGetNextFrame() {
             Ok(frame) => frame,
             // `TryGetNextFrame` reports "no frames ready" as S_OK with a null frame, which this binding
@@ -939,8 +1129,8 @@ impl Session {
         self.closed.load(Ordering::Acquire)
     }
 
-    /// Stage-copy the frame's D3D11 texture into CPU-visible memory as BGRA8.
-    fn copy_out(&mut self, frame: &Direct3D11CaptureFrame, pts: Duration) -> Result<Frame> {
+    /// Hand over a GPU texture or stage-copy the frame into CPU-visible memory as BGRA8.
+    fn copy_out(&mut self, frame: &Direct3D11CaptureFrame, pts: Duration) -> Result<PolledFrame> {
         let surface: IDirect3DSurface =
             frame.Surface().context("Direct3D11CaptureFrame::Surface")?;
         let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
@@ -964,15 +1154,17 @@ impl Session {
         // Handed over rather than read back when textures were asked for: no staging texture, `Map` or
         // row copy; the pixels stay in VRAM and only a COM reference crosses.
         if self.handover.is_some() {
-            let owned = self.handover_texture(&texture)?;
-            return Ok(Frame {
+            let Some(owned) = self.handover_texture(&texture)? else {
+                return Ok(PolledFrame::Skipped);
+            };
+            return Ok(PolledFrame::Ready(Frame {
                 data: Vec::new(),
                 pts,
                 width,
                 height,
                 format: PixelFormat::Bgra8,
-                texture: Some(crate::GpuTexture::new(owned)),
-            });
+                texture: Some(owned),
+            }));
         }
 
         let row_bytes = width as usize * 4;
@@ -1021,14 +1213,14 @@ impl Session {
             self.context.Unmap(dst, 0);
         }
 
-        Ok(Frame {
+        Ok(PolledFrame::Ready(Frame {
             data,
             pts,
             width,
             height,
             format: PixelFormat::Bgra8,
             texture: None,
-        })
+        }))
     }
 
     /// Ask this session to hand out textures rather than pixels.
@@ -1047,20 +1239,23 @@ impl Session {
     ///
     /// `CopyResource` moves the 33 MB on the GPU in microseconds, where the staging copy and row-by-row
     /// `Map` it replaces moved the same bytes through system memory per frame.
-    fn handover_texture(&mut self, source: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
+    fn handover_texture(&mut self, source: &ID3D11Texture2D) -> Result<Option<GpuTexture>> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: `desc` is a valid out-parameter for `source`.
         unsafe { source.GetDesc(&mut desc) };
-        let ring = self
+        let Some(slot) = self
             .handover
             .get_or_insert_with(Handover::default)
-            .texture(&self.device, desc.Width, desc.Height, desc.Format)?;
-        let dst: &ID3D11Resource = &ring;
+            .texture(&self.device, desc.Width, desc.Height, desc.Format)?
+        else {
+            return Ok(None);
+        };
+        let dst: &ID3D11Resource = slot.as_raw();
         // SAFETY: both textures are on this session's device and match in size, format, mip level, array
         // size and sample count, which makes a whole-resource copy valid. It is issued on the immediate
         // context, the same one the encoder's manager was given, so it is ordered ahead of the encoder reading it.
         unsafe { self.context.CopyResource(dst, source) };
-        Ok(ring)
+        Ok(Some(slot))
     }
 
     fn staging_texture(
@@ -1258,30 +1453,26 @@ fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     let device = device.context("D3D11CreateDevice returned no device")?;
     let context = context.context("D3D11CreateDevice returned no immediate context")?;
 
-    // Thread-safe use of this device, which several things share: WGC drives its own internals
-    // against it, this process issues frame copies on its pump thread, and an asynchronous hardware
-    // encoder MFT reads frames on threads of its own. Without this call D3D11 leaves concurrent use
-    // from several threads to the caller; with it the runtime serialises and the arrangement is
-    // defined. The lock costs nothing beside a 33 MB copy, and the alternative is torn frames on one
-    // machine and never on another.
-    // SAFETY: `device` is a live D3D11 device and `ID3D11Multithread` is the interface D3D11 exposes
-    // for exactly this setting. A device that does not implement it is not worth failing capture
-    // over, so the cast's error is reported and stepped over.
-    match device.cast::<ID3D11Multithread>() {
-        Ok(multithread) => {
-            // The return value is the previous setting, which this device never set: informational, dropped.
-            // SAFETY: `multithread` belongs to this device.
-            unsafe {
-                let _ = multithread.SetMultithreadProtected(true);
+    protect_immediate_context(&context)?;
+    Ok((device, context))
+}
+
+/// WGC, the pump and asynchronous hardware encoders can all access this context.
+/// Require serialization before giving it to WinRT or to the encoder's device manager.
+pub fn protect_immediate_context(context: &ID3D11DeviceContext) -> Result<()> {
+    let threading = context
+        .cast::<ID3D11Multithread>()
+        .context("the D3D11 context cannot be shared with the hardware encoder")?;
+    // SAFETY: the previous setting returned from Set is not the result of the change.
+    unsafe {
+        if !threading.GetMultithreadProtected().as_bool() {
+            let _ = threading.SetMultithreadProtected(true);
+            if !threading.GetMultithreadProtected().as_bool() {
+                bail!("the D3D11 context refused multithread protection");
             }
         }
-        Err(err) => tracing::warn!(
-            "this D3D11 device does not expose ID3D11Multithread ({err}), so concurrent use \
-             of it is not protected"
-        ),
     }
-
-    Ok((device, context))
+    Ok(())
 }
 
 /// Wrap the D3D11 device for WinRT, which is what the frame pool takes.

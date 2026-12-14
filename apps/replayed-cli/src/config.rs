@@ -252,6 +252,16 @@ gsi_port = 45671
             replayed_recorder::RecordingMode::ReplayBuffer
         );
         assert!(!cfg.mic.enabled, "no [mic] means no microphone");
+        assert!(!cfg.mic.force_mono);
+        let mono = format!("{text}\n[mic]\nforce_mono = true\n");
+        let saved = Config::from_toml(&mono).unwrap().mic;
+        assert!(saved.force_mono && !saved.enabled);
+        let opted_in = Config::from_toml(&format!("{mono}enabled = true\ndevice = 'chosen'\n"))
+            .unwrap()
+            .mic;
+        assert!(opted_in.force_mono && opted_in.enabled);
+        assert_eq!(opted_in.device, "chosen");
+        assert!(Config::from_toml(&format!("{text}\n[mic]\nforce_mono = 1\n")).is_err());
         assert!(
             !cfg.games.auto_record,
             "no [games] means nothing is watched"

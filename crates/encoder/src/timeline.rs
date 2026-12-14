@@ -72,18 +72,24 @@ pub fn wait_until(due: Instant) {
             }
             return;
         }
-        // Short enough that its own overshoot is small: the wait is repeated until the slot is
-        // close enough to be waited for exactly.
+        #[cfg(windows)]
+        {
+            if replayed_capture::platform::wait_for_frame_slot(remaining) {
+                continue;
+            }
+            // Timer creation or wait failed. Recheck the deadline before an ordinary sleep.
+            std::thread::sleep(
+                due.saturating_duration_since(Instant::now())
+                    .min(SLEEP_STEP),
+            );
+        }
+        #[cfg(not(windows))]
         std::thread::sleep(remaining.min(SLEEP_STEP));
     }
 }
 
-/// How far behind the capture the writer may run before the schedule starts catching up.
-///
-/// A hardware encoder's burst puts the writer a few frame intervals behind for a moment, and that
-/// is what the schedule exists to smooth, so a lag up to this is left alone. A lag beyond it can
-/// only be a stall (ffmpeg not reading for a moment), and it does not go away by itself: see
-/// [`FrameSchedule`].
+/// Absolute ceiling for smoothing a burst. A longer capture gap is a discontinuity.
+/// The pacing budget may be substantially shorter at high frame rates.
 pub const MAX_LAG: Duration = Duration::from_millis(100);
 
 /// When each frame may be written to the child.
@@ -104,10 +110,9 @@ pub const MAX_LAG: Duration = Duration::from_millis(100);
 /// reading for a moment, which it does at the first segment boundary on Windows) it stays behind
 /// by the same amount for ever: the frames wait in the queue in front of the writer, the queue is
 /// bounded and drops when it is full, and a half-second stall became a third of the frames
-/// dropped for as long as the recording ran. The lag is measured as how much later the writer
-/// took a frame, relative to its capture time, than it ever took one before; while it is more
-/// than [`MAX_LAG`] the frames are written at half their capture spacing, which is faster than
-/// they arrive and so empties the queue. Burst smoothing is untouched below that.
+/// dropped for as long as the recording ran. Measure lag at the proposed write slot. At 60 fps a
+/// 90 ms blocked write leaves over four frames queued, even though its delay is below
+/// [`MAX_LAG`]. Drain at half spacing until two frames of headroom remain.
 #[derive(Debug, Default)]
 pub struct FrameSchedule {
     /// The capture time of the last frame written.
@@ -119,9 +124,30 @@ pub struct FrameSchedule {
     /// The smallest `(now - origin) - captured_at` seen, in nanoseconds: the pipeline's best
     /// latency, which a frame that was not delayed shows.
     best_offset: Option<i128>,
+    /// Two slots of the four-frame writer queue. With no configured rate,
+    /// estimate this from the observed gap.
+    drain_after: Option<Duration>,
 }
 
 impl FrameSchedule {
+    /// The requested rate sets queue headroom only. Capture timestamps still set the pace.
+    pub fn for_fps(fps: u32) -> Self {
+        Self {
+            drain_after: Duration::from_secs(2).checked_div(fps),
+            ..Self::default()
+        }
+    }
+
+    /// Wait against the same instant used to compute the deadline. A preemption
+    /// between calculating the wait and applying it must not extend the slot.
+    pub fn pace(&mut self, captured_at: Duration, writer_was_full: bool) {
+        let now = Instant::now();
+        let wait = self.wait_for_queue(captured_at, now, writer_was_full);
+        if !wait.is_zero() {
+            wait_until(now + wait);
+        }
+    }
+
     /// How long the writer must wait before the frame captured at `captured_at` may be written.
     ///
     /// `now` is the moment the frame arrived. The answer is never negative: a frame that is
@@ -141,13 +167,21 @@ impl FrameSchedule {
     /// measured from: an absolute schedule would have to know the pipeline's latency before the
     /// pipeline has run.
     pub fn wait_for(&mut self, captured_at: Duration, now: Instant) -> Duration {
+        self.wait_for_queue(captured_at, now, false)
+    }
+
+    fn wait_for_queue(
+        &mut self,
+        captured_at: Duration,
+        now: Instant,
+        writer_was_full: bool,
+    ) -> Duration {
         // How much later than its best case this frame was taken, which is the lag.
         let origin = *self.origin.get_or_insert(now);
         let offset = now.saturating_duration_since(origin).as_nanos() as i128
             - captured_at.as_nanos() as i128;
         let best = self.best_offset.map_or(offset, |best| best.min(offset));
         self.best_offset = Some(best);
-        let draining = offset - best > MAX_LAG.as_nanos() as i128;
 
         let due = match (self.last_capture, self.last_written) {
             (Some(previous_capture), Some(previous_written)) => {
@@ -160,14 +194,19 @@ impl FrameSchedule {
                     // recording. The frame is current, so it is written now.
                     now
                 } else {
-                    // Faster than the frames arrive while there is a lag to be rid of.
-                    let gap = if draining { gap / 2 } else { gap };
-                    previous_written
-                        // `checked_add`: a capture time far in the future would overflow an
-                        // `Instant`, and a frame that cannot be placed is written now rather
-                        // than never.
-                        .checked_add(gap)
-                        .unwrap_or(now)
+                    let due = previous_written.checked_add(gap).unwrap_or(now);
+                    // Dequeue time alone misses the frame the writer is currently holding.
+                    // Preserve isolated slow frames and use the actual gap when smoothing.
+                    let lag = offset - best + due.saturating_duration_since(now).as_nanos() as i128;
+                    let budget = self.drain_after.unwrap_or(gap * 2).min(MAX_LAG).max(gap);
+                    // If the queue filled during startup, even the best observed latency
+                    // includes a backlog. One half-step per blocked packet restores space
+                    // without collapsing a burst of packets onto a single timestamp.
+                    if writer_was_full || lag > budget.as_nanos() as i128 {
+                        previous_written.checked_add(gap / 2).unwrap_or(now)
+                    } else {
+                        due
+                    }
                 }
             }
             _ => now,
@@ -637,6 +676,61 @@ mod tests {
             "the lag was still {later:?} two seconds after the stall: the queue stays full and \
              drops frames until the stream ends"
         );
+    }
+
+    #[test]
+    fn a_writer_that_started_four_frames_behind_recovers_before_its_first_idle_period() {
+        let base = Instant::now();
+        let step = Duration::from_micros(16_667);
+        let mut schedule = FrameSchedule::for_fps(60);
+        let mut writer_free = base + step * 4;
+        for frame in 0..12 {
+            let at = step * frame;
+            let now = writer_free.max(base + at);
+            // Four packets had to wait for room during the initial encoder handshake.
+            let wait = schedule.wait_for_queue(at, now, (1..=4).contains(&frame));
+            let due = now + wait;
+            if frame > 0 {
+                assert!(wait >= step / 2, "timestamps collapsed on packet {frame}");
+            }
+            if frame >= 5 {
+                assert_eq!(wait, step, "the original cadence must return");
+                assert!(
+                    due <= base + at + step * 2,
+                    "backlog remained on packet {frame}"
+                );
+            }
+            writer_free = due;
+        }
+    }
+
+    /// A 90 ms blocked write is shorter than MAX_LAG, but at 60 fps it leaves
+    /// more than four frames waiting. A stable delay this large fills the writer
+    /// queue permanently. Measure when each frame is due, not when it was dequeued.
+    #[test]
+    fn a_short_write_stall_recovers_headroom_in_the_60fps_queue() {
+        let base = Instant::now();
+        let mut schedule = FrameSchedule::for_fps(60);
+        let interval = Duration::from_micros(16_667);
+        let mut writer_free = base;
+        for frame in 0..150u32 {
+            let captured = interval * frame;
+            let arrival = base + captured + Duration::from_millis(5);
+            let now = writer_free.max(arrival);
+            let due = now + schedule.wait_for(captured, now);
+            let lag = due.duration_since(arrival);
+            if frame == 31 {
+                assert!(lag > interval * 4, "the stall needs to fill the queue");
+            }
+            if frame >= 40 {
+                assert!(lag <= interval * 2, "frame {frame} still trails by {lag:?}");
+                assert_eq!(due.duration_since(writer_free), interval);
+            }
+            writer_free = due;
+            if frame == 30 {
+                writer_free += Duration::from_millis(90);
+            }
+        }
     }
 
     /// With no stall the schedule never speeds up: the drain is only for a lag.

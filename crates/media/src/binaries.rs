@@ -142,8 +142,10 @@ fn dedupe(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
 ///
 /// Every subprocess in this workspace goes through here. The flag is a no-op off Windows.
 pub fn sidecar_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
-    #[allow(unused_mut)]
     let mut command = std::process::Command::new(program);
+    // Even quiet FFmpeg and ffprobe calls write arguments and local paths to
+    // an unsolicited report file if this is inherited from the launcher.
+    command.env_remove("FFREPORT");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -287,11 +289,9 @@ const STDERR_TAIL_BYTES: usize = 64 * 1024;
 /// become the hang the deadline exists to prevent.
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
-/// Read `pipe` to its end on its own thread, delivering the bytes on the returned channel.
-///
-/// `keep_tail` bounds memory for a chatty stream: only the last that many bytes are kept, but the
-/// pipe is still read to its end, since a pipe that is not read is what stalls the child.
-fn drain<R: Read + Send + 'static>(mut pipe: R, keep_tail: Option<usize>) -> Receiver<Vec<u8>> {
+/// Drain diagnostics throughout the recording, retaining only the final 64 KiB.
+pub fn stderr_reader(mut pipe: std::process::ChildStderr) -> Receiver<Vec<u8>> {
+    let cap = STDERR_TAIL_BYTES;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut out = Vec::new();
@@ -302,7 +302,7 @@ fn drain<R: Read + Send + 'static>(mut pipe: R, keep_tail: Option<usize>) -> Rec
                 Ok(n) => {
                     out.extend_from_slice(&chunk[..n]);
                     // Trimmed at twice the cap, so the copy is amortised rather than per read.
-                    if let Some(cap) = keep_tail.filter(|&cap| out.len() > cap * 2) {
+                    if out.len() > cap * 2 {
                         out.drain(..out.len() - cap);
                     }
                 }
@@ -310,17 +310,12 @@ fn drain<R: Read + Send + 'static>(mut pipe: R, keep_tail: Option<usize>) -> Rec
                 Err(_) => break,
             }
         }
-        if let Some(cap) = keep_tail.filter(|&cap| out.len() > cap) {
+        if out.len() > cap {
             out.drain(..out.len() - cap);
         }
         let _ = tx.send(out);
     });
     rx
-}
-
-/// Keep the final 64 KiB of diagnostics, even for a long-running recording.
-pub fn stderr_reader(stderr: std::process::ChildStderr) -> Receiver<Vec<u8>> {
-    drain(stderr, Some(STDERR_TAIL_BYTES))
 }
 
 /// Wait for `child` under `timeout` while draining its stdout and stderr, then collect them.
@@ -332,15 +327,19 @@ pub fn stderr_reader(stderr: std::process::ChildStderr) -> Receiver<Vec<u8>> {
 /// full deadline that then reported only "timed out" with the real reason discarded. On a timeout
 /// the stderr tail read so far is put in the error for the same reason.
 fn finish(mut child: Child, timeout: Duration) -> Result<Output> {
-    let stdout = child.stdout.take().map(|pipe| drain(pipe, None));
+    // Stdout carries JSON, packets or decoded samples. A partial read must
+    // never look like a complete probe, even when the child exited cleanly.
+    let mut pipe = child.stdout.take().context("missing ffmpeg stdout pipe")?;
+    let (tx, stdout) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = tx.send(pipe.read_to_end(&mut bytes).map(|_| bytes));
+    });
     let stderr = child.stderr.take().map(stderr_reader);
     let waited = wait_with_deadline(&mut child, timeout);
-    let collect = |rx: Option<Receiver<Vec<u8>>>| {
-        rx.and_then(|rx| rx.recv_timeout(DRAIN_GRACE).ok())
-            .unwrap_or_default()
-    };
-    let stdout = collect(stdout);
-    let stderr = collect(stderr);
+    let stderr = stderr
+        .and_then(|rx| rx.recv_timeout(DRAIN_GRACE).ok())
+        .unwrap_or_default();
     if let Err(e) = waited {
         let tail = String::from_utf8_lossy(&stderr);
         let tail = tail.trim();
@@ -350,6 +349,10 @@ fn finish(mut child: Child, timeout: Duration) -> Result<Output> {
         bail!("{e}; it had written: {tail}");
     }
     let status = child.wait().context("collecting ffmpeg output")?;
+    let stdout = stdout
+        .recv_timeout(DRAIN_GRACE)
+        .context("waiting for complete ffmpeg stdout")?
+        .context("reading ffmpeg stdout")?;
     Ok(Output {
         status,
         stdout,
@@ -401,10 +404,23 @@ pub fn run_with_stdin(mut cmd: Command, input: Vec<u8>, timeout: Duration) -> Re
 /// feeds frames in a loop for a bounded window, owns its own writing, and needs a deadline that
 /// really ends and a child that is killed and reaped rather than leaked.
 pub fn wait_with_deadline(child: &mut Child, timeout: Duration) -> Result<()> {
+    wait_cancellable(child, timeout, || false)
+}
+
+pub(crate) fn wait_cancellable(
+    child: &mut Child,
+    timeout: Duration,
+    cancelled: impl Fn() -> bool,
+) -> Result<()> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
         match child.try_wait().context("polling ffmpeg child")? {
             Some(_) => return Ok(()),
+            None if cancelled() => {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("Import cancelled.");
+            }
             None if std::time::Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -420,6 +436,15 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use tempfile::TempDir;
+
+    #[test]
+    fn sidecars_never_inherit_ffmpeg_report_logging() {
+        for program in ["ffmpeg", "ffprobe"] {
+            assert!(sidecar_command(program)
+                .get_envs()
+                .any(|(key, value)| key == OsStr::new("FFREPORT") && value.is_none()));
+        }
+    }
 
     #[test]
     fn explicit_path_wins() {
@@ -805,6 +830,17 @@ mod tests {
             .expect("the child finishes");
         assert!(out.status.success());
         assert_eq!(out.stderr.len(), STDERR_TAIL_BYTES);
+    }
+
+    // An inherited stdout stays open after a successful child exit. Returning
+    // an empty response here would turn a transport failure into bad metadata.
+    #[cfg(unix)]
+    #[test]
+    fn unfinished_stdout_is_never_returned_as_a_successful_empty_probe() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf partial; sleep 4 2>/dev/null &"]);
+        let error = run_with_timeout(cmd, Duration::from_secs(8)).expect_err("incomplete stdout");
+        assert!(format!("{error:#}").contains("stdout"), "{error:#}");
     }
 
     /// A timeout names what the child had said, instead of discarding it.

@@ -39,10 +39,21 @@ export interface ClipDto {
   trashed_at_ms?: number | null;
 }
 
+export type MontageAspect = 'landscape' | 'portrait' | 'square';
+
+export interface SequenceFraming {
+  aspect: MontageAspect;
+  /** One centered crop switch per cut in timeline order. */
+  fill: boolean[];
+}
+
 export interface SequenceCut {
   id: number;
+  created_at_ms: number;
   start_ms: number;
   end_ms: number;
+  /** Cut percent × project percent, where 10,000 is unchanged. */
+  gain_bps: number;
 }
 
 /** The storage panel's data. */
@@ -77,6 +88,24 @@ export interface ExportAudioMix {
   game: number;
   mic: number;
   application?: number;
+}
+
+/** The library id and creation time identify a single active video, even across a refresh. */
+export interface PictureInPicture {
+  clip_id: number;
+  created_at_ms: number;
+  corner: 'top_left' | 'top_right' | 'bottom_left' | 'bottom_right';
+  width: number;
+}
+
+export interface ExportVideoEdits {
+  zoom: number;
+  pan_x: number;
+  pan_y: number;
+  speed: number;
+  look: 'natural' | 'mono' | 'vivid';
+  fade_ms: number;
+  overlay: PictureInPicture | null;
 }
 
 /**
@@ -241,6 +270,8 @@ export interface DeleteSessionOutcome {
 export interface RecordingStatus {
   /** False also means "never started": there is one status shape, not two. */
   running: boolean;
+  /** The live row's ID and start time. Missing outside the main window or before a first poll. */
+  active_session?: [number, number] | null;
   /** Video frames submitted to the encoder this session. */
   frames: number;
   /** Completed segments in the scratch ring. */
@@ -253,12 +284,14 @@ export interface RecordingStatus {
   bytes: number;
   /** Media time on disk, in ms: how much footage a clip can be cut from. */
   span_ms: number;
-  /** Encoder frames dropped because its queue was full. */
+  /** Frames lost at GPU handover or in a full encoder queue. */
   dropped: number;
   /** The same for audio blocks. */
   dropped_audio: number;
   dropped_app_audio: number;
   app_audio: boolean;
+  game_audio_silent: boolean;
+  app_audio_silent: boolean;
   /** Frames the capture source offered that were skipped without being read back. */
   skipped: number;
   /** Achieved frame rate over the last second; 0 until one has been measured. */
@@ -278,6 +311,8 @@ export interface RecordingStatus {
    * as well as any clock divergence. Steady on a healthy machine, not a rate to watch.
    */
   drift_ms: number;
+  /** Latest markers from this recording, newest first. No game payloads. */
+  recent_events?: { kind: string; offset_ms: number }[];
   /** Clips written this session. */
   clips: number;
   /** Clips waiting for post-roll or being written to disk. */
@@ -324,6 +359,19 @@ export interface AudioDevices {
   outputs: AudioDevice[];
 }
 
+/** A portable copy contains no local paths, input devices or automatic recording switches. */
+export interface PortableSetup {
+  version: 1;
+  watch_games: WatchGame[];
+  fps: number;
+  output_size: string;
+  quality: 'low' | 'balanced' | 'high' | null;
+  clip_hotkey: string;
+  toggle_recording_hotkey: string;
+  bookmark_hotkey: string;
+  screenshot_hotkey: string;
+}
+
 export interface HighlightRule {
   kind: string;
   pre_seconds: number;
@@ -365,20 +413,32 @@ export interface SettingsDto {
   output_size: string;
   /** `[mic] enabled`. */
   mic_enabled: boolean;
+  /** Fold a stereo microphone into identical left and right channels. */
+  mic_force_mono: boolean;
   /** `[mic] device` — a capture endpoint id; empty is the Windows default microphone. */
   mic_device: string;
   /** `[capture] output_device` — an output endpoint id; empty is the Windows default output. */
   output_device: string;
+  game_audio: 'app' | 'system';
+  audio_enabled: boolean;
   application_audio: string;
+  warcraft_logs_enabled: boolean;
   /** `[recorder] save_session` — also keep the whole recording as a session file. */
   save_session: boolean;
   /** `[games] auto_record`. */
   auto_record: boolean;
+  watch_on_launch: boolean;
+  clip_notifications: boolean;
+  event_notifications: boolean;
   /**
    * `[hotkeys] clip`: the chord the shell installs at the next start. The chord *in force now* is
    * `AppStatus.hotkey.chord` — a saved change cannot take effect until the process restarts.
    */
   clip_hotkey: string;
+  /** Optional global hotkeys. An empty field means the action has no shortcut. */
+  toggle_recording_hotkey: string;
+  bookmark_hotkey: string;
+  screenshot_hotkey: string;
   /**
    * `[app] start_with_system`: what the file asks for. Whether Windows really has an entry is
    * the registry's answer, reported after an apply (`UpdateSettingsOutcome.autostart`).
@@ -408,15 +468,25 @@ export interface SettingsUpdate {
   fps?: number;
   output_size?: string;
   mic_enabled?: boolean;
+  mic_force_mono?: boolean;
   mic_device?: string;
   output_device?: string;
+  game_audio?: 'app' | 'system';
+  audio_enabled?: boolean;
   application_audio?: string;
+  warcraft_logs_enabled?: boolean;
   save_session?: boolean;
   auto_record?: boolean;
+  watch_on_launch?: boolean;
+  clip_notifications?: boolean;
+  event_notifications?: boolean;
   /** `[app] start_with_system`: the writer then reports what Windows did with it. */
   start_with_system?: boolean;
   /** `[hotkeys] clip`: checked free (on Windows) before it is written, installed next start. */
   clip_hotkey?: string;
+  toggle_recording_hotkey?: string;
+  bookmark_hotkey?: string;
+  screenshot_hotkey?: string;
   /** The whole `[[games.watch]]` list; absent leaves it alone. */
   watch_games?: WatchGame[];
   /** A preset name (`low`, `balanced`, `high`); sets `[encode] bitrate_kbps`. */
@@ -449,8 +519,7 @@ export interface UpdateSettingsOutcome {
    */
   autostart: AutostartReport | null;
   /**
-   * What a saved clip-hotkey change means: which chord stays in force until a restart, because
-   * the chord is registered once at startup and owned until the process exits.
+   * Hotkeys are registered once at startup. This reports what remains active until exit.
    */
   hotkey: string | null;
 }
@@ -514,6 +583,7 @@ export type ErrorCode =
   | 'media'
   | 'io'
   | 'recording'
+  | 'scan_busy'
   | 'recording_active';
 
 /**

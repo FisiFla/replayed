@@ -321,6 +321,21 @@ textarea {
   border-radius: var(--r-sm);
 }
 
+input:enabled::placeholder,
+textarea:enabled::placeholder {
+  color: var(--text-muted);
+  opacity: 1;
+}
+
+select {
+  min-height: 30px;
+  padding-inline: var(--s-2);
+}
+
+input[type='checkbox'] {
+  accent-color: var(--accent);
+}
+
 kbd {
   font: var(--t-micro);
   font-family: var(--font-mono);

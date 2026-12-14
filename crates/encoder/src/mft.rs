@@ -56,15 +56,16 @@ use windows::Win32::Media::MediaFoundation::{
     eAVEncH265VProfile_Main_420_8, CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
-    IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFShutdown, IMFTransform, MEError,
-    METransformDrainComplete, METransformHaveOutput, METransformNeedInput,
-    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateSample,
-    MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx, MFT_ENUM_HARDWARE_URL_Attribute,
-    MFT_FRIENDLY_NAME_Attribute, MFVideoFormat_ARGB32, MFVideoFormat_H264, MFVideoFormat_HEVC,
-    MFVideoFormat_HEVC_ES, MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoFormat_RGB32,
-    MFVideoFormat_YUY2, MFVideoInterlace_Progressive, MFSHUTDOWN_COMPLETED, MFSTARTUP_FULL,
-    MFT_CATEGORY_VIDEO_ENCODER, MFT_CATEGORY_VIDEO_PROCESSOR, MFT_ENUM_FLAG_HARDWARE,
-    MFT_INPUT_STATUS_ACCEPT_DATA, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFSample,
+    IMFShutdown, IMFTransform, MEError, METransformDrainComplete, METransformHaveOutput,
+    METransformNeedInput, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
+    MFCreateSample, MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx,
+    MFT_ENUM_HARDWARE_URL_Attribute, MFT_FRIENDLY_NAME_Attribute, MFVideoFormat_ARGB32,
+    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_HEVC_ES, MFVideoFormat_NV12,
+    MFVideoFormat_P010, MFVideoFormat_RGB32, MFVideoFormat_YUY2, MFVideoInterlace_Progressive,
+    MFSHUTDOWN_COMPLETED, MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_ENCODER, MFT_CATEGORY_VIDEO_PROCESSOR,
+    MFT_ENUM_FLAG_HARDWARE, MFT_INPUT_STATUS_ACCEPT_DATA, MFT_MESSAGE_COMMAND_DRAIN,
+    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STATUS_SAMPLE_READY, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
@@ -253,11 +254,7 @@ fn ask_one(
     .map(|v| v != 0)
     .unwrap_or(false);
 
-    // SAFETY: `ActivateObject` is this `IMFActivate`'s own method; the transform it returns is
-    // shut down at the end of this function.
-    let activated: Result<IMFTransform> =
-        unsafe { activate.ActivateObject() }.context("IMFActivate::ActivateObject(IMFTransform)");
-    let transform = match activated {
+    let mut transform = match ActiveTransform::open(activate) {
         Ok(transform) => transform,
         Err(err) => {
             return HardwareEncoder {
@@ -302,19 +299,8 @@ fn ask_one(
         }
     }
 
-    // The handshake itself. `MFT_MESSAGE_SET_D3D_MANAGER` carries the manager as its `ulParam`, so
-    // the raw pointer crosses as a `usize`; that is the documented protocol.
-    // SAFETY: `manager` outlives the call, and the parameter is the manager's own interface
-    // pointer, which is what the message requires.
-    let handshake =
-        unsafe { transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize) };
-    // Detach the manager before letting the transform go: the contract is that the MFT is told when
-    // it no longer holds one (`ulParam = 0`). The device manager outlives the transform, so leaving
-    // the association dangling would leak the association.
-    // SAFETY: the transform is live and the parameter is the documented detach value.
-    unsafe {
-        let _ = transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
-    }
+    // Keep the manager attached while negotiating, as the real encoder does.
+    let handshake = transform.attach(manager);
 
     let input_subtypes = input_subtypes(&transform);
     // Asked at a modest size: the answer is about the format, and 640x480 says as much as 3840x2160
@@ -579,32 +565,49 @@ fn set_output_type_once(
         .with_context(|| format!("SetOutputType({codec:?}, {bitrate_kbps} kbps)"))
 }
 
-/// Set one `ICodecAPI` value and report it: set, or refused in the encoder's own words.
-///
-/// Reporting matters because a rate this pipeline asks for and an encoder that declines to be
-/// told look identical from outside, except as a clip whose size ignores `encode.bitrate_kbps`.
-fn set_codec_api_value(api: &ICodecAPI, key: &windows::core::GUID, value: u32, what: &str) {
-    // SAFETY: `SetValue` is the interface's own method on a transform this process owns; the
-    // `VT_UI4` variant is created here and outlives the call.
-    // `windows` 0.62 dropped the safe `VARIANT` wrapper, so the `VT_UI4` payload is built by
-    // hand. A plain integer owns nothing, so there is nothing to `VariantClear`.
-    use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_UI4};
-    let variant = VARIANT {
+/// Encoders take VT_BOOL for AVLowLatencyMode. VT_UI4 is the documented
+/// exception for the H.264 decoder. Other settings here are unsigned integers.
+fn codec_value(key: &windows::core::GUID, value: u32) -> windows::Win32::System::Variant::VARIANT {
+    use windows::Win32::Foundation::{VARIANT_FALSE, VARIANT_TRUE};
+    use windows::Win32::System::Variant::{
+        VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4,
+    };
+    let (vt, payload) = if *key == CODECAPI_AVLowLatencyMode {
+        (
+            VT_BOOL,
+            VARIANT_0_0_0 {
+                boolVal: if value == 0 {
+                    VARIANT_FALSE
+                } else {
+                    VARIANT_TRUE
+                },
+            },
+        )
+    } else {
+        (VT_UI4, VARIANT_0_0_0 { ulVal: value })
+    };
+    VARIANT {
         Anonymous: VARIANT_0 {
             Anonymous: std::mem::ManuallyDrop::new(VARIANT_0_0 {
-                vt: VT_UI4,
+                vt,
                 wReserved1: 0,
                 wReserved2: 0,
                 wReserved3: 0,
-                Anonymous: VARIANT_0_0_0 { ulVal: value },
+                Anonymous: payload,
             }),
         },
-    };
+    }
+}
+
+/// Report a rejected setting rather than promising a rate the encoder ignored.
+fn set_codec_api_value(api: &ICodecAPI, key: &windows::core::GUID, value: u32, what: &str) {
+    let variant = codec_value(key, value);
+    // SAFETY: this transform's own interface reads a tagged scalar, alive for
+    // the entire call. Neither a boolean nor an integer needs VariantClear.
     match unsafe { api.SetValue(key, &variant) } {
         Ok(()) => tracing::info!("the encoder accepted {what} = {value}"),
         Err(err) => tracing::warn!(
-            "the encoder refused {what} = {value} ({err}); it is rate-controlling from its own \
-             default, so a clip's size will not follow encode.bitrate_kbps"
+            "the encoder refused {what} = {value} ({err}), leaving its own value in effect"
         ),
     }
 }
@@ -800,6 +803,7 @@ pub fn probe_video_processors() -> Result<Vec<String>> {
 
 /// The friendly names of the MFTs in one category, hardware-flagged and sorted.
 fn enumerate_names(category: windows::core::GUID) -> Result<Vec<String>> {
+    let _session = MfSession::start()?;
     let candidates = enumerate_activates(category).context("MFTEnumEx for a category")?;
     let names = candidates
         .iter()
@@ -892,23 +896,23 @@ fn create_device_on(
     }
     .with_context(|| format!("D3D11CreateDevice(HARDWARE, {what})"))?;
     let device = device.context("D3D11CreateDevice returned no device")?;
-    // As capture does, and for its reason: this device is used from the thread that makes textures
-    // and from the encoder's own thread. A device that does not implement the interface is stepped
-    // over, as capture does, rather than failing the question.
-    if let Ok(multithread) =
-        device.cast::<windows::Win32::Graphics::Direct3D11::ID3D11Multithread>()
-    {
-        // SAFETY: `multithread` belongs to this device. The return value is the previous setting,
-        // which is not information anyone here uses.
-        unsafe {
-            let _ = multithread.SetMultithreadProtected(true);
-        }
-    }
+    protect_immediate_context(&device)?;
     Ok(device)
+}
+
+/// Capture, the encoder and the driver's asynchronous workers share the immediate context.
+/// D3D11 exposes ID3D11Multithread on that context. A device-only query may miss it.
+fn protect_immediate_context(device: &ID3D11Device) -> Result<()> {
+    // SAFETY: this is the live device's own immediate context, returned with a reference.
+    let context =
+        unsafe { device.GetImmediateContext() }.context("ID3D11Device::GetImmediateContext")?;
+    replayed_capture::wgc::protect_immediate_context(&context)
 }
 
 /// A Media Foundation device manager holding `device`.
 fn create_device_manager(device: &ID3D11Device) -> Result<IMFDXGIDeviceManager> {
+    // A caller can supply capture's own device, which did not go through create_device_on.
+    protect_immediate_context(device)?;
     let mut token = 0u32;
     let mut manager: Option<IMFDXGIDeviceManager> = None;
     // SAFETY: both are the out-parameters this call fills.
@@ -946,6 +950,22 @@ fn attribute_u32(activate: &IMFActivate, key: &windows::core::GUID) -> Option<u3
     unsafe { activate.GetUINT32(key) }.ok()
 }
 
+/// A COM reference belongs to the calling thread, including for a nested initialization.
+/// The marker also makes an encoder non-Send. The feed opens and closes it on its own worker.
+struct Apartment {
+    owned: bool,
+    _thread: std::marker::PhantomData<*mut ()>,
+}
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        if self.owned {
+            // SAFETY: balances init_com on the same thread, including when MFStartup failed.
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
 /// Media Foundation, started for as long as this value lives.
 ///
 /// `MFStartup` is refcounted, and its `MFShutdown` has to come *after* every COM object created
@@ -954,13 +974,28 @@ fn attribute_u32(activate: &IMFActivate, key: &windows::core::GUID) -> Option<u3
 /// and the device manager were all released into a platform that had already been shut down. As a
 /// field declared **last** this is dropped last: Rust drops fields in declaration order, after the
 /// `Drop` body.
-struct MfSession;
+struct MfSession {
+    // Dropped after MFShutdown, even if this session was the last COM user on this thread.
+    _apartment: Apartment,
+}
 
 impl MfSession {
     fn start() -> Result<Self> {
+        let apartment = Apartment {
+            owned: replayed_capture::platform::init_com()?,
+            _thread: std::marker::PhantomData,
+        };
         // SAFETY: refcounted; the balancing `MFShutdown` is this value's `Drop`.
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.context("MFStartup")?;
-        Ok(Self)
+        Ok(Self {
+            _apartment: apartment,
+        })
+    }
+
+    /// Run one diagnostic, releasing its COM objects before shutting down the platform.
+    fn probe(run: impl FnOnce() -> Result<Vec<(String, String)>>) -> Result<Vec<(String, String)>> {
+        let _session = Self::start()?;
+        run()
     }
 }
 
@@ -974,31 +1009,62 @@ impl Drop for MfSession {
     }
 }
 
-/// An enumerated `IMFActivate`, which shuts down what it created when it is dropped.
-///
-/// `MFTEnumEx` hands the caller one reference to every activation object, and the documented
-/// partner of `ActivateObject` is `ShutdownObject`: the MFT an activation created is released only
-/// when the activation is told to shut it down. Neither was done, so every enumeration leaked its
-/// activation objects and the MFTs behind them, and the recorder enumerated on every frame while an
-/// encoder could not be opened (see [`encode_loop`]). Holding the activation in this type makes the
-/// shutdown a consequence of letting go of it.
-struct Activation(IMFActivate);
+/// Windows reported an access violation in Intel's mfx_media_merit_64.dll during
+/// concurrent MFT tests. The same suite passed serially. Serialize only the three
+/// discovery calls. Release this guard before using the results, activating another
+/// object, configuring a transform, processing frames or shutting anything down.
+fn discovery_guard() -> std::sync::MutexGuard<'static, ()> {
+    static DISCOVERY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    DISCOVERY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
-impl std::ops::Deref for Activation {
-    type Target = IMFActivate;
+/// One successful ActivateObject call. A probe, a partially configured encoder, and a live
+/// recording all have the same shutdown obligations. An unactivated candidate has none.
+struct ActiveTransform {
+    raw: IMFTransform,
+    activation: IMFActivate,
+    manager: Option<IMFDXGIDeviceManager>,
+    stream: StreamState,
+}
 
-    fn deref(&self) -> &IMFActivate {
-        &self.0
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamState {
+    Idle,
+    Streaming,
+    Drained,
+}
+
+impl std::ops::Deref for ActiveTransform {
+    type Target = IMFTransform;
+
+    fn deref(&self) -> &IMFTransform {
+        &self.raw
     }
 }
 
-impl Drop for Activation {
-    fn drop(&mut self) {
-        // SAFETY: the activation's own method. It is a no-op for one that created nothing, and a
-        // failure is not actionable here.
-        unsafe {
-            let _ = self.0.ShutdownObject();
+impl ActiveTransform {
+    fn open(activation: &IMFActivate) -> Result<Self> {
+        let raw = {
+            let _guard = discovery_guard();
+            // SAFETY: the returned interface and its activation stay alive together until Drop.
+            unsafe { activation.ActivateObject() }
         }
+        .context("IMFActivate::ActivateObject(IMFTransform)")?;
+        Ok(Self {
+            raw,
+            activation: activation.clone(),
+            manager: None,
+            stream: StreamState::Idle,
+        })
+    }
+
+    fn attach(&mut self, manager: &IMFDXGIDeviceManager) -> windows::core::Result<()> {
+        // Keep a reference even on partial configuration failures, until after shutdown.
+        self.manager = Some(manager.clone());
+        // SAFETY: the documented message parameter is this live manager's interface pointer.
+        unsafe { self.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize) }
     }
 }
 
@@ -1007,11 +1073,12 @@ impl Drop for Activation {
 /// The array `MFTEnumEx` returns is COM-allocated and its entries are references the caller owns:
 /// each is moved out (taking over the reference) and the array is then freed without touching
 /// them, so nothing is released twice and nothing is left behind.
-fn enumerate_activates(category: windows::core::GUID) -> Result<Vec<Activation>> {
+fn enumerate_activates(category: windows::core::GUID) -> Result<Vec<IMFActivate>> {
     let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
     let mut count = 0u32;
     // SAFETY: `activates`/`count` are the out-parameters this call fills.
     unsafe {
+        let _guard = discovery_guard();
         MFTEnumEx(
             category,
             MFT_ENUM_FLAG_HARDWARE,
@@ -1033,7 +1100,7 @@ fn enumerate_activates(category: windows::core::GUID) -> Result<Vec<Activation>>
 /// come back for the Intel adapter's LUID and the NVENC ones for NVIDIA's, and not the other way
 /// round. A failure to enumerate is an error, not a fall back to the flat list: the flat list is
 /// the question that picked the wrong GPU.
-fn enumerate_activates_for(luid: &LUID) -> Result<Vec<Activation>> {
+fn enumerate_activates_for(luid: &LUID) -> Result<Vec<IMFActivate>> {
     let mut attributes: Option<IMFAttributes> = None;
     // SAFETY: `attributes` is the out-parameter this call fills.
     unsafe { MFCreateAttributes(&mut attributes, 1) }.context("MFCreateAttributes")?;
@@ -1049,6 +1116,7 @@ fn enumerate_activates_for(luid: &LUID) -> Result<Vec<Activation>> {
     let mut count = 0u32;
     // SAFETY: `activates`/`count` are the out-parameters this call fills.
     unsafe {
+        let _guard = discovery_guard();
         MFTEnum2(
             MFT_CATEGORY_VIDEO_ENCODER,
             MFT_ENUM_FLAG_HARDWARE,
@@ -1083,12 +1151,12 @@ fn device_adapter_luid(device: &ID3D11Device) -> Result<LUID> {
 ///
 /// What an encoder candidate list is made of: the encoders that can be handed this device's
 /// textures, and no others.
-fn enumerate_encoders_for(device: &ID3D11Device) -> Result<Vec<Activation>> {
+fn enumerate_encoders_for(device: &ID3D11Device) -> Result<Vec<IMFActivate>> {
     enumerate_activates_for(&device_adapter_luid(device)?)
 }
 
 /// Take ownership of what `MFTEnumEx`/`MFTEnum2` filled in.
-fn take_activates(activates: *mut Option<IMFActivate>, count: u32) -> Result<Vec<Activation>> {
+fn take_activates(activates: *mut Option<IMFActivate>, count: u32) -> Result<Vec<IMFActivate>> {
     if activates.is_null() {
         return Ok(Vec::new());
     }
@@ -1096,7 +1164,6 @@ fn take_activates(activates: *mut Option<IMFActivate>, count: u32) -> Result<Vec
         // SAFETY: `activates` points at `count` initialised entries written by the enumeration
         // that produced both. Each is read exactly once, which moves its reference out of the array.
         .filter_map(|index| unsafe { std::ptr::read(activates.add(index)) })
-        .map(Activation)
         .collect();
     // SAFETY: COM-allocated by the enumeration, and its entries have all been moved out above, so
     // this frees the storage only.
@@ -1108,7 +1175,7 @@ fn take_activates(activates: *mut Option<IMFActivate>, count: u32) -> Result<Vec
 ///
 /// An encoder that does not name its vendor is not the requested one: the filter decides which GPU
 /// the recording runs on, so "cannot tell" is a no (see [`Vendor::names_mft_vendor`]).
-fn encoders_for_vendor(candidates: Vec<Activation>, vendor: Option<Vendor>) -> Vec<Activation> {
+fn encoders_for_vendor(candidates: Vec<IMFActivate>, vendor: Option<Vendor>) -> Vec<IMFActivate> {
     let Some(vendor) = vendor else {
         return candidates;
     };
@@ -1157,13 +1224,10 @@ fn no_encoder_here(device: &ID3D11Device, params: MftEncoderParams, on_adapter: 
 /// * the encoder must be chosen, not assumed: the hardware flag enumerates MFTs that cannot be
 ///   instantiated on this machine.
 pub struct MftEncoder {
-    transform: IMFTransform,
     /// The same transform as an event generator, which is how an asynchronous MFT says it wants
-    /// input and has output. Cast once at open rather than per frame.
+    /// input and has output. Release this extra reference before the transform's manager goes.
     events: IMFMediaEventGenerator,
-    /// The activation that created `transform`, shut down when this is dropped (after the transform
-    /// and the event generator above have been released, which is the order fields drop in).
-    _activation: Activation,
+    transform: ActiveTransform,
     /// Held because the manager only borrows it: releasing the device while an MFT holds a manager
     /// over it is the dangling-association case Media Foundation warns about.
     device: ID3D11Device,
@@ -1220,11 +1284,42 @@ pub struct EncodedFrame {
     pub captured_at: Option<Duration>,
 }
 
-// SAFETY: the members are COM interfaces the `windows` crate marks `Send`+`Sync` for the ones that
-// are (a D3D11 device and an MFT are both usable from one thread at a time), and this type is moved
-// to the encoder's own thread and used there, never concurrently. The device is additionally
-// expected to be multithread-protected by its owner once capture and this encoder both touch it.
-unsafe impl Send for MftEncoder {}
+/// Synthetic probes use immutable textures. A capture surface can be rewritten once every
+/// user has released it, so its DXGI buffer must also hold the capture slot's owner.
+enum InputSurface<'a> {
+    Fixed(&'a ID3D11Texture2D),
+    Captured(&'a GpuTexture),
+}
+
+impl InputSurface<'_> {
+    fn sample(self) -> Result<IMFSample> {
+        let texture = match self {
+            Self::Fixed(texture) => texture,
+            Self::Captured(slot) => slot.as_raw(),
+        };
+        // SAFETY: this live texture is a top-down D3D11 surface on the encoder's device.
+        let buffer = unsafe { MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false) }
+            .context("MFCreateDXGISurfaceBuffer")?;
+        if let Self::Captured(slot) = self {
+            // ProcessInput may retain an input even after ProcessOutput. Bind the slot's
+            // lifetime to the actual DXGI buffer, including if the MFT retains only that
+            // buffer. If the driver copies the data, it can release the input immediately.
+            const OWNER: windows::core::GUID =
+                windows::core::GUID::from_u128(0x6773ca89_017f_4c39_8bc5_23ad3fd8d0b1);
+            let dxgi = buffer
+                .cast::<IMFDXGIBuffer>()
+                .context("the hardware encoder's DXGI buffer")?;
+            // SAFETY: a private key on this buffer. The owner holds the texture and no
+            // reference to this buffer or sample, so releasing the buffer breaks the lease.
+            unsafe { dxgi.SetUnknown(&OWNER, &slot.owner()) }
+                .context("reserving the capture texture until the encoder releases it")?;
+        }
+        // SAFETY: the empty sample takes its own reference to the buffer.
+        let sample = unsafe { MFCreateSample() }.context("MFCreateSample")?;
+        unsafe { sample.AddBuffer(&buffer) }.context("IMFSample::AddBuffer")?;
+        Ok(sample)
+    }
+}
 
 /// How many times `ProcessOutput` may be asked again after the encoder changed its type.
 ///
@@ -1306,14 +1401,14 @@ impl MftEncoder {
 
         let mut refusals = Vec::new();
         let mut chosen = None;
-        // By value: the activation that is chosen goes into the encoder (it has to outlive the
-        // transform it created), and every other one is dropped, which shuts down whatever it created.
+        // Each candidate owns its active transform from the first successful activation,
+        // including when type negotiation or the event-generator cast below fails.
         for candidate in activates {
             let name = attribute_string(&candidate, &MFT_FRIENDLY_NAME_Attribute)
                 .unwrap_or_else(|| "<unnamed MFT>".to_string());
             match configure_encoder(&candidate, &manager, size, preferred, params) {
                 Ok((transform, input_format, input_subtype)) => {
-                    chosen = Some((transform, name, input_format, input_subtype, candidate));
+                    chosen = Some((transform, name, input_format, input_subtype));
                     break;
                 }
                 // Not fatal: the hardware flag enumerates encoders this machine cannot instantiate.
@@ -1321,22 +1416,20 @@ impl MftEncoder {
             }
         }
 
-        let (transform, encoder_name, input_format, input_subtype, activation) = chosen
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "no hardware encoder here could be configured for {size:?}: {}",
-                    refusals.join("; ")
-                )
-            })?;
+        let (transform, encoder_name, input_format, input_subtype) = chosen.ok_or_else(|| {
+            anyhow::anyhow!(
+                "no hardware encoder here could be configured for {size:?}: {}",
+                refusals.join("; ")
+            )
+        })?;
         // SAFETY: an asynchronous MFT implements the event generator, and this one has just been
         // configured as asynchronous.
         let events: IMFMediaEventGenerator = transform
             .cast()
             .context("IMFTransform as IMFMediaEventGenerator")?;
         Ok(Self {
-            transform,
             events,
-            _activation: activation,
+            transform,
             device: device.clone(),
             size,
             params,
@@ -1393,6 +1486,8 @@ impl MftEncoder {
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
         }
         .context("MFT_MESSAGE_NOTIFY_BEGIN_STREAMING")?;
+        // Even a refused START_OF_STREAM now needs an END_STREAMING at close.
+        self.transform.stream = StreamState::Streaming;
         // SAFETY: as above.
         unsafe {
             self.transform
@@ -1418,6 +1513,15 @@ impl MftEncoder {
         captured_at: Duration,
         deadline: Duration,
     ) -> Result<Vec<EncodedFrame>> {
+        self.encode_surface(InputSurface::Fixed(texture), captured_at, deadline)
+    }
+
+    fn encode_surface(
+        &mut self,
+        surface: InputSurface<'_>,
+        captured_at: Duration,
+        deadline: Duration,
+    ) -> Result<Vec<EncodedFrame>> {
         let mut produced = Vec::new();
         let started = Instant::now();
         loop {
@@ -1433,7 +1537,7 @@ impl MftEncoder {
             std::thread::sleep(Duration::from_millis(2));
         }
 
-        self.push_texture(texture, captured_at)?;
+        self.push_surface(surface, captured_at)?;
         // Collect without waiting further: what this frame produced is already queued once it was accepted.
         //
         // `?`, not `let _ =`. A failure here (an `MEError` event, a device that was removed, a
@@ -1457,7 +1561,13 @@ impl MftEncoder {
     /// times out has still produced frames, and the caller writes them. An `Err` for the deadline
     /// means the encoder never said it was finished, so the tail may be short.
     pub fn finish(&mut self, deadline: Duration, tail: &mut Vec<EncodedFrame>) -> Result<()> {
-        // SAFETY: a message to the encoder's own transform, with no parameter.
+        // End input before draining. An asynchronous MFT stops asking for input at this
+        // optional notification. DrainComplete is what confirms the final output arrived.
+        // SAFETY: messages to the encoder's own transform for stream zero.
+        let _ = unsafe {
+            self.transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)
+        };
         unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }
             .context("MFT_MESSAGE_COMMAND_DRAIN")?;
         let started = Instant::now();
@@ -1470,17 +1580,13 @@ impl MftEncoder {
             }
             std::thread::sleep(Duration::from_millis(2));
         };
-        // SAFETY: as above — the stream is over.
-        let _ = unsafe {
-            self.transform
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)
-        };
         if !drained {
             bail!(
                 "the encoder did not report the drain complete within {deadline:?}, so the last \
                  frames of the recording may be missing"
             );
         }
+        self.transform.stream = StreamState::Drained;
         Ok(())
     }
 
@@ -1765,21 +1871,8 @@ impl MftEncoder {
         let Ok(api) = self.transform.cast::<ICodecAPI>() else {
             return;
         };
-        use windows::Win32::System::Variant::{
-            VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_UI4,
-        };
-        let variant = VARIANT {
-            Anonymous: VARIANT_0 {
-                Anonymous: std::mem::ManuallyDrop::new(VARIANT_0_0 {
-                    vt: VT_UI4,
-                    wReserved1: 0,
-                    wReserved2: 0,
-                    wReserved3: 0,
-                    Anonymous: VARIANT_0_0_0 { ulVal: 1 },
-                }),
-            },
-        };
-        // SAFETY: as in `set_codec_api_value`: the interface's own method, a `VT_UI4` built here.
+        let variant = codec_value(&CODECAPI_AVEncVideoForceKeyFrame, 1);
+        // SAFETY: this transform's interface reads a VT_UI4 created for this property.
         let _ = unsafe { api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &variant) };
     }
 
@@ -1853,21 +1946,15 @@ impl MftEncoder {
     /// frame it is: the encoder returns them in order, and the capture time is what the child's
     /// timeline is built from.
     pub fn push_texture(&mut self, texture: &ID3D11Texture2D, captured_at: Duration) -> Result<()> {
-        // The documented way to wrap a DXGI surface as a media buffer. `fbottomupwhenlinear` is false
-        // because a captured texture is top-down.
-        // SAFETY: `texture` is a live D3D11 texture on this encoder's device, and the IID names the
-        // interface it is being wrapped as.
-        let buffer = unsafe { MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false) }
-            .context("MFCreateDXGISurfaceBuffer")?;
-        // SAFETY: `MFCreateSample` returns an empty sample this function owns.
-        let sample = unsafe { MFCreateSample() }.context("MFCreateSample")?;
-        // SAFETY: both calls act on that sample, and the buffer is referenced by it.
-        unsafe { sample.AddBuffer(&buffer) }.context("IMFSample::AddBuffer")?;
+        self.push_surface(InputSurface::Fixed(texture), captured_at)
+    }
+
+    fn push_surface(&mut self, surface: InputSurface<'_>, captured_at: Duration) -> Result<()> {
+        let sample = surface.sample()?;
         // The first frame is the stream's origin, so the encoder's timestamps start at zero and
         // march by the real capture intervals.
-        let origin = *self.origin.get_or_insert(captured_at);
+        let origin = self.origin.unwrap_or(captured_at);
         let pts = capture_pts(origin, captured_at);
-        self.pairing.handed_over(captured_at);
         // SAFETY: setting the sample's timestamps; 100ns units are what Media Foundation counts in.
         unsafe {
             sample.SetSampleTime(pts)?;
@@ -1876,6 +1963,10 @@ impl MftEncoder {
         // SAFETY: the encoder's own input stream, with a sample that outlives the call.
         unsafe { self.transform.ProcessInput(0, &sample, 0) }
             .context("IMFTransform::ProcessInput")?;
+        // Only accepted samples can produce output. A refused frame must not shift all
+        // following timestamps or claim the stream's origin.
+        self.origin = Some(origin);
+        self.pairing.handed_over(captured_at);
         self.input_credits.spent();
         Ok(())
     }
@@ -1901,26 +1992,42 @@ fn blob_of(media_type: &IMFMediaType, key: &windows::core::GUID) -> Option<Vec<u
     (!buffer.is_empty()).then_some(buffer)
 }
 
-impl Drop for MftEncoder {
+impl Drop for ActiveTransform {
     fn drop(&mut self) {
-        // The documented end of an asynchronous MFT: end streaming, `IMFShutdown::Shutdown`, and
-        // treat it as gone once `GetShutdownStatus` says `MFSHUTDOWN_COMPLETED`. That is not
-        // enough on its own; see the grace period at the end.
-        // SAFETY: messages and calls on the encoder's own live transform, with no parameter.
+        // A probe that stops mid-stream, a timeout and an abandoned recording can all leave
+        // input and output in the MFT. Flush discards those samples and stops new NeedInput
+        // events. A completed drain already collected everything.
+        // SAFETY: the transform and its device manager are both still alive. All messages
+        // precede shutdown, including the documented null-manager detach.
         unsafe {
-            let _ = self
-                .transform
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            if self.stream == StreamState::Streaming {
+                if let Err(err) = self.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) {
+                    tracing::warn!("the hardware encoder could not flush before close: {err}");
+                }
+            }
+            if self.stream != StreamState::Idle {
+                let _ = self.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            }
+            if self.manager.is_some() {
+                let _ = self.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+            }
         }
-        shut_down_transform(&self.transform, &self.encoder_name);
-        // Detach the device manager before the transform goes, as Media Foundation requires; the
-        // transform's own reference then drops with this struct. A shut-down MFT answers
-        // `MF_E_SHUTDOWN` here, having let go of it already.
-        // SAFETY: the transform is live, and the parameter is the documented detach value.
-        unsafe {
-            let _ = self
-                .transform
-                .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+        // IMFActivate::ActivateObject documents two alternative shutdown paths. A successful
+        // DetachObject transfers shutdown to us. Otherwise (including E_NOTIMPL), the activation
+        // still owns shutdown. Keep our transform reference through completion in either case.
+        let shutdown = self.cast::<IMFShutdown>().ok();
+        // SAFETY: these are the activation and optional shutdown interface of this one transform.
+        let result = unsafe {
+            match shutdown.as_ref() {
+                Some(owned) if self.activation.DetachObject().is_ok() => owned.Shutdown(),
+                _ => self.activation.ShutdownObject(),
+            }
+        };
+        if let Err(err) = result {
+            tracing::warn!("the hardware encoder could not shut down: {err}");
+        }
+        if let Some(shutdown) = shutdown {
+            wait_for_shutdown(&shutdown);
         }
         // NVIDIA's asynchronous encoder (`nvEncMFTH264x.dll`) still has a work item on Media
         // Foundation's work queue (`RTWorkQ`) when it is let go of, and says nothing about it:
@@ -1930,12 +2037,8 @@ impl Drop for MftEncoder {
         // MFT suite died that way in about one run in three, and sixty open-encode-close cycles in
         // one process in five runs of five, whichever of the teardown messages above were sent or
         // left out. Holding the last references for `RELEASE_GRACE` first took it to none in ten.
-        // There is no event to wait for instead, so this is a pause: an opened encoder is closed on
-        // a stop or a resize, where reopening one costs about as much again.
+        // Also hold partially configured transforms and probes: they use the same driver queues.
         std::thread::sleep(RELEASE_GRACE);
-        // Then the fields go, in declaration order: Media Foundation is shut down by `_session`,
-        // the last field, after the transform and everything else here has been released. Calling
-        // `MFShutdown` in this body ran it first.
     }
 }
 
@@ -1945,21 +2048,13 @@ const RELEASE_GRACE: Duration = Duration::from_millis(100);
 /// How long a closing encoder is given to finish shutting down before it is let go of anyway.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
-/// Shut an asynchronous MFT down and wait until it says it has, bounded by [`SHUTDOWN_WAIT`].
+/// Wait for an asynchronous MFT to finish shutting down, bounded by [`SHUTDOWN_WAIT`].
 ///
 /// `Shutdown` may complete asynchronously, which is what `GetShutdownStatus` reports
 /// (`MFSHUTDOWN_INITIATED`, then `MFSHUTDOWN_COMPLETED`). A transform without `IMFShutdown` (a
 /// synchronous one) has nothing queued and nothing to wait for. A shutdown that does not complete
 /// in time is logged and the encoder is let go of: a hang on close would be worse.
-fn shut_down_transform(transform: &IMFTransform, name: &str) {
-    let Ok(shutdown) = transform.cast::<IMFShutdown>() else {
-        return;
-    };
-    // SAFETY: the transform's own method, with no parameter.
-    if let Err(err) = unsafe { shutdown.Shutdown() } {
-        tracing::debug!("{name}: IMFShutdown::Shutdown answered {err}");
-        return;
-    }
+fn wait_for_shutdown(shutdown: &IMFShutdown) {
     let started = Instant::now();
     loop {
         // SAFETY: as above; valid once `Shutdown` has been called.
@@ -1969,11 +2064,16 @@ fn shut_down_transform(transform: &IMFTransform, name: &str) {
                 std::thread::sleep(Duration::from_millis(1));
             }
             Ok(_) => {
-                tracing::warn!("{name} did not finish shutting down within {SHUTDOWN_WAIT:?}");
+                tracing::warn!(
+                    "the hardware encoder did not finish shutting down within {SHUTDOWN_WAIT:?}"
+                );
                 return;
             }
             // Not reporting a status is not a shutdown in progress; there is nothing to wait on.
-            Err(_) => return,
+            Err(err) => {
+                tracing::debug!("the hardware encoder did not report shutdown status: {err}");
+                return;
+            }
         }
     }
 }
@@ -2015,12 +2115,9 @@ fn configure_encoder(
     size: (u32, u32),
     preferred: Option<DXGI_FORMAT>,
     params: MftEncoderParams,
-) -> Result<(IMFTransform, String, windows::core::GUID)> {
-    // SAFETY: this `IMFActivate`'s own method; the transform it returns is returned to the caller.
-    let transform: IMFTransform = unsafe { activate.ActivateObject() }
-        .context("IMFActivate::ActivateObject(IMFTransform)")?;
-
-    prepare_transform(activate, &transform, manager)?;
+) -> Result<(ActiveTransform, String, windows::core::GUID)> {
+    let mut transform = ActiveTransform::open(activate)?;
+    prepare_transform(&mut transform, manager)?;
     set_output_type(
         &transform,
         size,
@@ -2109,14 +2206,10 @@ fn video_type(subtype: &windows::core::GUID, size: (u32, u32), fps: u32) -> Resu
 
 /// How many textures may be waiting for the hardware encoder.
 ///
-/// Two, derived rather than chosen. Capture hands out three handover textures in turn, so the
-/// texture given to frame *n* is blitted into again at frame *n + 3*. With a queue of two the
-/// encoder is done with a texture by the time capture wants it back.
-///
-/// Deeper would not buy throughput (the encoder is slower than 60 Hz, so frames drop either way)
-/// but would risk a texture blitted into while the encoder is still reading it, a torn picture
-/// rather than an error. Half the ring keeps the guarantee true instead of likely.
-const QUEUE_DEPTH: usize = 2;
+/// The producer can submit several frames together after a scheduling delay.
+/// Accept up to one capture ring. Every reference retained by the worker or
+/// the transform reduces the number of free textures available to queue.
+const QUEUE_DEPTH: usize = replayed_capture::wgc::HANDOVER_SLOTS;
 
 /// How long one encoded frame waits for room in the video queue before it is dropped instead.
 ///
@@ -2140,7 +2233,7 @@ const HANDOVER_BUDGET: Duration = MFT_TIMEOUT;
 /// progress); a GPU that cannot open one after that is not going to.
 const OPEN_ATTEMPTS: u32 = 3;
 
-/// How long the thread waits between open attempts. Frames that arrive meanwhile queue two deep and
+/// How long the thread waits between open attempts. Frames queue up to the ring limit and
 /// the rest are dropped and counted by [`MftFeed::submit`], so waiting costs a gap, not a stall.
 const OPEN_RETRY_PAUSE: Duration = Duration::from_millis(500);
 
@@ -2186,7 +2279,10 @@ impl MftFeed {
         let failed = std::sync::Arc::clone(&failure);
         let handle = std::thread::Builder::new()
             .name("replayed-mft".to_string())
-            .spawn(move || encode_loop(rx, out, counter, params, stop, failed))
+            .spawn(move || {
+                let _scheduling = replayed_capture::platform::enter_capture_task();
+                encode_loop(rx, out, counter, params, stop, failed)
+            })
             .expect("spawning the hardware encoder thread");
         Self {
             tx: Some(tx),
@@ -2295,6 +2391,7 @@ fn hand_over(
             Ok(()) => return Handover::Queued,
             Err(std::sync::mpsc::TrySendError::Full(back)) => {
                 pending = back;
+                pending.writer_was_full = true;
                 if stopping.load(std::sync::atomic::Ordering::SeqCst) || Instant::now() >= deadline
                 {
                     return Handover::Dropped;
@@ -2334,6 +2431,7 @@ fn open_and_start(
             out,
             VideoChunk {
                 bytes: header,
+                writer_was_full: false,
                 // The header is not a frame: it has to be in front of the first
                 // frame, so it is written as soon as it can be.
                 captured_at: None,
@@ -2403,7 +2501,51 @@ fn encode_loop(
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reason);
     };
 
-    'frames: while let Ok((texture, captured_at)) = rx.recv() {
+    let mut forward = |units: Vec<EncodedFrame>| {
+        for unit in units {
+            let chunk = VideoChunk {
+                bytes: unit.bytes,
+                captured_at: unit.captured_at,
+                writer_was_full: false,
+            };
+            match hand_over(&out, chunk, &stopping) {
+                Handover::Queued => {}
+                Handover::Dropped => unqueued += 1,
+                Handover::Closed => return false,
+            }
+        }
+        true
+    };
+
+    'frames: loop {
+        // A transform may retain all the capture slots until ProcessOutput. Do not wait
+        // for another frame to service that event. A fully idle worker sleeps on recv.
+        let (texture, captured_at) =
+            if let Some(active) = encoder.as_mut().filter(|m| m.pairing.pending() > 0) {
+                use std::sync::mpsc::RecvTimeoutError;
+                match rx.recv_timeout(Duration::from_millis(5)) {
+                    Ok(frame) => frame,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => {
+                        let mut units = Vec::new();
+                        let pumped = active.pump_events(&mut units);
+                        if !forward(units) {
+                            break;
+                        }
+                        if let Err(err) = pumped {
+                            give_up(format!(
+                                "collecting pending hardware encoder output failed: {err:#}"
+                            ));
+                            fatal = true;
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                let Ok(frame) = rx.recv() else { break };
+                frame
+            };
         if encoder.is_none() {
             match open_and_start(&texture, params, &out, &stopping) {
                 Ok(Some(opened)) => {
@@ -2424,6 +2566,7 @@ fn encode_loop(
                         break 'frames;
                     }
                     // Not on every frame: see `OPEN_ATTEMPTS`.
+                    drop(texture);
                     std::thread::sleep(OPEN_RETRY_PAUSE);
                     continue;
                 }
@@ -2438,21 +2581,16 @@ fn encode_loop(
         if frames.is_multiple_of(u64::from(fps)) {
             mft.force_keyframe();
         }
-        match mft.encode_texture(texture.as_raw(), captured_at, MFT_TIMEOUT) {
+        let encoded =
+            mft.encode_surface(InputSurface::Captured(&texture), captured_at, MFT_TIMEOUT);
+        // The media buffer now owns any reservation still needed by the MFT. Release
+        // this worker's reference before the downstream video queue can block.
+        drop(texture);
+        match encoded {
             Ok(units) => {
                 frame_strikes.record_success();
-                for unit in units {
-                    let chunk = VideoChunk {
-                        bytes: unit.bytes,
-                        captured_at: unit.captured_at,
-                    };
-                    match hand_over(&out, chunk, &stopping) {
-                        Handover::Queued => {}
-                        Handover::Dropped => unqueued += 1,
-                        // The reader is gone, so the rest of this batch has nowhere to go, and nor
-                        // does anything after it: leave the whole loop, not just this batch.
-                        Handover::Closed => break 'frames,
-                    }
+                if !forward(units) {
+                    break;
                 }
             }
             Err(err) => {
@@ -2488,6 +2626,7 @@ fn encode_loop(
             let chunk = VideoChunk {
                 bytes: unit.bytes,
                 captured_at: unit.captured_at,
+                writer_was_full: false,
             };
             if let Err(err) = out.try_send(chunk) {
                 tracing::warn!("the hardware encoder's last frames did not fit the queue: {err}");
@@ -2606,12 +2745,11 @@ unsafe fn build_output_type(
 /// sequence once left out the unlock: every candidate refused and ten encoders looked like none.
 /// So there is one copy.
 fn prepare_transform(
-    activate: &IMFActivate,
-    transform: &IMFTransform,
+    transform: &mut ActiveTransform,
     manager: &IMFDXGIDeviceManager,
 ) -> Result<()> {
     if attribute_u32(
-        activate,
+        &transform.activation,
         &windows::Win32::Media::MediaFoundation::MF_TRANSFORM_ASYNC,
     )
     .map(|value| value != 0)
@@ -2623,8 +2761,8 @@ fn prepare_transform(
         unsafe { attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) }
             .context("unlocking an asynchronous MFT")?;
     }
-    // SAFETY: the manager outlives the call, and its interface pointer is what the message wants.
-    unsafe { transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize) }
+    transform
+        .attach(manager)
         .context("MFT_MESSAGE_SET_D3D_MANAGER")?;
     Ok(())
 }
@@ -2665,9 +2803,7 @@ fn describe_media_type(media_type: &IMFMediaType) -> String {
 /// is not skipped: the refusal is a row, and its available output types are still enumerated,
 /// since they say which type it would have taken.
 pub fn probe_available_types(codec: VideoCodec, size: (u32, u32)) -> Result<Vec<(String, String)>> {
-    // SAFETY: refcounted, and the matching `MFShutdown` runs on the way out.
-    unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.context("MFStartup")?;
-    let rows = (|| -> Result<Vec<(String, String)>> {
+    MfSession::probe(|| {
         let device = create_capture_kind_device()?;
         let manager = create_device_manager(&device)?;
         let candidates =
@@ -2679,14 +2815,14 @@ pub fn probe_available_types(codec: VideoCodec, size: (u32, u32)) -> Result<Vec<
         for candidate in candidates.iter() {
             let name = attribute_string(candidate, &MFT_FRIENDLY_NAME_Attribute)
                 .unwrap_or_else(|| "<unnamed MFT>".to_string());
-            let transform = match unsafe { candidate.ActivateObject::<IMFTransform>() } {
+            let mut transform = match ActiveTransform::open(candidate) {
                 Ok(transform) => transform,
                 Err(err) => {
                     rows.push((format!("{name} :: activation"), format!("{err}")));
                     continue;
                 }
             };
-            if let Err(err) = prepare_transform(candidate, &transform, &manager) {
+            if let Err(err) = prepare_transform(&mut transform, &manager) {
                 rows.push((format!("{name} :: preparation"), format!("{err:#}")));
                 continue;
             }
@@ -2750,12 +2886,7 @@ pub fn probe_available_types(codec: VideoCodec, size: (u32, u32)) -> Result<Vec<
             }
         }
         Ok(rows)
-    })();
-    // SAFETY: balances the `MFStartup` above.
-    unsafe {
-        let _ = MFShutdown();
-    }
-    rows
+    })
 }
 
 /// Whether an encoder wants its input type declared before its output type.
@@ -2765,9 +2896,7 @@ pub fn probe_available_types(codec: VideoCodec, size: (u32, u32)) -> Result<Vec<
 /// transform, then the codec. So the order is a variable: this tries all four combinations of
 /// order and device manager and reports each.
 pub fn probe_ordering(codec: VideoCodec, size: (u32, u32)) -> Result<Vec<(String, String)>> {
-    // SAFETY: refcounted, and the matching `MFShutdown` runs on the way out.
-    unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.context("MFStartup")?;
-    let rows = (|| -> Result<Vec<(String, String)>> {
+    MfSession::probe(|| {
         let device = create_capture_kind_device()?;
         let manager = create_device_manager(&device)?;
         let candidates =
@@ -2791,12 +2920,12 @@ pub fn probe_ordering(codec: VideoCodec, size: (u32, u32)) -> Result<Vec<(String
                     },
                     if input_first { "input" } else { "output" }
                 );
-                let Ok(transform) = (unsafe { candidate.ActivateObject::<IMFTransform>() }) else {
+                let Ok(mut transform) = ActiveTransform::open(candidate) else {
                     rows.push((label, "could not be activated".to_string()));
                     continue;
                 };
                 if use_manager {
-                    if let Err(err) = prepare_transform(candidate, &transform, &manager) {
+                    if let Err(err) = prepare_transform(&mut transform, &manager) {
                         rows.push((label, format!("preparation failed: {err}")));
                         continue;
                     }
@@ -2831,12 +2960,7 @@ pub fn probe_ordering(codec: VideoCodec, size: (u32, u32)) -> Result<Vec<(String
             }
         }
         Ok(rows)
-    })();
-    // SAFETY: balances the `MFStartup` above.
-    unsafe {
-        let _ = MFShutdown();
-    }
-    rows
+    })
 }
 
 /// The largest size a codec's hardware encoder will accept a D3D texture input for.
@@ -2847,9 +2971,7 @@ pub fn probe_ordering(codec: VideoCodec, size: (u32, u32)) -> Result<Vec<(String
 /// changes: "yes at 1080p, no at 1440p" is a fact about the encoder's D3D path, "yes everywhere
 /// but 4K" a fact about 4K.
 pub fn probe_size_ceiling(codec: VideoCodec) -> Result<Vec<(String, String)>> {
-    // SAFETY: refcounted, and the matching `MFShutdown` runs on the way out.
-    unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.context("MFStartup")?;
-    let rows = (|| -> Result<Vec<(String, String)>> {
+    MfSession::probe(|| {
         // 4K twice and 1080p twice, on purpose. If the distinguishing factor is the transform's history,
         // a repeat either changes the answer (a state problem with a retry as fix) or it does not
         // (the cause is elsewhere).
@@ -2879,10 +3001,10 @@ pub fn probe_size_ceiling(codec: VideoCodec) -> Result<Vec<(String, String)>> {
                 .unwrap_or_else(|| "<unnamed MFT>".to_string());
             for (width, height) in sizes {
                 // A fresh transform per size: an MFT that has refused a type need not be in a state where the next answer means anything.
-                let Ok(transform) = (unsafe { candidate.ActivateObject::<IMFTransform>() }) else {
+                let Ok(mut transform) = ActiveTransform::open(candidate) else {
                     break;
                 };
-                if prepare_transform(candidate, &transform, &manager).is_err() {
+                if prepare_transform(&mut transform, &manager).is_err() {
                     break;
                 }
                 let Ok(media_type) = (unsafe { build_output_type(codec, (width, height), 0) })
@@ -2898,12 +3020,7 @@ pub fn probe_size_ceiling(codec: VideoCodec) -> Result<Vec<(String, String)>> {
             }
         }
         Ok(rows)
-    })();
-    // SAFETY: balances the `MFStartup` above.
-    unsafe {
-        let _ = MFShutdown();
-    }
-    rows
+    })
 }
 
 /// Which output-media-type attribute an encoder is objecting to, asked one at a time.
@@ -2921,9 +3038,7 @@ pub fn probe_output_types(codec: VideoCodec, size: (u32, u32)) -> Result<Vec<(St
     if codec != VideoCodec::Hevc {
         return Ok(Vec::new());
     }
-    // SAFETY: `MFStartup` is refcounted and the matching `MFShutdown` runs on the way out.
-    unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.context("MFStartup")?;
-    let rows = (|| -> Result<Vec<(String, String)>> {
+    MfSession::probe(|| {
         let device = create_capture_kind_device()?;
         let manager = create_device_manager(&device)?;
         let candidates =
@@ -2939,14 +3054,14 @@ pub fn probe_output_types(codec: VideoCodec, size: (u32, u32)) -> Result<Vec<(St
             // an empty matrix on a machine with ten encoders because it re-typed the preparation and left
             // out the async unlock, so every candidate refused its device manager with `0xC00D6D77`.
             // `prepare_transform` is the one place that sequence lives.
-            let transform = match unsafe { candidate.ActivateObject::<IMFTransform>() } {
+            let mut transform = match ActiveTransform::open(candidate) {
                 Ok(transform) => transform,
                 Err(err) => {
                     rows.push((format!("{name} :: activation"), format!("{err}")));
                     continue;
                 }
             };
-            if let Err(err) = prepare_transform(candidate, &transform, &manager) {
+            if let Err(err) = prepare_transform(&mut transform, &manager) {
                 rows.push((format!("{name} :: preparation"), format!("{err:#}")));
                 continue;
             }
@@ -2963,12 +3078,7 @@ pub fn probe_output_types(codec: VideoCodec, size: (u32, u32)) -> Result<Vec<(St
             }
         }
         Ok(rows)
-    })();
-    // SAFETY: balances the `MFStartup` above, which succeeded.
-    unsafe {
-        let _ = MFShutdown();
-    }
-    rows
+    })
 }
 
 /// Whether a hardware encoder for `codec` will actually open at `size`.
@@ -3379,6 +3489,195 @@ pub fn describe_adapters() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codec_properties_use_the_documented_encoder_types() {
+        use windows::Win32::Foundation::VARIANT_TRUE;
+        use windows::Win32::System::Variant::{VT_BOOL, VT_UI4};
+        let latency = codec_value(&CODECAPI_AVLowLatencyMode, 1);
+        let bitrate = codec_value(&CODECAPI_AVEncCommonMeanBitRate, 40_000_000);
+        // SAFETY: codec_value initialises each scalar's discriminant and payload.
+        unsafe {
+            let enabled = &latency.Anonymous.Anonymous;
+            assert_eq!(enabled.vt, VT_BOOL);
+            assert_eq!(enabled.Anonymous.boolVal, VARIANT_TRUE);
+            let rate = &bitrate.Anonymous.Anonymous;
+            assert_eq!(rate.vt, VT_UI4);
+            assert_eq!(rate.Anonymous.ulVal, 40_000_000);
+        }
+    }
+
+    #[test]
+    fn three_capture_slots_make_progress_without_a_fourth_input_or_a_drain() {
+        // Bound discovery and the shutdown join as well as both channel reads below.
+        // Only generated gradients are submitted, without starting WGC or a writer.
+        let (done, completion) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let _ = done.send(three_slot_feed());
+        });
+        completion
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the three-slot encoder probe must finish within 20 seconds")
+            .expect("the idle encoder must release a capture slot");
+    }
+
+    fn three_slot_feed() -> Result<()> {
+        let Some(vendor) = default_adapter_vendor() else {
+            eprintln!("no supported D3D11 adapter for the three-slot feed");
+            return Ok(());
+        };
+        let params = params_for(Some(vendor));
+        if !can_encode_with_textures(
+            vendor,
+            params.codec,
+            WARM_UP_SIZE,
+            params.bitrate_kbps,
+            params.fps,
+        ) {
+            eprintln!("no hardware H.264 encoder accepts capture textures here");
+            return Ok(());
+        }
+        let device = create_recording_device()?;
+        let mut slots: [GpuTexture; 3] = std::array::from_fn(|i| {
+            GpuTexture::new(moving_gradient_texture(&device, WARM_UP_SIZE, i as u32))
+        });
+        // One header plus all three outputs fit even if the reader stops immediately.
+        let (out, rx) = std::sync::mpsc::sync_channel(4);
+        let mut feed = MftFeed::spawn(params, out);
+        let idle = (|| -> Result<()> {
+            feed.submit(slots[0].clone(), Duration::ZERO)?;
+            // Submit the whole ring without waiting for the worker to take its first input.
+            feed.submit(slots[1].clone(), Duration::from_millis(33))?;
+            feed.submit(slots[2].clone(), Duration::from_millis(66))?;
+            let header = rx
+                .recv_timeout(Duration::from_secs(5))
+                .context("sequence header")?;
+            anyhow::ensure!(header.captured_at.is_none(), "expected a sequence header");
+            let first = rx
+                .recv_timeout(MFT_TIMEOUT)
+                .context("first frame while capture is idle")?;
+            anyhow::ensure!(
+                first.captured_at == Some(Duration::ZERO) && !first.bytes.is_empty(),
+                "missing first frame"
+            );
+            let deadline = Instant::now() + MFT_TIMEOUT;
+            while !slots.iter_mut().any(GpuTexture::is_exclusive) {
+                anyhow::ensure!(
+                    Instant::now() < deadline,
+                    "all three textures are still held"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        })();
+        feed.shutdown();
+        idle?;
+        anyhow::ensure!(
+            feed.failure().is_none() && feed.dropped() == 0,
+            "the encoder refused a frame: {:?}",
+            feed.failure()
+        );
+        anyhow::ensure!(
+            slots.iter_mut().all(GpuTexture::is_exclusive),
+            "a texture survived shutdown"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_capture_slot_lives_until_the_last_dxgi_buffer_reference_is_released() {
+        let _session = MfSession::start().expect("Media Foundation starts");
+        let Ok(device) = create_recording_device() else {
+            eprintln!("no D3D11 hardware device on this host");
+            return;
+        };
+        let mut slot = GpuTexture::new(
+            synthetic_capture_texture(&device, WARM_UP_SIZE, DXGI_FORMAT_B8G8R8A8_UNORM)
+                .expect("a synthetic texture"),
+        );
+        let queued = slot.clone();
+        let sample = InputSurface::Captured(&queued)
+            .sample()
+            .expect("a DXGI sample");
+        drop(queued);
+        assert!(!slot.is_exclusive(), "the input sample still owns the slot");
+        // SAFETY: the sample created above has precisely one buffer.
+        let held = unsafe { sample.GetBufferByIndex(0) }.expect("a retained buffer");
+        drop(sample);
+        assert!(!slot.is_exclusive(), "the buffer can outlive the sample");
+        drop(held);
+        assert!(
+            slot.is_exclusive(),
+            "there must be no circular COM reference"
+        );
+    }
+
+    #[test]
+    fn nested_media_sessions_balance_com_on_their_own_thread() {
+        use windows::Win32::System::Com::{
+            CoGetApartmentType, APTTYPE, APTTYPEQUALIFIER, APTTYPEQUALIFIER_IMPLICIT_MTA,
+            APTTYPEQUALIFIER_NONE, APTTYPE_MTA,
+        };
+        fn apartment() -> (APTTYPE, APTTYPEQUALIFIER) {
+            let mut kind = APTTYPE::default();
+            let mut qualifier = APTTYPEQUALIFIER::default();
+            // SAFETY: valid out-parameters for the calling thread.
+            unsafe { CoGetApartmentType(&mut kind, &mut qualifier) }.expect("a live MTA");
+            (kind, qualifier)
+        }
+
+        // Keep the process MTA alive while a fresh encoder thread takes and releases two
+        // explicit references. The implicit MTA alone cannot prove CoInitializeEx ran.
+        let _host = MfSession::start().expect("a host session");
+        std::thread::spawn(|| {
+            let inherited = (APTTYPE_MTA, APTTYPEQUALIFIER_IMPLICIT_MTA);
+            assert_eq!(apartment(), inherited);
+            let first = MfSession::start().expect("the first encoder");
+            let second = MfSession::start().expect("a second encoder");
+            drop(first);
+            assert_eq!(apartment(), (APTTYPE_MTA, APTTYPEQUALIFIER_NONE));
+            drop(second);
+            assert_eq!(apartment(), inherited);
+        })
+        .join()
+        .expect("the encoder thread balanced both references");
+    }
+
+    #[test]
+    fn a_partial_open_releases_the_transform_cached_by_its_activation() {
+        use windows::core::IUnknown;
+        let _session = MfSession::start().expect("Media Foundation starts");
+        let Ok(device) = create_recording_device() else {
+            eprintln!("no hardware D3D11 device to bind");
+            return;
+        };
+        let manager = create_device_manager(&device).expect("a D3D11 manager");
+        for activation in enumerate_encoders_for(&device).expect("enumerate device encoders") {
+            let Ok(mut first) = ActiveTransform::open(&activation) else {
+                continue;
+            };
+            if prepare_transform(&mut first, &manager).is_err() {
+                continue;
+            }
+            // Stop after attaching the manager, before media types or streaming. Keep an
+            // IUnknown alive to rule out address reuse while comparing COM identities.
+            let old = first
+                .cast::<IUnknown>()
+                .expect("the first object's identity");
+            drop(first);
+            let retry =
+                ActiveTransform::open(&activation).expect("reactivate after a partial open");
+            assert_ne!(
+                old,
+                retry
+                    .cast::<IUnknown>()
+                    .expect("the next object's identity"),
+                "ActivateObject must not hand the next attempt a previously configured transform"
+            );
+            return;
+        }
+        eprintln!("no activatable hardware encoder accepted a D3D11 manager");
+    }
 
     /// The vendor of the adapter a null-adapter device gets, which is the one capture's device is
     /// on and so the one a recording's encoder must be from.

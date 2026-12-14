@@ -34,7 +34,7 @@ function status(overrides: Partial<RecordingStatus> = {}): RecordingStatus {
     bytes: 41_943_040,
     span_ms: 12_000,
     dropped: 0,
-    dropped_audio: 0, dropped_app_audio: 0, app_audio: false, missed_highlights: 0,
+    dropped_audio: 0, dropped_app_audio: 0, app_audio: false, game_audio_silent: false, app_audio_silent: false, missed_highlights: 0,
     skipped: 320,
     fps: 29.83,
     configured_fps: 30,
@@ -129,10 +129,10 @@ describe("the frame accounting", () => {
     expect(describeFrames(null)).toBeNull();
   });
 
-  it("names the encoder drop as the failure it is", () => {
+  it("explains how to reduce GPU handover or encoder drops", () => {
     const text = describeFrames(status({ dropped: 6 }));
-    expect(text).toContain("6 frames dropped by the encoder");
-    expect(text).toContain("not keeping up with the 30fps it declared");
+    expect(text).toContain("6 frames dropped at 30 fps");
+    expect(text).toContain("lower the frame rate or output resolution");
   });
 
   it("reports a skipped frame as an optimisation, not a loss", () => {

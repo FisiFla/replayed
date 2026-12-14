@@ -104,19 +104,16 @@ export function formatDrift(status: RecordingStatus | null): string {
 /**
  * What the frame accounting says, or `null` when there is nothing to report.
  *
- * `dropped` is the encoder's own count of frames it discarded because its queue was full:
- * the machine cannot encode the rate the pipeline declared (`effective_fps`), which is a
- * timeline problem and not only a quality one. `skipped` is the pacer dropping surplus
- * frames *without* reading them back, which is the optimisation working — it is normal and
- * is only mentioned when it happens.
+ * A drop means the GPU handover or encoder queue was full. Pacing skips are
+ * expected when a display offers more frames than the recorder needs.
  */
 export function describeFrames(status: RecordingStatus | null): string | null {
   if (status === null) return null;
   const parts: string[] = [];
   if (status.dropped > 0) {
     parts.push(
-      `${status.dropped} frame${status.dropped === 1 ? '' : 's'} dropped by the encoder — ` +
-        `this machine is not keeping up with the ${status.effective_fps}fps it declared`,
+      `${status.dropped} frame${status.dropped === 1 ? '' : 's'} dropped at ${status.effective_fps} fps. ` +
+        'If the count keeps rising, lower the frame rate or output resolution',
     );
   }
   if (status.skipped > 0) {

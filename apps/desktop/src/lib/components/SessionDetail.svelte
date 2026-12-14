@@ -1,17 +1,10 @@
 <script lang="ts">
-  /**
-   * One session: what it is, its timeline, and the range to cut a clip out of.
-   *
-   * This is a **range picker**, not a player. A session file is one long recording and
-   * `ClipDetail` is where a clip is played; what a session's timeline is for is choosing the
-   * part worth keeping, which is why the markers are drawn here — they are the reason to
-   * scrub a session at all, and they arrive measured on the same media clock the range is.
-   *
-   * The cursor is not playback: it is where the last marker click landed, so the timeline
-   * shows what a click did. Nothing here pretends to play, and there is no `<video>` to
-   * drive.
-   */
+  // Review, playback and lossless cuts share one cursor on the recording's media clock.
   import Icon from './Icon.svelte';
+  import VisualReview from './VisualReview.svelte';
+  import SessionAnalytics from './SessionAnalytics.svelte';
+  import { errorMessage, type ClipSource } from '../ipc';
+  import { annotationLabel } from '../visual';
   import HighlightBuilder from './HighlightBuilder.svelte';
   import MarkerCounts from './MarkerCounts.svelte';
   import MatchTimeline from './MatchTimeline.svelte';
@@ -31,6 +24,8 @@
 
   interface Props {
     session: SessionView;
+    source?: ClipSource;
+    onMarkersChanged?: () => void;
     /** The session's markers, in the store's media-time order. */
     events: SessionEvent[];
     /** The session split into matches (Full Match segments). */
@@ -44,7 +39,7 @@
   }
 
   let {
-    session, events, matches, busy, onExtract, onExtractMatch, onExtractHighlights, onFavourite, onDelete,
+    session, source, onMarkersChanged = () => {}, events, matches, busy, onExtract, onExtractMatch, onExtractHighlights, onFavourite, onDelete,
   }: Props = $props();
 
   /**
@@ -56,8 +51,12 @@
    * concatenated, so a view watching a recording finish sees it go from unknown to real.
    */
   let range = $state<TrimRange>({ startMs: 0, endMs: 0 });
-  /** Where the last marker click put the cursor. Not playback — see the header note. */
   let cursorMs = $state(0);
+  let watch = $state(false);
+  let video = $state<HTMLVideoElement>();
+  let playing = $state(false);
+  let videoUrl = $state('');
+  let videoError = $state('');
 
   const blocker = $derived(extractionBlocker(session));
   const extractable = $derived(canExtract(session));
@@ -69,6 +68,50 @@
    * not offered here either, and the reason is shown rather than discovered as an error.
    */
   const validation = $derived(validateRange(range, session.durationMs));
+
+  // Resolve a single recording only when the user asks to play it. Refreshing
+  // a favourite or re-reading annotations must leave the player in place.
+  const key = $derived(session.id);
+  const started = $derived(session.startedAtMs);
+  $effect(() => {
+    videoUrl = '';
+    videoError = '';
+    playing = false;
+    if (!watch || !source || !extractable) return;
+    const ipc = source;
+    let stale = false;
+    ipc.sessionVideo(key, started)
+      .then((path) => { if (!stale) videoUrl = ipc.assetUrl(path); })
+      .catch((e) => { if (!stale) videoError = errorMessage(e); });
+    return () => { stale = true; };
+  });
+
+  $effect(() => {
+    const player = video;
+    return () => { if (player && !player.paused) player.pause(); };
+  });
+
+  function seek(ms: number) {
+    cursorMs = Math.max(0, Math.min(session.durationMs, Math.round(ms)));
+    if (video && video.readyState >= 1) {
+      video.pause();
+      video.currentTime = Math.min(video.duration, cursorMs / 1000);
+    }
+  }
+
+  function syncCursor() {
+    if (video && !video.seeking && video.readyState >= 1) {
+      cursorMs = Math.min(session.durationMs, Math.round(video.currentTime * 1000));
+    }
+  }
+
+  // During playback timeupdate can lag several frames behind the actual click.
+  function setEndpoint(edge: keyof TrimRange) {
+    if (!video || video.seeking || video.readyState < 1) return;
+    syncCursor();
+    const next = { ...range, [edge]: cursorMs };
+    if (validateRange(next, session.durationMs).ok) range = next;
+  }
 
   /** Cut the selection, but only one the command will accept. */
   function extract() {
@@ -103,6 +146,21 @@
    * of the safeguard, next to a Favourite button that is harmless to hit.
    */
   let confirmingDelete = $state(false);
+
+  let removing = $state(false);
+  let markerError = $state('');
+  const editable = $derived(!!source && events.some((event) => annotationLabel(event) !== null));
+
+  async function removeMarker(id: number) {
+    if (!source || busy || removing) return;
+    removing = true;
+    markerError = '';
+    try {
+      await source.editMarkers(session.id, session.startedAtMs, [], [id]);
+      onMarkersChanged();
+    } catch (e) { markerError = errorMessage(e); }
+    finally { removing = false; }
+  }
 
   function confirmDelete() {
     confirmingDelete = false;
@@ -164,6 +222,14 @@
     {/if}
   </section>
 
+  {#if session.hasLength && !session.running}
+    <SessionAnalytics {events} {matches} durationMs={session.durationMs} game={session.game}
+      onSeek={seek} />
+  {/if}
+  {#if source && extractable && session.hasLength}
+    <VisualReview {session} {source} {busy} {cursorMs} {playing} onSeek={seek} onChanged={onMarkersChanged} />
+  {/if}
+
   {#if extractable && session.hasLength && events.length}
     <HighlightBuilder
       {events}
@@ -183,14 +249,45 @@
   />
 
   <div class="card">
-    <h3>Extract a range</h3>
+    <div class="totals">
+      <h3>Extract a range</h3>
+      {#if source && extractable}
+        <button type="button" class="ghost" aria-expanded={watch} onclick={() => (watch = !watch)}>
+          {watch ? 'Close player' : 'Watch session'}
+        </button>
+      {/if}
+    </div>
+    {#if watch && source && extractable}
+      {#if videoError}
+        <p role="alert" class="invalid">{videoError}</p>
+      {:else if videoUrl}
+        <!-- svelte-ignore a11y_media_has_caption (A private local recording has no caption track.) -->
+        <video bind:this={video} src={videoUrl} controls muted playsinline preload="metadata"
+          aria-label="Session recording" onloadedmetadata={() => seek(cursorMs)}
+          onplay={() => (playing = true)} onpause={() => { playing = false; syncCursor(); }}
+          ontimeupdate={syncCursor} onseeked={syncCursor}
+          onerror={() => {
+            playing = false;
+            videoError = 'This recording could not play. Check the file and Windows video codecs. You can still select a range.';
+          }}></video>
+        <div class="toolbar">
+          <button type="button" disabled={!validateRange({ ...range, startMs: cursorMs }, session.durationMs).ok}
+            onclick={() => setEndpoint('startMs')}>Set start here</button>
+          <button type="button" disabled={!validateRange({ ...range, endMs: cursorMs }, session.durationMs).ok}
+            onclick={() => setEndpoint('endMs')}>Set end here</button>
+          <span class="num muted">{formatPrecise(cursorMs)}</span>
+        </div>
+      {:else}
+        <span class="muted" role="status">Opening recording…</span>
+      {/if}
+    {/if}
     {#if session.hasLength}
       <Timeline
         durationMs={session.durationMs}
         playheadMs={cursorMs}
         {range}
         markers={events}
-        onSeek={(ms) => (cursorMs = ms)}
+        onSeek={seek}
         onRangeChange={(next) => (range = next)}
       />
     {:else}
@@ -234,10 +331,11 @@
   {#if events.length > 0}
     <section class="card">
       <h3>Markers</h3>
+      {#if markerError}<p class="invalid" role="alert">{markerError}</p>{/if}
       <table class="markers">
         <caption class="muted">Every marker on this session, in media time.</caption>
         <thead>
-          <tr><th>Marker</th><th>At</th><th>Clip</th></tr>
+          <tr><th>Marker</th><th>At</th><th>Clip</th>{#if editable}<th>Review</th>{/if}</tr>
         </thead>
         <tbody>
           {#each events as event (event.id)}
@@ -246,8 +344,26 @@
                 <span class="dot" style:background={markerColor(event.kind)} aria-hidden="true"></span>
                 {markerLabel(event.kind)}
               </td>
-              <td class="mono">{formatPrecise(event.offset_ms)}</td>
+              <td class="mono">
+                {#if watch && videoUrl && !videoError}
+                  <button type="button" class="ghost num" onclick={() => seek(event.offset_ms)}>
+                    {formatPrecise(event.offset_ms)}
+                  </button>
+                {:else}
+                  {formatPrecise(event.offset_ms)}
+                {/if}
+              </td>
               <td class="mono muted">{event.clip_id === null ? '—' : `#${event.clip_id}`}</td>
+              {#if editable}
+                {@const label = annotationLabel(event)}
+                <td>
+                  {#if label}
+                    <span class="muted">{label}</span>
+                    <button class="ghost" type="button" disabled={busy || removing} onclick={() => removeMarker(event.id)}
+                      aria-label="Remove {markerLabel(event.kind)} marker at {formatPrecise(event.offset_ms)}">Remove</button>
+                  {/if}
+                </td>
+              {/if}
             </tr>
           {/each}
         </tbody>
@@ -263,6 +379,14 @@
 </section>
 
 <style>
+  video {
+    display: block;
+    width: 100%;
+    max-height: 45vh;
+    background: #000;
+    border-radius: var(--r-lg);
+  }
+
   .detail {
     display: flex;
     flex-direction: column;

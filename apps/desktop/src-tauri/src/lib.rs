@@ -17,8 +17,13 @@ pub mod clip_files;
 pub mod commands;
 pub mod config;
 pub mod health;
+mod library_transfer;
 mod log_file;
+mod notifications;
+mod overlay;
 pub mod paths;
+mod review;
+mod setup_transfer;
 mod window_focus;
 
 use background::{
@@ -30,7 +35,7 @@ use commands::{
     RecorderHost, RecordingStatusDto, SessionDto, SessionEventDto, StorageConfigView, StorageStats,
     ThumbnailRef, UpdatePreparationDto,
 };
-use config::{BackgroundConfig, RecordingConfig, StorageConfig};
+use config::{BackgroundConfig, StorageConfig};
 use replayed_media::FfmpegBinaries;
 use replayed_recorder::GsiBinding;
 use replayed_store::Store;
@@ -43,7 +48,7 @@ use tauri::menu::{MenuBuilder, MenuItem, MenuItemBuilder};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent, Wry};
 
-/// The one window this application has (`tauri.conf.json` declares it).
+/// The review window declared in `tauri.conf.json`. Overlays are opt-in and ephemeral.
 const MAIN_WINDOW: &str = "main";
 
 /// How often the tray re-derives itself from the recorder.
@@ -57,6 +62,12 @@ pub struct AppState {
     /// The SQLite index the CLI writes and this shell reads. Behind a `Mutex` because
     /// `rusqlite::Connection` is `Send` but not `Sync`, and commands can run on several threads.
     store: Mutex<Store>,
+    review: review::Review,
+    transfer: Arc<review::JobSlot>,
+    /// Only a complete, successful registration owns chords during validation.
+    installed_hotkeys: std::sync::OnceLock<BackgroundConfig>,
+    overlay: overlay::Control,
+    notifications: notifications::Preferences,
     /// `None` when ffmpeg could not be found: the list and storage panel still work, and the two
     /// commands that need ffmpeg report why they cannot.
     bins: Option<FfmpegBinaries>,
@@ -246,6 +257,11 @@ impl AppState {
         );
         Ok(Self {
             store: Mutex::new(store),
+            review: review::Review::default(),
+            transfer: Arc::default(),
+            installed_hotkeys: std::sync::OnceLock::new(),
+            overlay: overlay::Control::default(),
+            notifications: notifications::Preferences::default(),
             bins,
             paths: Mutex::new(paths),
             storage: Mutex::new(storage),
@@ -637,6 +653,10 @@ fn storage_stats(state: State<'_, AppState>) -> Result<StorageStats, CommandErro
 /// the one place the shell rewrites the index from the filesystem's evidence.
 #[tauri::command(async, rename_all = "snake_case")]
 fn prune_missing(state: State<'_, AppState>) -> Result<PruneOutcome, CommandError> {
+    let _job = state.transfer.begin(
+        0,
+        "Finish the current library operation before removing entries.",
+    )?;
     state.with_deps(commands::prune_missing)
 }
 
@@ -644,19 +664,20 @@ fn prune_missing(state: State<'_, AppState>) -> Result<PruneOutcome, CommandErro
 fn set_clip_trashed(
     state: State<'_, AppState>,
     id: i64,
+    created_at_ms: i64,
     trashed: bool,
 ) -> Result<(), CommandError> {
-    state.with_deps(|deps| commands::set_clip_trashed(deps, id, trashed))
+    state.with_deps(|deps| commands::set_clip_trashed(deps, id, created_at_ms, trashed))
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
 fn update_collection(
     state: State<'_, AppState>,
-    ids: Vec<i64>,
+    sources: Vec<(i64, i64)>,
     name: String,
     add: bool,
 ) -> Result<(), CommandError> {
-    state.with_deps(|deps| commands::update_collection(deps, &ids, &name, add))
+    state.with_deps(|deps| commands::update_collection(deps, &sources, &name, add))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -670,13 +691,35 @@ async fn assemble_sequence(
     .await
 }
 
+/// Explicit, cancellable conversion to one canvas for differently formatted cuts.
+#[tauri::command(rename_all = "snake_case")]
+async fn render_sequence(
+    app: AppHandle,
+    cuts: Vec<commands::sequence::Cut>,
+    framing: commands::sequence::Framing,
+    job_id: u32,
+) -> Result<Option<ClipDto>, CommandError> {
+    let job = app.state::<AppState>().transfer.begin(
+        job_id,
+        "Finish the current library operation before rendering.",
+    )?;
+    blocking(&app, move |state| {
+        state.with_deps_detached(|deps| {
+            commands::sequence::render_sequence(deps, &cuts, framing, &|| {
+                job.cancelled().load(Ordering::Acquire)
+            })
+        })
+    })
+    .await
+}
+
 /// Combine whole clips into one file, losslessly.
 ///
 /// Runs ffmpeg over every clip, so it is off the UI thread and holds no lock while it runs.
 #[tauri::command(rename_all = "snake_case")]
-async fn combine_clips(app: AppHandle, ids: Vec<i64>) -> Result<ClipDto, CommandError> {
+async fn combine_clips(app: AppHandle, sources: Vec<(i64, i64)>) -> Result<ClipDto, CommandError> {
     blocking(&app, move |state| {
-        state.with_deps_detached(|deps| commands::combine_clips(deps, &ids))
+        state.with_deps_detached(|deps| commands::combine_clips(deps, &sources))
     })
     .await
 }
@@ -685,9 +728,10 @@ async fn combine_clips(app: AppHandle, ids: Vec<i64>) -> Result<ClipDto, Command
 async fn clip_audio_layout(
     app: AppHandle,
     id: i64,
+    created_at_ms: i64,
 ) -> Result<commands::ClipAudioLayout, CommandError> {
     blocking(&app, move |state| {
-        state.with_deps_detached(|deps| commands::clip_audio_layout(deps, id))
+        state.with_deps_detached(|deps| commands::clip_audio_layout(deps, id, created_at_ms))
     })
     .await
 }
@@ -697,13 +741,125 @@ async fn clip_audio_layout(
 async fn export_clip(
     app: AppHandle,
     id: i64,
+    created_at_ms: i64,
     preset: String,
     audio: Option<commands::ExportAudioMix>,
+    video: Option<commands::ExportVideoEdits>,
 ) -> Result<ExportOutcome, CommandError> {
     blocking(&app, move |state| {
-        state.with_deps_detached(|deps| commands::export_clip(deps, id, &preset, audio))
+        state.with_deps_detached(|deps| {
+            commands::export_clip(deps, id, created_at_ms, &preset, audio, video)
+        })
     })
     .await
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+fn list_missing(
+    state: State<'_, AppState>,
+) -> Result<Vec<commands::MissingRecording>, CommandError> {
+    state.with_deps_detached(commands::list_missing)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn reconnect_recording(
+    app: AppHandle,
+    selection: library_transfer::MissingSelection,
+    job_id: u32,
+    progress: tauri::ipc::Channel<(u64, u64)>,
+) -> Result<bool, CommandError> {
+    let owner = app.clone();
+    let job = app.state::<AppState>().transfer.begin(
+        job_id,
+        "A library transfer or folder change is in progress.",
+    )?;
+    blocking(&app, move |state| {
+        library_transfer::reconnect(state, &owner, selection, job, progress)
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn transfer_library(
+    app: AppHandle,
+    operation: library_transfer::Operation,
+    job_id: u32,
+    progress: tauri::ipc::Channel<(u64, u64)>,
+) -> Result<Option<library_transfer::Report>, CommandError> {
+    let owner = app.clone();
+    let transfer = app.state::<AppState>().transfer.begin(
+        job_id,
+        "A library transfer or folder change is in progress.",
+    )?;
+    blocking(&app, move |state| {
+        library_transfer::run(state, &owner, operation, transfer, progress)
+    })
+    .await
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+fn cancel_transfer(state: State<'_, AppState>, job_id: u32) {
+    state.transfer.cancel(Some(job_id));
+}
+
+/// Only a native picker may choose the input. The original path never enters
+/// the webview or its asset scope. Only the newly indexed copy can be played.
+#[tauri::command(rename_all = "snake_case")]
+async fn import_clip(app: AppHandle, job_id: u32) -> Result<Option<ClipDto>, CommandError> {
+    use tauri_plugin_dialog::{DialogExt, FilePath};
+    let dialog = app.clone();
+    // Keep the approved clips directory stable until the imported copy is indexed.
+    let import = app.state::<AppState>().transfer.begin(
+        job_id,
+        "A library transfer or folder change is in progress.",
+    )?;
+    blocking(&app, move |state| {
+        if import.cancelled().load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let choice = dialog
+            .dialog()
+            .file()
+            .set_title("Copy a local H.264 MP4 into the library")
+            .add_filter("MP4 video", &["mp4"])
+            .blocking_pick_file();
+        let path = match choice {
+            None => return Ok(None),
+            Some(FilePath::Path(path)) => path,
+            _ => {
+                return Err(CommandError::new(
+                    ErrorCode::InvalidInput,
+                    "Choose a local MP4 file.",
+                ))
+            }
+        };
+        if import.cancelled().load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let result =
+            state.with_deps_detached(|deps| commands::import_clip(deps, &path, import.cancelled()));
+        match result {
+            Err(_) if import.cancelled().load(Ordering::Acquire) => Ok(None),
+            other => other.map(Some),
+        }
+    })
+    .await
+}
+
+/// The user chose to keep every source referenced by this edit.
+#[tauri::command(async, rename_all = "snake_case")]
+fn protect_project_sources(
+    state: State<'_, AppState>,
+    sources: Vec<(i64, i64)>,
+) -> Result<(), CommandError> {
+    state.with_deps(|deps| {
+        deps.store.protect_project_sources(&sources).map_err(|e| {
+            CommandError::new(
+                ErrorCode::Store,
+                format!("Could not protect this project. {e:#}"),
+            )
+        })
+    })
 }
 
 /// Mark a clip as a favourite, or clear it.
@@ -711,9 +867,10 @@ async fn export_clip(
 fn set_favourite(
     state: State<'_, AppState>,
     id: i64,
+    created_at_ms: i64,
     favourite: bool,
 ) -> Result<ClipDto, CommandError> {
-    state.with_deps(|deps| commands::set_favourite(deps, id, favourite))
+    state.with_deps(|deps| commands::set_favourite(deps, id, created_at_ms, favourite))
 }
 
 /// Rename a clip (its display title; the file keeps its name). Blank clears the title.
@@ -721,9 +878,10 @@ fn set_favourite(
 fn set_clip_title(
     state: State<'_, AppState>,
     id: i64,
+    created_at_ms: i64,
     title: String,
 ) -> Result<ClipDto, CommandError> {
-    state.with_deps(|deps| commands::set_clip_title(deps, id, &title))
+    state.with_deps(|deps| commands::set_clip_title(deps, id, created_at_ms, &title))
 }
 
 /// Replace a clip's tags.
@@ -731,9 +889,10 @@ fn set_clip_title(
 fn set_clip_tags(
     state: State<'_, AppState>,
     id: i64,
+    created_at_ms: i64,
     tags: Vec<String>,
 ) -> Result<ClipDto, CommandError> {
-    state.with_deps(|deps| commands::set_clip_tags(deps, id, &tags))
+    state.with_deps(|deps| commands::set_clip_tags(deps, id, created_at_ms, &tags))
 }
 
 /// Put the clip's file on the system clipboard, as a file.
@@ -741,9 +900,13 @@ fn set_clip_tags(
 /// On the blocking pool because it waits for PowerShell: the call blocks until the child process
 /// is done, and neither the window nor the runtime's workers may stop while it does.
 #[tauri::command(rename_all = "snake_case")]
-async fn copy_clip_to_clipboard(app: AppHandle, id: i64) -> Result<(), CommandError> {
+async fn copy_clip_to_clipboard(
+    app: AppHandle,
+    id: i64,
+    created_at_ms: i64,
+) -> Result<(), CommandError> {
     blocking(&app, move |state| {
-        let path = state.with_deps(|deps| commands::clip_file(deps, id))?;
+        let path = state.with_deps(|deps| commands::clip_file(deps, id, created_at_ms))?;
         clip_files::copy_file_to_clipboard(&path)
             .map_err(|msg| CommandError::new(commands::ErrorCode::Io, msg))
     })
@@ -769,8 +932,12 @@ fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
 
 /// Show the clip's file in the system file manager, selected where the platform allows.
 #[tauri::command(async, rename_all = "snake_case")]
-fn reveal_clip(state: State<'_, AppState>, id: i64) -> Result<(), CommandError> {
-    let path = state.with_deps(|deps| commands::clip_file(deps, id))?;
+fn reveal_clip(
+    state: State<'_, AppState>,
+    id: i64,
+    created_at_ms: i64,
+) -> Result<(), CommandError> {
+    let path = state.with_deps(|deps| commands::clip_file(deps, id, created_at_ms))?;
     reveal_in_file_manager(&path).map_err(|msg| CommandError::new(commands::ErrorCode::Io, msg))
 }
 
@@ -843,8 +1010,9 @@ fn drag_clip_out(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     id: i64,
+    created_at_ms: i64,
 ) -> Result<(), CommandError> {
-    let path = state.with_deps_detached(|deps| commands::clip_file(deps, id))?;
+    let path = state.with_deps_detached(|deps| commands::clip_file(deps, id, created_at_ms))?;
     start_native_drag(&window, path)
 }
 
@@ -886,11 +1054,14 @@ fn start_native_drag(_window: &tauri::WebviewWindow, _path: PathBuf) -> Result<(
 async fn trim_clip(
     app: AppHandle,
     id: i64,
+    created_at_ms: i64,
     start_ms: u64,
     end_ms: u64,
 ) -> Result<ClipDto, CommandError> {
     blocking(&app, move |state| {
-        state.with_deps_detached(|deps| commands::trim_clip(deps, id, start_ms, end_ms))
+        state.with_deps_detached(|deps| {
+            commands::trim_clip(deps, id, created_at_ms, start_ms, end_ms)
+        })
     })
     .await
 }
@@ -910,8 +1081,12 @@ async fn thumbnail(app: AppHandle, id: i64, at_ms: u64) -> Result<ThumbnailRef, 
 
 /// Delete a clip: the row first, then the file.
 #[tauri::command(async, rename_all = "snake_case")]
-fn delete_clip(state: State<'_, AppState>, id: i64) -> Result<DeleteOutcome, CommandError> {
-    state.with_deps(|deps| commands::delete_clip(deps, id))
+fn delete_clip(
+    state: State<'_, AppState>,
+    id: i64,
+    created_at_ms: i64,
+) -> Result<DeleteOutcome, CommandError> {
+    state.with_deps(|deps| commands::delete_clip(deps, id, created_at_ms))
 }
 
 // -- sessions ----------------------------------------------------------------------------
@@ -957,10 +1132,175 @@ fn session_matches(
 async fn extract_match(
     app: AppHandle,
     session_id: i64,
+    started_at_ms: i64,
     match_index: usize,
 ) -> Result<ClipDto, CommandError> {
     blocking(&app, move |state| {
-        state.with_deps_detached(|deps| commands::extract_match(deps, session_id, match_index))
+        state.with_deps_detached(|deps| {
+            commands::extract_match(deps, session_id, started_at_ms, match_index)
+        })
+    })
+    .await
+}
+
+/// Grant only this checked file for the lifetime of the app, never its parent.
+#[tauri::command(rename_all = "snake_case")]
+async fn session_video(
+    app: AppHandle,
+    session_id: i64,
+    started_at_ms: i64,
+) -> Result<String, CommandError> {
+    let owner = app.clone();
+    blocking(&app, move |state| {
+        let path = state.with_deps_detached(|deps| {
+            commands::session_video_path(deps, session_id, started_at_ms)
+        })?;
+        let scope = owner.asset_protocol_scope();
+        scope.allow_file(&path).map_err(|e| {
+            CommandError::new(ErrorCode::Io, format!("Could not open this recording. {e}"))
+        })?;
+        if !scope.is_allowed(&path) {
+            return Err(CommandError::new(
+                ErrorCode::InvalidInput,
+                "Access to this recording is restricted.",
+            ));
+        }
+        Ok(path.to_string_lossy().into_owned())
+    })
+    .await
+}
+
+/// Return only the requested preview without granting any new playback access.
+#[tauri::command(rename_all = "snake_case")]
+async fn session_frame(
+    app: AppHandle,
+    session_id: i64,
+    started_at_ms: i64,
+    at_ms: u64,
+) -> Result<tauri::ipc::Response, CommandError> {
+    blocking(&app, move |state| {
+        state.review.still(|| {
+            state.with_deps_detached(|deps| {
+                commands::visual::preview_frame(deps, session_id, started_at_ms, at_ms)
+                    .map(tauri::ipc::Response::new)
+            })
+        })
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn sample_visual(
+    app: AppHandle,
+    session_id: i64,
+    started_at_ms: i64,
+    at_ms: u64,
+    region: commands::visual::VisualRegion,
+) -> Result<commands::visual::VisualTemplate, CommandError> {
+    blocking(&app, move |state| {
+        state.review.still(|| {
+            state.with_deps_detached(|deps| {
+                commands::visual::sample_visual(deps, session_id, started_at_ms, at_ms, region)
+            })
+        })
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)] // The IPC arguments mirror the session scan controls.
+async fn scan_visual(
+    app: AppHandle,
+    session_id: i64,
+    started_at_ms: i64,
+    job_id: u32,
+    templates: Vec<commands::visual::VisualTemplate>,
+    threshold: u8,
+    cooldown_ms: u64,
+    progress: tauri::ipc::Channel<u8>,
+) -> Result<Vec<commands::visual::VisualHit>, CommandError> {
+    // Reserve before queuing the worker so an immediate Cancel finds its job.
+    let job = app
+        .state::<AppState>()
+        .review
+        .scans
+        .begin(
+            job_id,
+            "A session scan is already running. Wait for it to finish or cancel it.",
+        )
+        .map_err(|e| CommandError::new(ErrorCode::ScanBusy, e.message))?;
+    blocking(&app, move |state| {
+        let recording_error = || {
+            CommandError::new(
+                ErrorCode::RecordingActive,
+                "Stop recording before scanning a session.",
+            )
+        };
+        if state.recorder.status()?.running {
+            return Err(recording_error());
+        }
+        let result = state.with_deps_detached(|deps| {
+            commands::visual::scan_visual(
+                deps,
+                session_id,
+                started_at_ms,
+                templates,
+                (threshold, cooldown_ms),
+                job.cancelled(),
+                |value| {
+                    if !matches!(state.recorder.status(),Ok(status) if !status.running) {
+                        state.review.scans.interrupt_for_recording();
+                    } else if progress.send(value).is_err() {
+                        job.cancelled().store(true, Ordering::Release);
+                    }
+                },
+            )
+        });
+        if job.interrupted() {
+            Err(recording_error())
+        } else {
+            result
+        }
+    })
+    .await
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+fn cancel_visual(state: State<'_, AppState>, job_id: u32) -> Result<(), CommandError> {
+    state.review.scans.cancel(Some(job_id));
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn edit_markers(
+    app: AppHandle,
+    session_id: i64,
+    started_at_ms: i64,
+    additions: Vec<review::Annotation>,
+    remove_ids: Vec<i64>,
+) -> Result<usize, CommandError> {
+    blocking(&app, move |state| {
+        state.with_deps_detached(|deps| {
+            if additions.len() + remove_ids.len() > 1024 {
+                return Err(CommandError::new(
+                    ErrorCode::InvalidInput,
+                    "Select at most 1024 markers.",
+                ));
+            }
+            let marks = additions
+                .iter()
+                .map(|mark| replayed_store::review::Mark {
+                    kind: &mark.kind,
+                    offset_ms: mark.offset_ms,
+                    confidence: mark.confidence,
+                })
+                .collect::<Vec<_>>();
+            deps.store
+                .edit_review_markers(session_id, started_at_ms, &marks, &remove_ids)
+                .map_err(|e| {
+                    CommandError::new(ErrorCode::Store, format!("Could not update markers. {e:#}"))
+                })
+        })
     })
     .await
 }
@@ -970,6 +1310,7 @@ async fn extract_match(
 async fn extract_highlights(
     app: AppHandle,
     session_id: i64,
+    started_at_ms: i64,
     match_index: Option<usize>,
     kinds: Vec<String>,
     before_secs: u64,
@@ -980,6 +1321,7 @@ async fn extract_highlights(
             commands::extract_highlights(
                 deps,
                 session_id,
+                started_at_ms,
                 match_index,
                 &kinds,
                 before_secs,
@@ -995,9 +1337,12 @@ async fn extract_highlights(
 fn set_session_favourite(
     state: State<'_, AppState>,
     session_id: i64,
+    started_at_ms: i64,
     favourite: bool,
 ) -> Result<SessionDto, CommandError> {
-    state.with_deps(|deps| commands::set_session_favourite(deps, session_id, favourite))
+    state.with_deps(|deps| {
+        commands::set_session_favourite(deps, session_id, started_at_ms, favourite)
+    })
 }
 
 /// Delete a session: the row first, then its segments and its recorded file.
@@ -1008,9 +1353,10 @@ fn set_session_favourite(
 async fn delete_session(
     app: AppHandle,
     session_id: i64,
+    started_at_ms: i64,
 ) -> Result<DeleteSessionOutcome, CommandError> {
     blocking(&app, move |state| {
-        state.with_deps_detached(|deps| commands::delete_session(deps, session_id))
+        state.with_deps_detached(|deps| commands::delete_session(deps, session_id, started_at_ms))
     })
     .await
 }
@@ -1022,11 +1368,14 @@ async fn delete_session(
 async fn extract_clip(
     app: AppHandle,
     session_id: i64,
+    started_at_ms: i64,
     start_ms: u64,
     end_ms: u64,
 ) -> Result<ClipDto, CommandError> {
     blocking(&app, move |state| {
-        state.with_deps_detached(|deps| commands::extract_clip(deps, session_id, start_ms, end_ms))
+        state.with_deps_detached(|deps| {
+            commands::extract_clip(deps, session_id, started_at_ms, start_ms, end_ms)
+        })
     })
     .await
 }
@@ -1054,11 +1403,17 @@ async fn extract_clip(
 /// Start recording through the shared engine.
 #[tauri::command(rename_all = "snake_case")]
 async fn start_recording(app: AppHandle) -> Result<RecordingStatusDto, CommandError> {
-    blocking(&app, |state| {
-        // Read at start time, not window-open time: a capture-only mistake must not stop the review
-        // pane from opening (see `config.rs`).
-        let settings = RecordingConfig::load(&state.recorder.config_path())?;
-        state.recorder.start(&settings)
+    blocking(&app, |state| state.recorder.start_from_config()).await
+}
+
+/// A single full session, independent of automatic recording preferences.
+#[tauri::command(rename_all = "snake_case")]
+async fn start_screen_recording(
+    app: AppHandle,
+    desktop_audio: bool,
+) -> Result<RecordingStatusDto, CommandError> {
+    blocking(&app, move |state| {
+        state.recorder.start_screen(desktop_audio)
     })
     .await
 }
@@ -1088,6 +1443,9 @@ async fn prepare_for_update(
     stop_recording: bool,
 ) -> Result<UpdatePreparationDto, CommandError> {
     blocking(&app, move |state| {
+        let _idle = state
+            .transfer
+            .begin(0, "Finish the import or library transfer before updating.")?;
         state.recorder.prepare_for_update(stop_recording)
     })
     .await
@@ -1175,6 +1533,10 @@ async fn install_update(
         .await
         .map_err(|err| CommandError::new(ErrorCode::Io, err.to_string()))?;
     blocking(&app, move |state| {
+        // A transfer can start after preparation while the installer downloads.
+        let _idle = state
+            .transfer
+            .begin(0, "Finish the import or library transfer before updating.")?;
         state.recorder.install_if_idle(|| {
             update
                 .install(bytes)
@@ -1186,8 +1548,79 @@ async fn install_update(
 
 /// The live recording status. Answers "not running" before anything has been started.
 #[tauri::command(rename_all = "snake_case")]
-async fn recording_status(state: State<'_, AppState>) -> Result<RecordingStatusDto, CommandError> {
-    state.recorder.status()
+async fn recording_status(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<RecordingStatusDto, CommandError> {
+    let status = state.recorder.status()?;
+    Ok(status_for_window(window.label(), status))
+}
+
+fn status_for_window(label: &str, mut status: RecordingStatusDto) -> RecordingStatusDto {
+    // Recorder diagnostics can contain paths and device details. The overlay
+    // needs only a failure indicator, even when a camera window is active.
+    if label != MAIN_WINDOW {
+        status.active_session = None;
+        status.error = status.error.map(|_| "Recording stopped".to_owned());
+        status.ended = None;
+    }
+    status
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+fn dashboard_info(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<overlay::DashboardInfo, CommandError> {
+    state.overlay.dashboard_info(&state, window.label())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn dashboard_action(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    run_id: u64,
+    action: overlay::DashboardAction,
+) -> Result<(), CommandError> {
+    blocking(&app, move |state| {
+        state
+            .overlay
+            .dashboard_action(state, window.label(), run_id, action)
+    })
+    .await
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+fn overlay_options(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<overlay::Options, CommandError> {
+    state.overlay.options(&app)
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+fn set_overlay(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    placement: Option<overlay::Placement>,
+) -> Result<(), CommandError> {
+    state.overlay.change(&app, placement)
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+fn camera_overlay_ready(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), CommandError> {
+    state.overlay.ready(&window)
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+fn camera_overlay_lost(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), CommandError> {
+    state.overlay.lost(&window)
 }
 
 /// Take a clip now: wait for the post-roll, splice it losslessly, index it.
@@ -1272,6 +1705,7 @@ fn update_encoder_settings(
     state: State<'_, AppState>,
     settings: serde_json::Map<String, serde_json::Value>,
 ) -> Result<EncoderSettings, CommandError> {
+    let _transition = state.recorder().settings_transition();
     commands::update_encoder_settings(&state.config_path(), settings)
 }
 
@@ -1343,6 +1777,20 @@ fn get_settings(state: State<'_, AppState>) -> Result<commands::SettingsDto, Com
     commands::read_settings(&state.app_data_dir, &state.config_path())
 }
 
+#[tauri::command(rename_all = "snake_case")]
+async fn export_setup(app: AppHandle) -> Result<Option<String>, CommandError> {
+    let owner = app.clone();
+    blocking(&app, move |state| setup_transfer::export(state, &owner)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn preview_setup(
+    app: AppHandle,
+) -> Result<Option<setup_transfer::PortableSetup>, CommandError> {
+    let owner = app.clone();
+    blocking(&app, move |_| setup_transfer::preview(&owner)).await
+}
+
 /// The active microphones and outputs, for the device pickers. Empty off Windows.
 ///
 /// Listed on a thread of its own: enumeration takes a COM apartment, and the UI thread's is not
@@ -1377,6 +1825,41 @@ fn capture_displays(
     })
 }
 
+/// Only the image name is used for process matching. Never run, read or grant
+/// file access to the selected program.
+#[tauri::command(async, rename_all = "snake_case")]
+fn choose_game_exe(app: AppHandle) -> Result<Option<String>, CommandError> {
+    use tauri_plugin_dialog::{DialogExt, FilePath};
+    match app
+        .dialog()
+        .file()
+        .set_title("Choose the game executable, without starting it")
+        .add_filter("Windows executable", &["exe"])
+        .blocking_pick_file()
+    {
+        None => Ok(None),
+        Some(FilePath::Path(path)) => game_exe_name(&path).map(Some),
+        Some(_) => Err(CommandError::new(
+            ErrorCode::InvalidInput,
+            "Choose a Windows .exe file.",
+        )),
+    }
+}
+
+fn game_exe_name(path: &Path) -> Result<String, CommandError> {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| {
+            s.trim() == *s && !s.contains([':', '/', '\\']) && !s.chars().any(char::is_control)
+        })
+        .filter(|s| s.len() > 4 && s.to_ascii_lowercase().ends_with(".exe"))
+        .ok_or_else(|| {
+            CommandError::new(ErrorCode::InvalidInput, "Choose the game's .exe file.")
+        })?;
+    Ok(name.to_owned())
+}
+
 /// Pick the clips directory, in the native folder picker, and approve it.
 ///
 /// The picker runs here rather than in the webview because its answer decides what the webview
@@ -1400,9 +1883,13 @@ fn choose_clips_dir(app: AppHandle, state: State<'_, AppState>) -> Result<String
 /// The picker runs on the main thread and the answer comes back on this one, so the command
 /// that waits for it must not be the UI thread's.
 fn pick_clips_folder(app: &AppHandle) -> Result<String, CommandError> {
+    pick_folder(app, "Choose the clips directory")
+}
+
+fn pick_folder(app: &AppHandle, title: &'static str) -> Result<String, CommandError> {
     use tauri_plugin_dialog::DialogExt;
     let (tx, rx) = std::sync::mpsc::channel();
-    let builder = app.dialog().file().set_title("Choose the clips directory");
+    let builder = app.dialog().file().set_title(title);
     builder.pick_folder(move |folder| {
         let _ = tx.send(folder);
     });
@@ -1415,7 +1902,7 @@ fn pick_clips_folder(app: &AppHandle) -> Result<String, CommandError> {
     let Some(folder) = picked else {
         return Err(CommandError::new(
             ErrorCode::InvalidInput,
-            "no folder was chosen, so the clips directory was not changed".to_string(),
+            "No folder was chosen. Settings are unchanged.",
         ));
     };
     let path = folder.into_path().map_err(|err| {
@@ -1451,37 +1938,31 @@ fn update_settings(
     // channel, so a directory it may name is a directory it may read. A path the user has not
     // approved is therefore asked for in the native folder picker, and what the user picks
     // there is what is written — the file is the user's own, and the next launch trusts it.
+    // A transfer must keep the same approved roots until every file is published.
+    let _changing_root = update
+        .clips_dir
+        .as_ref()
+        .map(|_| {
+            state.transfer.begin(
+                0,
+                "Finish the library transfer before changing the clips folder.",
+            )
+        })
+        .transpose()?;
     let mut update = update;
+    if update.warcraft_logs_enabled == Some(true) {
+        // This is a read-only log source. It must never enter the asset scope
+        // or become an approved clips root through this picker.
+        update.selected_warcraft_logs = Some(pick_folder(
+            &app,
+            "Choose World of Warcraft → _retail_ → Logs",
+        )?);
+    }
     if let Some(dir) = update.clips_dir.clone() {
         if !state.clips_dir_allowed(&dir) {
             let picked = pick_clips_folder(&app)?;
             state.approve_clips_root(Path::new(&picked));
             update.clips_dir = Some(picked);
-        }
-    }
-    // The clip hotkey is registered once, at startup. A change cannot take effect now, but a
-    // chord another application already owns must be refused *before* it is written: a saved
-    // chord that cannot install is a startup that reports a dead hotkey for ever after.
-    let installed_chord = state.hotkey().chord.clone();
-    let installed = state.hotkey().installed;
-    if let Some(chord) = update.clip_hotkey.clone() {
-        let check = commands::check_clip_hotkey(
-            &chord,
-            // Only a chord the process really holds is "in force"; a failed installation holds
-            // nothing, so the new value still has to be probed.
-            if installed {
-                Some(installed_chord.as_str())
-            } else {
-                None
-            },
-            replayed_events::hotkey::supported(),
-            replayed_events::hotkey::probe,
-        );
-        if let commands::HotkeyCheck::Taken(err) = check {
-            return Err(CommandError::new(
-                commands::ErrorCode::InvalidInput,
-                format!("the clip hotkey was not saved: {err}"),
-            ));
         }
     }
     // A directory the asset protocol was taken off earlier in this run stays unreadable until a
@@ -1490,6 +1971,9 @@ fn update_settings(
     if let Some(dir) = &update.clips_dir {
         state.check_clips_dir_not_withdrawn(dir)?;
     }
+    // Resolve the picker first, then serialize the running check, configuration
+    // write and live preferences with the recording snapshot taken on start.
+    let _transition = state.recorder().settings_transition();
     let running = state.recorder().is_active()?;
     // `update_settings_and_prepare` creates the new clips directory before it writes anything, so
     // what is left here, committing it to the running shell and re-scoping the asset protocol, is
@@ -1499,19 +1983,18 @@ fn update_settings(
         &state.config_path(),
         &update,
         running,
+        state.installed_hotkeys.get(),
     )?;
+    state.notifications.set(
+        outcome.settings.clip_notifications,
+        outcome.settings.event_notifications,
+    );
     if let Some(paths) = prepared {
         commit_clips_dir(&state, &app, paths, &outcome.settings.clips_dir)?;
     }
     // The file is written; now make Windows agree with it, and report what it said. Failing the
     // whole command would claim the setting was not saved, and it was — the next launch re-syncs
     // the registry anyway (see `background::sync_autostart`).
-    if update.clip_hotkey.is_some() {
-        outcome.hotkey = Some(commands::hotkey_change_note(
-            update.clip_hotkey.as_deref().unwrap_or_default(),
-            installed.then_some(installed_chord.as_str()),
-        ));
-    }
     if let Some(enabled) = update.start_with_system {
         outcome.autostart = Some(match std::env::current_exe() {
             Ok(exe) => commands::apply_autostart_update(enabled, &exe, background::apply_autostart),
@@ -1661,6 +2144,12 @@ fn open_state(
     Ok(state)
 }
 
+/// Keep the bundled assets and macOS Info.plist in one translation unit, even
+/// when the isolated review example links this library.
+pub fn desktop_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
+}
+
 /// Start the desktop application.
 ///
 /// No test calls this: it opens a window. Everything it wires together is verified through the
@@ -1770,6 +2259,11 @@ pub fn run() {
                 Some(error) => tracing::error!("the clip hotkey is NOT installed — {error}"),
                 None => tracing::info!("the clip hotkey {} is installed", hotkey_status.chord),
             }
+            if hotkey_status.installed {
+                if let Ok(cfg) = &background_cfg {
+                    let _ = state.installed_hotkeys.set(cfg.clone());
+                }
+            }
             state.set_hotkey(hotkey_status.clone());
 
             // Playback is served by Tauri's asset protocol, scoped to the clips directory; there is no
@@ -1786,11 +2280,17 @@ pub fn run() {
                     );
                 }
             }
-            // A toast and system sound whenever a clip lands, from any trigger. Best effort: a
+            if let Ok(prefs) = config::read_effective_settings(&state.config_path()) {
+                state.notifications.set(prefs.clip_notifications, prefs.event_notifications);
+            }
+            // An optional toast whenever a clip lands, from any trigger. Best effort: a
             // notification that cannot show is a warning, never a reason to lose the clip it announces.
             let notifier = app.handle().clone();
             state.recorder().on_clip_saved(move |clip| {
                 use tauri_plugin_notification::NotificationExt;
+                if !notifier.try_state::<AppState>().is_some_and(|s| s.notifications.clips()) {
+                    return;
+                }
                 let name = background::clip_file_name(&clip.path);
                 if let Err(err) = notifier
                     .notification()
@@ -1804,6 +2304,21 @@ pub fn run() {
                 }
             });
             app.manage(state);
+
+            // Camera consent lasts for one recording. These checks must keep running
+            // when the main window is hidden or the notification area is unavailable.
+            let guard = app.handle().clone();
+            std::thread::Builder::new()
+                .name("replayed-recording-guard".into())
+                .spawn(move || loop {
+                    std::thread::sleep(TRAY_POLL);
+                    let Some(state) = guard.try_state::<AppState>() else { break };
+                    let run = state.recorder().active_run_id();
+                    if run.is_some() {
+                        state.review.scans.interrupt_for_recording();
+                    }
+                    state.overlay.check_camera(&guard, run);
+                })?;
 
             if background_launch {
                 // Before the tray is wired, so its first refresh already sees a hidden window.
@@ -1845,21 +2360,41 @@ pub fn run() {
                 // A shell with no tray and no hotkey is still a review window, so this is a warning, not a
                 // refusal to start, but never silent.
                 tracing::error!("the tray and the hotkey thread were not installed: {err}");
+            } else if background_cfg.as_ref().is_ok_and(|cfg| cfg.watch_on_launch) {
+                // Arm only after the user has a working Stop control. A bad or
+                // disabled watch list must never become an immediate recording.
+                let state = app.state::<AppState>();
+                if let Err(err) = state.recorder().watch_at_launch() {
+                    tracing::error!("Could not watch for games at launch: {}", err.message);
+                }
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(overlay::restricted(tauri::generate_handler![
+            overlay_options,
+            dashboard_info,
+            dashboard_action,
+            set_overlay,
+            camera_overlay_ready,
+            camera_overlay_lost,
             list_clips,
             storage_stats,
             prune_missing,
+            list_missing,
+            reconnect_recording,
             combine_clips,
             assemble_sequence,
+            render_sequence,
             set_clip_trashed,
             update_collection,
             clip_audio_layout,
             export_clip,
             open_data_dir,
             screenshot_now,
+            transfer_library,
+            cancel_transfer,
+            import_clip,
+            protect_project_sources,
             set_favourite,
             set_clip_title,
             set_clip_tags,
@@ -1873,12 +2408,19 @@ pub fn run() {
             session_detail,
             session_events,
             session_matches,
+            session_video,
+            session_frame,
+            sample_visual,
+            scan_visual,
+            cancel_visual,
+            edit_markers,
             extract_match,
             extract_highlights,
             set_session_favourite,
             delete_session,
             extract_clip,
             start_recording,
+            start_screen_recording,
             stop_recording,
             prepare_for_update,
             check_update,
@@ -1887,10 +2429,13 @@ pub fn run() {
             clip_now,
             app_status,
             get_settings,
+            export_setup,
+            preview_setup,
             list_audio_devices,
             capture_displays,
             update_settings,
             choose_clips_dir,
+            choose_game_exe,
             health,
             gsi_targets,
             install_gsi_cfg,
@@ -1899,8 +2444,8 @@ pub fn run() {
             update_encoder_settings,
             encoder_status,
             log_from_frontend
-        ])
-        .build(tauri::generate_context!())
+        ]))
+        .build(desktop_context())
         .expect("error while building the replayed desktop shell");
     app.run(move |app, event| handle_run_event(app, &event, &exit_flushed));
 }
@@ -1938,6 +2483,10 @@ fn flush_recorder_for_exit(app: &AppHandle) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
+    state.review.scans.cancel(None);
+    if !state.transfer.close_and_wait(Duration::from_secs(5)) {
+        tracing::warn!("the native picker or library transfer did not close before exit");
+    }
     match state.recorder().stop_for_exit() {
         Ok(true) => tracing::info!("the recording was stopped and finalised for the exit"),
         Ok(false) => {}
@@ -2055,7 +2604,7 @@ fn flatten_for_log(text: &str) -> String {
     out.trim().to_string()
 }
 
-/// Install the tray and start the two threads that keep it (and the hotkey) live. Called once,
+/// Install the tray and start the threads that keep it (and the hotkey) live. Called once,
 /// from `setup`; every decision it makes is `background`'s.
 fn wire_background(
     app: AppHandle,
@@ -2078,32 +2627,114 @@ fn wire_background(
         let hotkey = hotkey.clone();
         std::thread::Builder::new()
             .name("replayed-tray".into())
-            .spawn(move || loop {
-                std::thread::sleep(TRAY_POLL);
-                wiring.refresh(&shell, &hotkey);
+            .spawn(move || {
+                let mut alerts = notifications::EventAlerts::default();
+                loop {
+                    std::thread::sleep(TRAY_POLL);
+                    wiring.refresh(&shell, &hotkey);
+                    if let Some(state) = shell.app.try_state::<AppState>() {
+                        alerts.poll(&shell.app, &state);
+                    }
+                }
             })?;
     }
 
-    // The press loop. `on_hotkey_press` is the single trigger: one press, one
-    // `RecorderHost::clip_now`, the call the window's Save clip button makes.
+    // Submit actions in press order. Only completion can wait off the loop:
+    // resolving a recorder later could clip the next game instead of this one.
     if let Some(presses) = presses {
+        // A toggle or screenshot can block. Stamp the target as the action
+        // arrives, without waiting behind either or holding a live recorder.
+        let (send, queue) = std::sync::mpsc::sync_channel(8);
+        let receiver = shell.clone();
+        let feedback = Arc::clone(&wiring);
+        std::thread::Builder::new()
+            .name("replayed-hotkey-queue".into())
+            .spawn(move || {
+                use std::sync::mpsc::TrySendError;
+                for (press, action) in presses.into_iter().enumerate() {
+                    let target = match receiver.state().and_then(|s| s.recorder().hotkey_target()) {
+                        Ok(target) => target,
+                        Err(err) => {
+                            feedback.set_last_press(press, err.message);
+                            continue;
+                        }
+                    };
+                    match send.try_send((press, action, target)) {
+                        Ok(()) => {}
+                        Err(TrySendError::Disconnected(_)) => break,
+                        Err(TrySendError::Full(_)) => {
+                            let note = "Shortcut queue full. Press again.";
+                            tracing::warn!("{note}");
+                            feedback.set_last_press(press, note.to_string());
+                        }
+                    }
+                }
+            })?;
         let shell = shell.clone();
         let wiring = Arc::clone(&wiring);
         let hotkey = hotkey.clone();
         std::thread::Builder::new()
             .name("replayed-hotkey-press".into())
             .spawn(move || {
-                // `recv` blocks until a press or the channel closes (the listener thread ending, at exit).
-                while let Ok(action) = presses.recv() {
+                const MAX_CLIP_WAITS: usize = 8;
+                let pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                for (press, action, target) in queue {
+                    let result = shell.state().and_then(|state| {
+                        let run = state.recorder().check_hotkey(&target)?;
+                        if run.is_none()
+                            && matches!(
+                                action,
+                                background::HotkeyAction::Clip | background::HotkeyAction::Bookmark
+                            )
+                        {
+                            return Err(CommandError::new(
+                                ErrorCode::Recording,
+                                "Nothing is recording.",
+                            ));
+                        }
+                        Ok((state, run))
+                    });
+                    let (state, run) = match result {
+                        Ok(checked) => checked,
+                        Err(err) => {
+                            tracing::warn!("shortcut skipped: {}", err.message);
+                            wiring.set_last_press(press, err.message);
+                            continue;
+                        }
+                    };
                     match action {
                         background::HotkeyAction::Clip => {
-                            let outcome = background::on_hotkey_press(|| shell.clip_now());
-                            if outcome.saved_a_clip() {
-                                tracing::info!("{} pressed: {}", hotkey.chord, outcome.describe());
-                            } else {
-                                tracing::warn!("{} pressed: {}", hotkey.chord, outcome.describe());
+                            // This thread is the only producer. Refuse before
+                            // submitting any work if all waits are occupied.
+                            if pending.load(Ordering::Acquire) >= MAX_CLIP_WAITS {
+                                let note = "too many clips are still saving";
+                                tracing::warn!("{} pressed: {note}", hotkey.chord);
+                                wiring.set_last_press(press, note.to_string());
+                                continue;
                             }
-                            wiring.set_last_press(outcome.describe());
+                            let finish = match state.recorder().request_clip_now(run) {
+                                Ok(finish) => finish,
+                                Err(err) => {
+                                    tracing::warn!("{} pressed: {}", hotkey.chord, err.message);
+                                    wiring.set_last_press(press, err.message);
+                                    continue;
+                                }
+                            };
+                            wiring.set_last_press(press, "saving clip".to_string());
+                            let pending = Arc::clone(&pending);
+                            let wiring = Arc::clone(&wiring);
+                            let chord = hotkey.chord.clone();
+                            pending.fetch_add(1, Ordering::AcqRel);
+                            tauri::async_runtime::spawn_blocking(move || {
+                                let outcome = background::on_hotkey_press(finish);
+                                pending.fetch_sub(1, Ordering::AcqRel);
+                                if outcome.saved_a_clip() {
+                                    tracing::info!("{chord} pressed: {}", outcome.describe());
+                                } else {
+                                    tracing::warn!("{chord} pressed: {}", outcome.describe());
+                                }
+                                wiring.set_last_press(press, outcome.describe());
+                            });
                         }
                         background::HotkeyAction::ToggleRecording => {
                             let outcome = background::dispatch(
@@ -2111,19 +2742,18 @@ fn wire_background(
                                 &shell,
                             );
                             tracing::info!("the recording hotkey: {}", outcome.describe());
-                            wiring.set_last_press(outcome.describe());
+                            wiring.set_last_press(press, outcome.describe());
                         }
                         background::HotkeyAction::Bookmark => {
-                            let note = match shell.state().and_then(|s| s.recorder().bookmark()) {
+                            let note = match state.recorder().bookmark_in(run) {
                                 Ok(()) => "bookmarked".to_string(),
                                 Err(err) => err.message,
                             };
                             tracing::info!("the bookmark hotkey: {note}");
-                            wiring.set_last_press(note);
+                            wiring.set_last_press(press, note);
                         }
                         background::HotkeyAction::Screenshot => {
-                            let note = match shell.state().and_then(|state| take_screenshot(&state))
-                            {
+                            let note = match take_screenshot(&state) {
                                 Ok(clip) => {
                                     let name = Path::new(&clip.path)
                                         .file_name()
@@ -2134,10 +2764,11 @@ fn wire_background(
                                 Err(err) => err.message,
                             };
                             tracing::info!("the screenshot hotkey: {note}");
-                            wiring.set_last_press(note);
+                            wiring.set_last_press(press, note);
                         }
                     }
-                    wiring.refresh(&shell, &hotkey);
+                    // The tray poll refreshes on its own. Waiting for its UI
+                    // round-trip here would hold up the next press.
                 }
             })?;
     }
@@ -2323,7 +2954,7 @@ struct TrayWiring {
     rendering: Mutex<TrayRendering>,
     /// One short line about the last hotkey press, for the tooltip, so a user in a game with the
     /// window hidden learns that the press did nothing.
-    last_press: Mutex<Option<String>>,
+    last_press: Mutex<Option<(usize, String)>>,
 }
 
 impl TrayWiring {
@@ -2404,11 +3035,15 @@ impl TrayWiring {
         })
     }
 
-    fn set_last_press(&self, line: String) {
-        *self
+    fn set_last_press(&self, press: usize, line: String) {
+        let mut last = self
             .last_press
             .lock()
-            .unwrap_or_else(|err| err.into_inner()) = Some(line);
+            .unwrap_or_else(|err| err.into_inner());
+        // A slow clip must not replace feedback from a newer press.
+        if last.as_ref().is_none_or(|(id, _)| press >= *id) {
+            *last = Some((press, line));
+        }
     }
 
     /// Re-derive the tray from the shell and apply what changed.
@@ -2433,7 +3068,8 @@ impl TrayWiring {
             .last_press
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .clone();
+            .as_ref()
+            .map(|(_, line)| line.clone());
         let view = TrayView {
             status: &status,
             hotkey,
@@ -2555,6 +3191,21 @@ fn init_tracing() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_picker_only_returns_a_filename_and_never_opens_it() {
+        let path = Path::new("not-installed").join("New Game.EXE");
+        assert_eq!(game_exe_name(&path).unwrap(), "New Game.EXE");
+        for invalid in [
+            ".exe",
+            "launcher.exe.url",
+            "image:stream.exe",
+            "game\n.exe",
+            "",
+        ] {
+            assert!(game_exe_name(Path::new(invalid)).is_err(), "{invalid:?}");
+        }
+    }
 
     fn storage() -> StorageConfig {
         StorageConfig::example().unwrap()
@@ -2700,6 +3351,35 @@ mod tests {
     ///
     /// The one exception, `drag_clip_out`, begins an OS drag loop that has to start on the UI
     /// thread, and says so where it is defined.
+    #[test]
+    fn only_the_main_window_can_read_recorder_diagnostics() {
+        for label in [
+            MAIN_WINDOW,
+            "dashboard-portrait-overlay",
+            "camera-overlay",
+            "unknown",
+        ] {
+            let mut status = RecordingStatusDto::from(replayed_recorder::RecorderStatus::stopped());
+            status.error = Some("private error".into());
+            status.ended = Some("private detail".into());
+            status.active_session = Some((3, 500));
+            let visible = status_for_window(label, status);
+            assert_eq!(
+                visible.active_session,
+                (label == MAIN_WINDOW).then_some((3, 500))
+            );
+            assert_eq!(
+                visible.error.as_deref(),
+                Some(if label == MAIN_WINDOW {
+                    "private error"
+                } else {
+                    "Recording stopped"
+                })
+            );
+            assert_eq!(visible.ended.is_some(), label == MAIN_WINDOW);
+        }
+    }
+
     #[test]
     fn every_command_but_the_drag_runs_off_the_ui_thread() {
         let marker = format!("#[{}::command(", "tauri");

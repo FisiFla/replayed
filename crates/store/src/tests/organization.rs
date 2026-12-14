@@ -74,7 +74,8 @@ fn trash_is_reversible_and_storage_still_sees_and_protects_the_originals() {
         assert!(s.path_is_indexed(Target::ClipFile, &original.path).unwrap());
     }
     assert_eq!(s.total_bytes().unwrap(), 51);
-    assert_eq!(s.evict_clip(clip).unwrap(), Eviction::Protected);
+    let created = s.get_clip(clip).unwrap().unwrap().created_at_ms;
+    assert_eq!(s.evict_clip(clip, created).unwrap(), Eviction::Protected);
     assert!(s.pending_deletes().unwrap().is_empty());
     assert_eq!(s.events_for_clip(clip).unwrap(), events);
 
@@ -254,8 +255,9 @@ fn reused_ids_inherit_nothing_after_cleanup_or_manual_delete_on_a_fresh_connecti
         s.update_collection(&[id], "Old", true).unwrap();
         s.set_clip_trashed(id, true).unwrap();
         if index == 0 {
+            let created = s.get_clip(id).unwrap().unwrap().created_at_ms;
             assert!(matches!(
-                writer.evict_clip(id).unwrap(),
+                writer.evict_clip(id, created).unwrap(),
                 Eviction::Evicted(_)
             ));
         } else {

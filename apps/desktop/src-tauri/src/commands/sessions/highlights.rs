@@ -1,6 +1,7 @@
 //! One lossless clip from selected moments on a session's media timeline.
 
 use super::*;
+use crate::commands::staging::Stage;
 use replayed_media::edit::{
     add_chapters, check_concat_layout, concat_clip_sized, trim_lossless, Chapter,
 };
@@ -65,6 +66,7 @@ fn windows(
 pub fn extract_highlights(
     deps: &Deps<'_>,
     session_id: i64,
+    started_at_ms: i64,
     match_index: Option<usize>,
     kinds: &[String],
     before_secs: u64,
@@ -82,7 +84,7 @@ pub fn extract_highlights(
             "Choose 0 to 60 seconds on each side of the event, with at least one second in total.",
         ));
     }
-    let source = cut_source(deps, session_id)?;
+    let source = review_source(deps, session_id, started_at_ms)?;
     let (bounds, events) = if let Some(index) = match_index {
         let selected = session_matches(deps, session_id)?
             .into_iter()
@@ -122,27 +124,29 @@ pub fn extract_highlights(
     let clips = &deps.paths.clips_dir;
     std::fs::create_dir_all(clips)
         .map_err(|e| CommandError::io("creating the clips directory", clips, e))?;
-    let scratch = tempfile::tempdir_in(clips)
-        .map_err(|e| CommandError::io("staging the highlight reel", clips, e))?;
+    let mut scratch = Stage::new(clips, "highlights-")?;
     let staged = render(
         bins,
         &source.src,
         &cuts,
         &moments,
         bounds.start,
-        scratch.path(),
+        &mut scratch,
     )?;
 
-    // Failures before this point drop the isolated scratch directory. Publish
+    // A long reel can outlive a session removed from the library mid-render.
+    // Do not publish a new copy after removal or index row reuse.
+    if load_session(deps, session_id)?.started_at_ms != started_at_ms {
+        return Err(invalid("This session changed while creating the reel."));
+    }
+
+    // Failures before this point clean up verified scratch files. Publish
     // only the completed file, keeping it if indexing subsequently fails.
-    let dst = free_output_path(
+    let (dst, _owned) = scratch.publish(
         deps.store,
+        &staged,
         clips.join(format!("highlights-{session_id}.mp4")),
     )?;
-    std::fs::rename(&staged, &dst).map_err(|e| {
-        discard_partial(&dst);
-        CommandError::io("saving the highlight reel", &dst, e)
-    })?;
     let new = index_new_clip(
         deps,
         &format!("highlights of session #{session_id}"),
@@ -166,7 +170,7 @@ fn render(
     cuts: &[Range<u64>],
     moments: &[(u64, &str)],
     lower_bound: u64,
-    scratch: &Path,
+    scratch: &mut Stage,
 ) -> Result<PathBuf, CommandError> {
     let mut pieces = Vec::new();
     let mut list = String::new();
@@ -174,9 +178,10 @@ fn render(
     let mut elapsed = 0u64;
     let mut bytes = 0u64;
     for (i, cut) in cuts.iter().enumerate() {
-        let piece = scratch.join(format!("{i}.mp4"));
+        let piece = scratch.reserve(&format!("{i}.mp4"))?;
         trim_lossless(bins, src, &piece, cut.start, cut.end)
             .map_err(|e| CommandError::media("cutting a highlight", e))?;
+        scratch.track(&piece)?;
         let info = MediaInfo::probe(bins, &piece)
             .map_err(|e| CommandError::media("checking a highlight", e))?;
         // A packet can carry several simultaneous markers. Use one chapter at
@@ -221,16 +226,15 @@ fn render(
             "A highlight is missing a recorded track.",
         ));
     }
-    let manifest = scratch.join("cuts.txt");
-    std::fs::write(&manifest, list)
-        .map_err(|e| CommandError::io("writing the highlight list", &manifest, e))?;
-    let combined = scratch.join("combined.mp4");
+    let manifest = scratch.write_list(&list)?;
+    let combined = scratch.reserve("combined.mp4")?;
     concat_clip_sized(bins, &manifest, &combined, bytes, audio)
         .map_err(|e| CommandError::media("joining highlights", e))?;
+    scratch.track(&combined)?;
     // A long reel can be many gigabytes. Release these copies before any
-    // further remux. The temporary directory also cleans up on every error.
+    // further remux. The stage also cleans up verified files on error.
     for piece in pieces {
-        discard_partial(&piece);
+        scratch.discard(&piece);
     }
     let info = MediaInfo::probe(bins, &combined)
         .map_err(|e| CommandError::media("checking the highlight reel", e))?;
@@ -242,11 +246,12 @@ fn render(
     // If a match starts between keyframes, hide the preceding frames in the
     // final MP4 after concat, so the player starts on the match itself.
     let (output, skip) = if lead_in > 0 {
-        let bounded = scratch.join("bounded.mp4");
+        let bounded = scratch.reserve("bounded.mp4")?;
         let skip = video_start + lead_in;
         trim_lossless(bins, &combined, &bounded, skip, info.duration_ms)
             .map_err(|e| CommandError::media("trimming the match lead-in", e))?;
-        discard_partial(&combined);
+        scratch.track(&bounded)?;
+        scratch.discard(&combined);
         (bounded, skip)
     } else {
         (combined, 0)
@@ -264,6 +269,7 @@ fn render(
         info.duration_ms.saturating_sub(skip),
     )
     .map_err(|e| CommandError::media("marking the highlight reel", e))?;
+    scratch.track(&output)?; // the chapter remux replaces the file
     let final_layout = stream_layout(bins, &output)
         .map_err(|e| CommandError::media("verifying the highlight tracks", e))?;
     if final_layout.labelled_audio_layout() != Some(audio.for_clip())
@@ -280,6 +286,7 @@ fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::sessions::tests::review_fixture;
     use crate::commands::test_support::*;
     use replayed_media::binaries::run_with_timeout;
     use replayed_store::NewEvent;
@@ -322,7 +329,7 @@ mod tests {
         let (id, _) = f.add_running_session(replayed_store::SESSION_MODE_SESSION);
         let kinds = ["kill".into()];
         let extract = |kinds: &[String], before, after| {
-            extract_highlights(&f.deps(), id, None, kinds, before, after)
+            extract_highlights(&f.deps(), id, WALL_START_MS, None, kinds, before, after)
                 .unwrap_err()
                 .code
         };
@@ -339,9 +346,14 @@ mod tests {
         assert_eq!(extract(&kinds, 3, 2), ErrorCode::SessionStillRecording);
         let (finished, _) = f.add_finished_session(2, 0);
         for scope in [None, Some(99)] {
-            let err = extract_highlights(&f.deps(), finished, scope, &kinds, 1, 1).unwrap_err();
+            let err = extract_highlights(&f.deps(), finished, WALL_START_MS, scope, &kinds, 1, 1)
+                .unwrap_err();
             assert_eq!(err.code, ErrorCode::InvalidInput);
         }
+        add_marker(&f, finished, "kill", 500);
+        let err = extract_highlights(&f.deps(), finished, WALL_START_MS + 1, None, &kinds, 1, 1)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
         assert!(f.store.list_clips().unwrap().is_empty());
         assert_eq!(std::fs::read_dir(f.paths.clips_dir).unwrap().count(), 0);
     }
@@ -353,7 +365,8 @@ mod tests {
         // [0.2, 1.2) and [1.4, 2.4) start on the keyframes at 0 and 1 seconds.
         add_marker(&f, id, "kill", 1_200);
         add_marker(&f, id, "kill", 2_400);
-        let clip = extract_highlights(&f.deps(), id, None, &["kill".into()], 0, 1).unwrap();
+        let clip =
+            extract_highlights(&f.deps(), id, WALL_START_MS, None, &["kill".into()], 0, 1).unwrap();
         assert_eq!(clip.started_at_ms, 1_000);
         assert_eq!(
             stream_md5(&f.bins, Path::new(&clip.path), 0, None),
@@ -378,11 +391,11 @@ mod tests {
             ..f.deps()
         };
         let kinds = ["kill".into()];
-        let err = extract_highlights(&deps, id, None, &kinds, 1, 1).unwrap_err();
+        let err = extract_highlights(&deps, id, WALL_START_MS, None, &kinds, 1, 1).unwrap_err();
         assert_eq!(err.code, ErrorCode::Media);
         assert!(f.store.list_clips().unwrap().is_empty());
         assert_eq!(std::fs::read_dir(&f.paths.clips_dir).unwrap().count(), 1);
-        let clip = extract_highlights(&f.deps(), id, None, &kinds, 1, 1).unwrap();
+        let clip = extract_highlights(&f.deps(), id, WALL_START_MS, None, &kinds, 1, 1).unwrap();
         assert_ne!(Path::new(&clip.path), prior);
         assert_eq!(std::fs::read(&prior).unwrap(), b"earlier edit");
     }
@@ -401,35 +414,36 @@ mod tests {
 
     fn check_reel(audio: replayed_media::AudioLayout) {
         let f = Fixture::new();
-        let (id, path) = f.add_finished_session(12, 1_000);
-        let mut cmd = replayed_media::sidecar_command(&f.bins.ffmpeg);
-        cmd.args(["-v", "error", "-y"])
-            .args([
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc2=size=320x180:rate=10:duration=12",
-            ])
-            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=12"])
-            .args(["-f", "lavfi", "-i", "sine=frequency=660:duration=12"]);
-        if audio.titles().len() == 3 {
-            cmd.args(["-f", "lavfi", "-i", "sine=frequency=880:duration=12"]);
-        }
-        cmd.args(["-map", "0:v"]);
-        for (index, label) in audio.titles().iter().enumerate() {
-            cmd.arg("-map")
-                .arg(format!("{}:a", index + 1))
-                .arg(format!("-metadata:s:a:{index}"))
-                .arg(format!("title={label}"));
-        }
-        cmd.args(["-c:v", "mpeg4", "-g", "10", "-c:a", "aac"])
-            .arg(&path);
-        let out = run_with_timeout(cmd, Duration::from_secs(30)).unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let (id, path) = review_fixture(&f, 12, 1_000, |path| {
+            let mut cmd = replayed_media::sidecar_command(&f.bins.ffmpeg);
+            cmd.args(["-v", "error", "-y"])
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=320x180:rate=10:duration=12",
+                ])
+                .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=12"])
+                .args(["-f", "lavfi", "-i", "sine=frequency=660:duration=12"]);
+            if audio.titles().len() == 3 {
+                cmd.args(["-f", "lavfi", "-i", "sine=frequency=880:duration=12"]);
+            }
+            cmd.args(["-map", "0:v"]);
+            for (index, label) in audio.titles().iter().enumerate() {
+                cmd.arg("-map")
+                    .arg(format!("{}:a", index + 1))
+                    .arg(format!("-metadata:s:a:{index}"))
+                    .arg(format!("title={label}"));
+            }
+            cmd.args(["-c:v", "mpeg4", "-g", "10", "-c:a", "aac"])
+                .arg(path);
+            let out = run_with_timeout(cmd, Duration::from_secs(30)).unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        });
         let untouched = std::fs::read(&path).unwrap();
         for (kind, at_ms) in [
             ("kill", 1_500),
@@ -444,7 +458,7 @@ mod tests {
             add_marker(&f, id, kind, at_ms);
         }
         let kinds = ["kill".into(), "bookmark".into()];
-        let clip = extract_highlights(&f.deps(), id, Some(0), &kinds, 1, 1).unwrap();
+        let clip = extract_highlights(&f.deps(), id, WALL_START_MS, Some(0), &kinds, 1, 1).unwrap();
         let output = Path::new(&clip.path);
         assert_eq!(output.parent(), Some(f.paths.clips_dir.as_path()));
         assert_eq!(std::fs::read(&path).unwrap(), untouched);

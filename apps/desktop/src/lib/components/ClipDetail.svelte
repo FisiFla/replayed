@@ -13,10 +13,11 @@
   import type { ClipView } from '../clips';
   import { formatDateTime } from '../time';
   import { fullRange, rangeLabel, rangeLengthLabel, validateRange } from '../trim';
-  import type { ClipAudioLayout, ExportAudioMix, TrimRange } from '../types';
+  import type { ClipAudioLayout, ExportAudioMix, ExportVideoEdits, TrimRange } from '../types';
 
   interface Props {
     clip: ClipView;
+    clips?: ClipView[];
     /** A command is in flight; both actions are held while it is. */
     busy: boolean;
     onTrim: (range: TrimRange) => void;
@@ -26,11 +27,12 @@
     onCopy: () => void;
     onReveal: () => void;
     onAudioLayout: (id: number) => Promise<ClipAudioLayout>;
-    onExport: (preset: string, audio?: ExportAudioMix) => void;
+    onExport: (preset: string, audio?: ExportAudioMix, video?: ExportVideoEdits) => void;
   }
 
   let {
     clip,
+    clips = [],
     busy,
     onTrim,
     onFavourite,
@@ -204,13 +206,13 @@
 
         <p class="lossless">
           <strong>Lossless trim.</strong> Replayed keeps the original and saves a new clip.
-          The file can include frames from the preceding keyframe. Check the result before sharing.
+          Check both ends of the new clip. It can start at an earlier keyframe and end a few frames late.
         </p>
       </section>
 
       <!-- Keep an in-flight audio probe and the user's mix local to this clip. -->
-      {#key clip.id}
-        <ClipExport clipId={clip.id} {busy} {onAudioLayout} {onExport} />
+      {#key clip.id + ':' + clip.createdAtMs}
+        <ClipExport {clip} {clips} {busy} {onAudioLayout} {onExport} />
       {/key}
       {/if}
     </div>
