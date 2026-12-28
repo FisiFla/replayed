@@ -569,19 +569,17 @@ impl<T: 'static> Clone for EventLoopProxy<T> {
 impl<T: 'static> EventLoopProxy<T> {
   pub fn send_event(&self, event: T) -> Result<(), EventLoopClosed<T>> {
     unsafe {
-      if PostMessageW(
+      self
+        .event_send
+        .send(event)
+        .map_err(|channel::SendError(x)| EventLoopClosed(x))?;
+      let _ = PostMessageW(
         Some(self.target_window),
         *USER_EVENT_MSG_ID,
         WPARAM(0),
         LPARAM(0),
-      )
-      .is_ok()
-      {
-        self.event_send.send(event).ok();
-        Ok(())
-      } else {
-        Err(EventLoopClosed(event))
-      }
+      );
+      Ok(())
     }
   }
 }
@@ -1784,11 +1782,17 @@ unsafe fn public_window_callback_inner<T: 'static>(
       let mmi = lparam.0 as *mut MINMAXINFO;
 
       let window_state = userdata.window_state.lock();
-      let is_decorated = window_state
-        .window_flags()
-        .contains(WindowFlags::MARKER_DECORATIONS);
+      let window_flags = window_state.window_flags();
+      let is_decorated = window_flags.contains(WindowFlags::MARKER_DECORATIONS);
 
       let size_constraints = window_state.size_constraints;
+      let (width_offset, height_offset) = if window_flags.undecorated_with_shadows()
+        && (size_constraints.has_min() || size_constraints.has_max())
+      {
+        util::window_size_offsets(window)
+      } else {
+        (0, 0)
+      };
 
       if size_constraints.has_min() {
         let min_size = PhysicalSize::new(
@@ -1805,8 +1809,8 @@ unsafe fn public_window_callback_inner<T: 'static>(
         );
         let (width, height): (u32, u32) = util::adjust_size(window, min_size, is_decorated).into();
         (*mmi).ptMinTrackSize = POINT {
-          x: width as i32,
-          y: height as i32,
+          x: width as i32 + width_offset,
+          y: height as i32 + height_offset,
         };
       }
       if size_constraints.has_max() {
@@ -1824,8 +1828,8 @@ unsafe fn public_window_callback_inner<T: 'static>(
         );
         let (width, height): (u32, u32) = util::adjust_size(window, max_size, is_decorated).into();
         (*mmi).ptMaxTrackSize = POINT {
-          x: width as i32,
-          y: height as i32,
+          x: width as i32 + width_offset,
+          y: height as i32 + height_offset,
         };
       }
 
@@ -2075,14 +2079,24 @@ unsafe fn public_window_callback_inner<T: 'static>(
       let window_flags = userdata.window_state.lock().window_flags();
       let is_fullscreen = userdata.window_state.lock().fullscreen.is_some();
 
-      if wparam == WPARAM(0) || window_flags.contains(WindowFlags::MARKER_DECORATIONS) {
+      if window_flags.contains(WindowFlags::MARKER_DECORATIONS) {
         result = ProcResult::DefWindowProc;
+      } else if is_fullscreen {
+        result = ProcResult::Value(LRESULT(0));
       } else {
+        // Handle both WM_NCCALCSIZE forms consistently to avoid incorrect client sizes.
+        // https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-nccalcsize
+        // https://github.com/tauri-apps/tao/issues/1359
+        let client_rect = if wparam == WPARAM(0) {
+          &mut *(lparam.0 as *mut RECT)
+        } else {
+          &mut (*(lparam.0 as *mut NCCALCSIZE_PARAMS)).rgrc[0]
+        };
+
         // adjust the maximized borderless window so it doesn't cover the taskbar
         if util::is_maximized(window).unwrap_or(false) {
-          let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
           if let Ok(monitor_info) =
-            monitor::get_monitor_info(MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONULL))
+            monitor::get_monitor_info(MonitorFromRect(client_rect, MONITOR_DEFAULTTONULL))
           {
             let mut rect = monitor_info.monitorInfo.rcWork;
 
@@ -2109,17 +2123,15 @@ unsafe fn public_window_callback_inner<T: 'static>(
               rect.right -= 1;
             }
 
-            params.rgrc[0] = rect;
+            *client_rect = rect;
           }
-        } else if window_flags.contains(WindowFlags::MARKER_UNDECORATED_SHADOW) && !is_fullscreen {
-          let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
-
+        } else if window_flags.contains(WindowFlags::MARKER_UNDECORATED_SHADOW) {
           let insets = util::calculate_window_insets(window);
 
-          params.rgrc[0].left += insets.left;
-          params.rgrc[0].top += insets.top;
-          params.rgrc[0].right -= insets.right;
-          params.rgrc[0].bottom -= insets.bottom;
+          client_rect.left += insets.left;
+          client_rect.top += insets.top;
+          client_rect.right -= insets.right;
+          client_rect.bottom -= insets.bottom;
         }
         result = ProcResult::Value(LRESULT(0)); // return 0 here to make the window borderless
       }
@@ -2289,12 +2301,11 @@ unsafe extern "system" fn thread_event_target_callback<T: 'static>(
           // This branch can be triggered when a nested win32 event loop is triggered
           // inside of the `event_handler` callback.
           let _ = RedrawWindow(Some(window), None, None, RDW_INTERNALPAINT);
-        } else {
-          // This WM_PAINT handler will never be re-entrant because `flush_paint_messages`
-          // doesn't call WM_PAINT for the thread event target (i.e. this window).
-          assert!(flush_paint_messages(None, &userdata.event_loop_runner));
+        } else if flush_paint_messages(None, &userdata.event_loop_runner) {
           userdata.event_loop_runner.redraw_events_cleared();
           process_control_flow(&userdata.event_loop_runner);
+        } else {
+          warn!("WM_PAINT re-entered while flushing redraw events");
         }
       }
 
@@ -2346,7 +2357,7 @@ unsafe extern "system" fn thread_event_target_callback<T: 'static>(
     }
 
     _ if msg == *USER_EVENT_MSG_ID => {
-      if let Ok(event) = userdata.user_event_receiver.recv() {
+      while let Ok(event) = userdata.user_event_receiver.try_recv() {
         userdata.send_event(Event::UserEvent(event));
       }
       let _ = RedrawWindow(Some(window), None, None, RDW_INTERNALPAINT);

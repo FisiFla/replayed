@@ -1,6 +1,6 @@
 --- a/src/platform_impl/windows/window.rs
 +++ b/src/platform_impl/windows/window.rs
-@@ -1516,28 +1516,10 @@
+@@ -1528,28 +1528,10 @@
    if SetForegroundWindow(handle).as_bool() {
      return;
    }
