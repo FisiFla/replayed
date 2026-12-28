@@ -25,7 +25,7 @@ replayed-store   = { path = "../../crates/store" }
 # (`src/shutdown.rs`). Target-specific and already in the lockfile: the same `windows-sys` the
 # capture backend and the xtask pull in, and the same `libc` the xtask uses on the dev host.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+windows-sys = { version = "0.101", features = ["Win32_System_Console"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

@@ -51,7 +51,7 @@ Each directory is the crates.io tarball as published (normalised `Cargo.toml`, `
 - the input patches applied to `tao/src/platform_impl/windows/window.rs` and
   `muda/src/platform_impl/windows/mod.rs`;
 - the dependency patch applied to the normalised `tao/Cargo.toml`, leaving `Cargo.toml.orig`
-  intact. It updates `parking_lot` to 0.13 and `windows-version` to 0.100. These dependencies
+  intact. It updates `parking_lot` to 0.13 and `windows-version` to 0.101. These dependencies
   require Rust 1.95 on the affected targets, covered by the repository's pinned toolchain;
 - the crate's own `Cargo.lock` and the `.cargo-ok` marker removed: neither is used when the crate
   is a dependency.

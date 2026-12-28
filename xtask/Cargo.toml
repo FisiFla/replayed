@@ -32,7 +32,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 # Win32 calls (`GetProcessTimes`, `K32GetProcessMemoryInfo`). Target-specific, so a
 # non-Windows development host never builds it; it is the same `windows-sys` the capture backend already pulls in.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_Threading",
     "Win32_System_ProcessStatus",
