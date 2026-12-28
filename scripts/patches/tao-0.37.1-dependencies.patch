@@ -18,6 +18,6 @@
 
  [target.'cfg(target_os = "windows")'.dependencies.windows-version]
 -version = "0.1"
-+version = "0.100"
++version = "0.101"
 
  [target.'cfg(target_os = "windows")'.dev-dependencies.softbuffer]
