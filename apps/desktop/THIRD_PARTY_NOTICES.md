@@ -307,9 +307,9 @@ shipped.
 
 | Crate | Version | Licence |
 |---|---|---|
-| `tauri` | 2.12.5 | Apache-2.0 OR MIT |
-| `tauri-runtime` | 2.12.2 | Apache-2.0 OR MIT |
-| `tauri-runtime-wry` | 2.12.3 | Apache-2.0 OR MIT |
+| `tauri` | 2.12.7 | Apache-2.0 OR MIT |
+| `tauri-runtime` | 2.12.4 | Apache-2.0 OR MIT |
+| `tauri-runtime-wry` | 2.12.5 | Apache-2.0 OR MIT |
 | `tauri-utils` | 2.10.4 | Apache-2.0 OR MIT |
 | `tauri-build` | 2.7.6 | Apache-2.0 OR MIT |
 | `tauri-codegen` | 2.7.6 | Apache-2.0 OR MIT |
@@ -469,8 +469,8 @@ $ cargo metadata --manifest-path apps/desktop/src-tauri/Cargo.toml --format-vers
 | `jsonptr` | 0.7.1 | MIT OR Apache-2.0 |
 | `keyboard-types` | 0.8.3 | MIT OR Apache-2.0 |
 | `lazy_static` | 1.5.1 | MIT OR Apache-2.0 |
-| `libc` | 0.2.191 | MIT OR Apache-2.0 |
-| `libsqlite3-sys` | 0.40.0 | MIT |
+| `libc` | 0.2.192 | MIT OR Apache-2.0 |
+| `libsqlite3-sys` | 0.41.0 | MIT |
 | `litemap` | 0.8.3 | Unicode-3.0 |
 | `lock_api` | 0.4.14 | MIT OR Apache-2.0 |
 | `lock_api` | 0.5.0 | MIT OR Apache-2.0 |
@@ -479,7 +479,7 @@ $ cargo metadata --manifest-path apps/desktop/src-tauri/Cargo.toml --format-vers
 | `matchers` | 0.2.0 | MIT |
 | `memchr` | 2.8.3 | Unlicense OR MIT |
 | `mime` | 0.3.17 | MIT OR Apache-2.0 |
-| `minisign-verify` | 0.3.0 | MIT |
+| `minisign-verify` | 0.3.2 | MIT |
 | `miniz_oxide` | 0.8.9 | MIT OR Zlib OR Apache-2.0 |
 | `miniz_oxide` | 0.9.1 | MIT OR Zlib OR Apache-2.0 |
 | `mio` | 1.2.4 | MIT |
@@ -526,7 +526,7 @@ $ cargo metadata --manifest-path apps/desktop/src-tauri/Cargo.toml --format-vers
 | `reqwest` | 0.13.5 | MIT OR Apache-2.0 |
 | `rfd` | 0.17.2 | MIT |
 | `ring` | 0.17.14 | Apache-2.0 AND ISC |
-| `rusqlite` | 0.42.0 | MIT |
+| `rusqlite` | 0.44.0 | MIT |
 | `rustc-hash` | 2.1.3 | Apache-2.0 OR MIT |
 | `rustc_version` | 0.4.1 | MIT OR Apache-2.0 |
 | `rustls` | 0.23.46 | Apache-2.0 OR ISC OR MIT |
@@ -575,7 +575,7 @@ $ cargo metadata --manifest-path apps/desktop/src-tauri/Cargo.toml --format-vers
 | `sync_wrapper` | 1.0.2 | Apache-2.0 |
 | `synstructure` | 0.14.0 | MIT |
 | `tao` | 0.37.1 | Apache-2.0 |
-| `tauri` | 2.12.5 | Apache-2.0 OR MIT |
+| `tauri` | 2.12.7 | Apache-2.0 OR MIT |
 | `tauri-build` | 2.7.6 | Apache-2.0 OR MIT |
 | `tauri-codegen` | 2.7.6 | Apache-2.0 OR MIT |
 | `tauri-macros` | 2.7.6 | Apache-2.0 OR MIT |
@@ -585,8 +585,8 @@ $ cargo metadata --manifest-path apps/desktop/src-tauri/Cargo.toml --format-vers
 | `tauri-plugin-notification` | 2.8.1 | Apache-2.0 OR MIT |
 | `tauri-plugin-single-instance` | 2.5.5 | Apache-2.0 OR MIT |
 | `tauri-plugin-updater` | 2.14.1 | Apache-2.0 OR MIT |
-| `tauri-runtime` | 2.12.2 | Apache-2.0 OR MIT |
-| `tauri-runtime-wry` | 2.12.3 | Apache-2.0 OR MIT |
+| `tauri-runtime` | 2.12.4 | Apache-2.0 OR MIT |
+| `tauri-runtime-wry` | 2.12.5 | Apache-2.0 OR MIT |
 | `tauri-utils` | 2.10.4 | Apache-2.0 OR MIT |
 | `tauri-winres` | 0.3.6 | MIT |
 | `tauri-winrt-notification` | 0.8.1 | MIT OR Apache-2.0 |
@@ -611,11 +611,11 @@ $ cargo metadata --manifest-path apps/desktop/src-tauri/Cargo.toml --format-vers
 | `tower-http` | 0.6.11 | MIT |
 | `tower-layer` | 0.3.3 | MIT |
 | `tower-service` | 0.3.3 | MIT |
-| `tracing` | 0.1.44 | MIT |
-| `tracing-attributes` | 0.1.31 | MIT |
+| `tracing` | 0.1.45 | MIT |
+| `tracing-attributes` | 0.1.32 | MIT |
 | `tracing-core` | 0.1.36 | MIT |
 | `tracing-log` | 0.2.0 | MIT |
-| `tracing-subscriber` | 0.3.23 | MIT |
+| `tracing-subscriber` | 0.3.24 | MIT |
 | `tray-icon` | 0.25.1 | MIT OR Apache-2.0 |
 | `try-lock` | 0.2.5 | MIT |
 | `typed-path` | 0.13.0 | MIT OR Apache-2.0 |
@@ -652,7 +652,6 @@ $ cargo metadata --manifest-path apps/desktop/src-tauri/Cargo.toml --format-vers
 | `windows-interface` | 0.52.0 | MIT OR Apache-2.0 |
 | `windows-interface` | 0.58.0 | MIT OR Apache-2.0 |
 | `windows-interface` | 0.59.3 | MIT OR Apache-2.0 |
-| `windows-link` | 0.100.0 | MIT OR Apache-2.0 |
 | `windows-link` | 0.101.0 | MIT OR Apache-2.0 |
 | `windows-link` | 0.2.1 | MIT OR Apache-2.0 |
 | `windows-numerics` | 0.3.1 | MIT OR Apache-2.0 |
@@ -666,7 +665,7 @@ $ cargo metadata --manifest-path apps/desktop/src-tauri/Cargo.toml --format-vers
 | `windows-targets` | 0.52.6 | MIT OR Apache-2.0 |
 | `windows-threading` | 0.2.1 | MIT OR Apache-2.0 |
 | `windows-version` | 0.1.7 | MIT OR Apache-2.0 |
-| `windows-version` | 0.100.0 | MIT OR Apache-2.0 |
+| `windows-version` | 0.101.0 | MIT OR Apache-2.0 |
 | `windows_x86_64_msvc` | 0.52.6 | MIT OR Apache-2.0 |
 | `winnow` | 1.0.4 | MIT |
 | `writeable` | 0.6.4 | Unicode-3.0 |
@@ -680,5 +679,5 @@ $ cargo metadata --manifest-path apps/desktop/src-tauri/Cargo.toml --format-vers
 | `zerotrie` | 0.2.5 | Unicode-3.0 |
 | `zerovec` | 0.11.8 | Unicode-3.0 |
 | `zerovec-derive` | 0.11.6 | Unicode-3.0 |
-| `zip` | 9.9.0 | MIT |
+| `zip` | 9.10.1 | MIT |
 | `zmij` | 1.0.23 | MIT |
