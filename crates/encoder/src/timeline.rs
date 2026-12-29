@@ -42,9 +42,10 @@ use std::time::{Duration, Instant};
 /// An operating system's sleep is not accurate to the microsecond, and the error lands on the
 /// frame's interval: a machine whose timers are coalesced can take 24ms for a 16ms sleep, and the
 /// measured intervals of a recording then swing by as much as the sleep was wrong. The last
-/// stretch is therefore waited for rather than slept through — a fraction of a millisecond of
-/// spinning, once per frame.
-pub const SPIN_WINDOW: Duration = Duration::from_millis(1);
+/// stretch is therefore waited for rather than slept through — kept to half a millisecond so the
+/// per-frame busy-spin stays small at 60+ fps (issue #93) while still covering sub-millisecond
+/// deadlines.
+pub const SPIN_WINDOW: Duration = Duration::from_micros(500);
 
 /// The longest sleep the writer takes in one go.
 ///

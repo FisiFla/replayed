@@ -75,13 +75,18 @@ pub fn wait_for_frame_slot(remaining: std::time::Duration) -> bool {
             }
         };
     }
+    const SPIN_MARGIN: Duration = Duration::from_micros(100);
     TIMER.with(|timer| {
         let Some(timer) = timer else { return false };
         let nap = remaining
-            .saturating_sub(Duration::from_micros(300))
+            .saturating_sub(SPIN_MARGIN)
             .min(Duration::from_millis(100));
         // Negative due times are relative, in 100 ns units. The 100 ms limit bounds the cast.
-        let relative = -((nap.as_nanos() / 100) as i64);
+        let ticks = (nap.as_nanos() / 100) as i64;
+        if ticks <= 0 {
+            return false;
+        }
+        let relative = -ticks;
         // SAFETY: the handle lives through both calls. No completion procedure,
         // recurring timer, or system wake request. The wait itself is bounded.
         unsafe {
