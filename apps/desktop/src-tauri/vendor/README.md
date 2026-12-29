@@ -5,8 +5,8 @@ Two third-party crates live here as patched copies, wired in with `[patch.crates
 
 | Directory | Upstream | Patch (applied with `patch -p1`) |
 | --- | --- | --- |
-| `tao/`  | `tao 0.37.1` from crates.io  | `scripts/patches/tao-0.37.1-no-sendinput.patch` and `scripts/patches/tao-0.37.1-dependencies.patch` |
-| `muda/` | `muda 0.20.0` from crates.io | `scripts/patches/muda-0.20.0-no-sendinput.patch`  |
+| `tao/`  | `tao 0.38.0` from crates.io  | `scripts/patches/tao-0.38.0-no-sendinput.patch` and `scripts/patches/tao-0.38.0-dependencies.patch` |
+| `muda/` | `muda 0.22.3` from crates.io | `scripts/patches/muda-0.22.3-no-sendinput.patch`  |
 
 ## Why
 
@@ -29,8 +29,8 @@ found `SendInput` in the import table of `replayed-desktop.exe`, through:
 Both input patches degrade to a no-op or a plain `SetForegroundWindow`; neither replaces the input
 with another way of injecting it.
 
-Newer releases do not help (checked when this was vendored): `tao 0.37.2` and `muda 0.21.2`
-still contain the same `SendInput` calls.
+Newer releases do not help: `tao 0.38.0` and `muda 0.22.3` were the latest on crates.io when
+this was vendored (2026-12-29), and both still contain the same `SendInput` calls.
 
 ## What stops it regressing
 

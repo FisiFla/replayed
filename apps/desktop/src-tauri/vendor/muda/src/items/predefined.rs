@@ -62,8 +62,10 @@ impl PredefinedMenuItem {
     ///
     /// ## Platform-specific:
     ///
-    /// - **GTK 3:** Requires the `libxdo` feature.
-    /// - **GTK 4:** Unsupported.
+    /// - **GTK 3:** Acts on the focused widget of the window the menu belongs to. A menu shown
+    ///   by a status icon acts on the application's active window, and does nothing without one.
+    /// - **GTK 4:** Acts on the widget that had the focus before the menu was opened, and takes
+    ///   its accelerator over from that widget.
     pub fn copy(text: Option<&str>) -> PredefinedMenuItem {
         PredefinedMenuItem::new(PredefinedMenuItemType::Copy, text)
     }
@@ -72,8 +74,10 @@ impl PredefinedMenuItem {
     ///
     /// ## Platform-specific:
     ///
-    /// - **GTK 3:** Requires the `libxdo` feature.
-    /// - **GTK 4:** Unsupported.
+    /// - **GTK 3:** Acts on the focused widget of the window the menu belongs to. A menu shown
+    ///   by a status icon acts on the application's active window, and does nothing without one.
+    /// - **GTK 4:** Acts on the widget that had the focus before the menu was opened, and takes
+    ///   its accelerator over from that widget.
     pub fn cut(text: Option<&str>) -> PredefinedMenuItem {
         PredefinedMenuItem::new(PredefinedMenuItemType::Cut, text)
     }
@@ -82,8 +86,10 @@ impl PredefinedMenuItem {
     ///
     /// ## Platform-specific:
     ///
-    /// - **GTK 3:** Requires the `libxdo` feature.
-    /// - **GTK 4:** Unsupported.
+    /// - **GTK 3:** Acts on the focused widget of the window the menu belongs to. A menu shown
+    ///   by a status icon acts on the application's active window, and does nothing without one.
+    /// - **GTK 4:** Acts on the widget that had the focus before the menu was opened, and takes
+    ///   its accelerator over from that widget.
     pub fn paste(text: Option<&str>) -> PredefinedMenuItem {
         PredefinedMenuItem::new(PredefinedMenuItemType::Paste, text)
     }
@@ -110,8 +116,10 @@ impl PredefinedMenuItem {
     ///
     /// ## Platform-specific:
     ///
-    /// - **GTK 3:** Requires the `libxdo` feature.
-    /// - **GTK 4:** Unsupported.
+    /// - **GTK 3:** Acts on the focused widget of the window the menu belongs to. A menu shown
+    ///   by a status icon acts on the application's active window, and does nothing without one.
+    /// - **GTK 4:** Acts on the widget that had the focus before the menu was opened, and takes
+    ///   its accelerator over from that widget.
     pub fn select_all(text: Option<&str>) -> PredefinedMenuItem {
         PredefinedMenuItem::new(PredefinedMenuItemType::SelectAll, text)
     }
@@ -120,7 +128,7 @@ impl PredefinedMenuItem {
     ///
     /// ## Platform-specific:
     ///
-    /// - **GTK 3 / GTK 4:** Unsupported.
+    /// - **GTK 3:** Only acts on a focused `WebKitWebView`, as GTK 3 has no undo of its own.
     pub fn undo(text: Option<&str>) -> PredefinedMenuItem {
         PredefinedMenuItem::new(PredefinedMenuItemType::Undo, text)
     }
@@ -128,7 +136,7 @@ impl PredefinedMenuItem {
     ///
     /// ## Platform-specific:
     ///
-    /// - **GTK 3 / GTK 4:** Unsupported.
+    /// - **GTK 3:** Only acts on a focused `WebKitWebView`, as GTK 3 has no redo of its own.
     pub fn redo(text: Option<&str>) -> PredefinedMenuItem {
         PredefinedMenuItem::new(PredefinedMenuItemType::Redo, text)
     }
@@ -401,6 +409,8 @@ pub(crate) enum PredefinedMenuItemType {
     ShowAll,
     CloseWindow,
     Quit,
+    // iOS has no about panel to show the metadata in.
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     About(Option<AboutMetadata>),
     Services,
     BringAllToFront,
@@ -424,9 +434,9 @@ impl PredefinedMenuItemType {
             PredefinedMenuItemType::Undo => "Undo",
             PredefinedMenuItemType::Redo => "Redo",
             PredefinedMenuItemType::Minimize => "&Minimize",
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             PredefinedMenuItemType::Maximize => "Zoom",
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
             PredefinedMenuItemType::Maximize => "Ma&ximize",
             PredefinedMenuItemType::ActualSize => "Actual Size",
             PredefinedMenuItemType::ZoomIn => "Zoom In",
@@ -543,6 +553,8 @@ impl PredefinedMenuItemType {
                 | PredefinedMenuItemType::Cut
                 | PredefinedMenuItemType::Paste
                 | PredefinedMenuItemType::SelectAll
+                | PredefinedMenuItemType::Undo
+                | PredefinedMenuItemType::Redo
                 | PredefinedMenuItemType::About(_)
         )
     }
@@ -561,6 +573,12 @@ impl PredefinedMenuItemType {
         matches!(
             self,
             PredefinedMenuItemType::Separator
+                | PredefinedMenuItemType::Copy
+                | PredefinedMenuItemType::Cut
+                | PredefinedMenuItemType::Paste
+                | PredefinedMenuItemType::SelectAll
+                | PredefinedMenuItemType::Undo
+                | PredefinedMenuItemType::Redo
                 | PredefinedMenuItemType::Minimize
                 | PredefinedMenuItemType::Maximize
                 | PredefinedMenuItemType::Fullscreen
@@ -606,6 +624,37 @@ impl PredefinedMenuItemType {
         )
     }
 
+    /// The kinds that have a UIKit command to show in the iPadOS menu bar.
+    #[cfg(target_os = "ios")]
+    pub(crate) fn is_supported(&self) -> bool {
+        matches!(
+            self,
+            PredefinedMenuItemType::Separator
+                | PredefinedMenuItemType::SectionHeader
+                | PredefinedMenuItemType::Copy
+                | PredefinedMenuItemType::Cut
+                | PredefinedMenuItemType::Paste
+                | PredefinedMenuItemType::PasteAndMatchStyle
+                | PredefinedMenuItemType::Delete
+                | PredefinedMenuItemType::SelectAll
+                | PredefinedMenuItemType::Undo
+                | PredefinedMenuItemType::Redo
+                | PredefinedMenuItemType::Minimize
+                | PredefinedMenuItemType::Maximize
+                | PredefinedMenuItemType::Fullscreen
+                | PredefinedMenuItemType::Hide
+                | PredefinedMenuItemType::HideOthers
+                | PredefinedMenuItemType::ShowAll
+                | PredefinedMenuItemType::CloseWindow
+                | PredefinedMenuItemType::Quit
+                | PredefinedMenuItemType::About(_)
+                | PredefinedMenuItemType::Services
+                | PredefinedMenuItemType::BringAllToFront
+                | PredefinedMenuItemType::StartSpeaking
+                | PredefinedMenuItemType::StopSpeaking
+        )
+    }
+
     /// Whether this kind should be enabled on the current platform.
     ///
     /// Section headers are supported on macOS 14+, but remain disabled because they are labels
@@ -619,35 +668,35 @@ impl PredefinedMenuItemType {
             PredefinedMenuItemType::Copy => Some(physical_accelerator(CMD_OR_CTRL, Code::KeyC)),
             PredefinedMenuItemType::Cut => Some(physical_accelerator(CMD_OR_CTRL, Code::KeyX)),
             PredefinedMenuItemType::Paste => Some(physical_accelerator(CMD_OR_CTRL, Code::KeyV)),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             PredefinedMenuItemType::PasteAndMatchStyle => Some(physical_accelerator(
                 CMD_OR_CTRL | Modifiers::ALT | Modifiers::SHIFT,
                 Code::KeyV,
             )),
             PredefinedMenuItemType::Undo => Some(physical_accelerator(CMD_OR_CTRL, Code::KeyZ)),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             PredefinedMenuItemType::Redo => Some(physical_accelerator(
                 CMD_OR_CTRL | Modifiers::SHIFT,
                 Code::KeyZ,
             )),
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
             PredefinedMenuItemType::Redo => Some(physical_accelerator(CMD_OR_CTRL, Code::KeyY)),
             PredefinedMenuItemType::SelectAll => {
                 Some(physical_accelerator(CMD_OR_CTRL, Code::KeyA))
             }
             PredefinedMenuItemType::Minimize => Some(physical_accelerator(CMD_OR_CTRL, Code::KeyM)),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             PredefinedMenuItemType::ActualSize => {
                 Some(physical_accelerator(CMD_OR_CTRL, Code::Digit0))
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             PredefinedMenuItemType::ZoomIn => Some(physical_accelerator(
                 CMD_OR_CTRL | Modifiers::SHIFT,
                 Code::Equal,
             )),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             PredefinedMenuItemType::ZoomOut => Some(physical_accelerator(CMD_OR_CTRL, Code::Minus)),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             PredefinedMenuItemType::Fullscreen => Some(physical_accelerator(
                 Modifiers::META | Modifiers::CONTROL,
                 Code::KeyF,
@@ -657,17 +706,17 @@ impl PredefinedMenuItemType {
                 CMD_OR_CTRL | Modifiers::ALT,
                 Code::KeyH,
             )),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             PredefinedMenuItemType::CloseWindow => {
                 Some(physical_accelerator(CMD_OR_CTRL, Code::KeyW))
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
             PredefinedMenuItemType::CloseWindow => {
                 Some(physical_accelerator(Modifiers::ALT, Code::F4))
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             PredefinedMenuItemType::Quit => Some(physical_accelerator(CMD_OR_CTRL, Code::KeyQ)),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             PredefinedMenuItemType::EmojiAndSymbols => Some(physical_accelerator(
                 Modifiers::META | Modifiers::CONTROL,
                 Code::Space,

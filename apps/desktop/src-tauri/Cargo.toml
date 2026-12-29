@@ -56,7 +56,7 @@ tauri-plugin-notification = "2"
 # in tauri.conf.json) and verifies every artifact it downloads against the minisign
 # public key pinned in the same file, before it installs anything.
 tauri-plugin-updater = "2"
-drag = "2.1.1"
+drag = "2.2.0"
 fs4 = { version = "1.1", features = ["sync"] }
 # Isolate intermediate cuts when assembling a session highlight reel.
 tempfile = "3"
@@ -96,7 +96,7 @@ replayed-recorder = { path = "../../../crates/recorder", features = ["test-encod
 replayed-encoder = { path = "../../../crates/encoder", features = ["test-encoders"] }
 
 # tao and muda, patched so the shipped binary never imports `SendInput` (docs/anti-cheat.md).
-# tao 0.37.1's `set_focus` presses a synthetic Alt key to win the foreground, and muda 0.20.0's
+# tao 0.38.0's `set_focus` presses a synthetic Alt key to win the foreground, and muda 0.22.3's
 # predefined Edit menu items press Ctrl+C/X/V/A/Z/Y; both go through `SendInput`, so merely
 # linking them put the API in the import table of the shipping `replayed-desktop.exe` even
 # though the shell never calls either path (`scripts/check-pe-imports.py` caught it). The

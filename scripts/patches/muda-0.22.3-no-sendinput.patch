@@ -1,6 +1,6 @@
 --- a/src/platform_impl/windows/mod.rs
 +++ b/src/platform_impl/windows/mod.rs
-@@ -1207,27 +1207,11 @@
+@@ -1176,27 +1176,11 @@
              EditCommand::Undo => VK_Z,
              EditCommand::Redo => VK_Y,
          };

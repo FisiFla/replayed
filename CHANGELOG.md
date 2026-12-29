@@ -90,6 +90,9 @@ See the [production review](docs/production-review.md) for the remaining release
 - **The updater's archive reader is `zip` 9.10.1** (`tauri-plugin-updater` 2.14.1), for
   RUSTSEC-2026-0429: `zip` 4.x aborted the process on a crafted symlink entry. A yanked
   `async-executor` (1.14.0, under the notification and single-instance plugins) is now 1.14.1.
+- **The Tauri shell is on 2.13** (`tauri` 2.13.1, `tao` 0.38.0, `muda` 0.22.3, `drag` 2.2.0). The two
+  vendored crates carry the same patches as before, so the application still links no `SendInput`.
+  Dragging a clip out reports a missing file as an error, and works from network shares.
 - **The audio link authenticates its peer process.** ffmpeg reads the game's and the microphone's PCM
   from a local socket, and the first thing to connect used to win. Another program dialling freshly
   opened loopback ports (one was seen doing exactly that) could become the audio input and be fed the
