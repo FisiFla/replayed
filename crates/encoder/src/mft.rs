@@ -1597,15 +1597,11 @@ impl MftEncoder {
     /// announcements in a queue the next drain throws away. [`Asked::Input`] is "there is room for
     /// a frame now", which is whether any credit is unspent, not whether one was read this time.
     fn pump_events(&mut self, produced: &mut Vec<EncodedFrame>) -> Result<Asked> {
-        // The scratch the sample's bytes are copied into, before they are moved into the frame.
-        // Reused across the frames of one exchange: the allocation is the size of a frame.
-        let mut scratch: Vec<u8> = Vec::new();
         loop {
             match self.next_event()? {
                 Some(EncoderEvent::NeedInput) => self.input_credits.offered(),
                 Some(EncoderEvent::HaveOutput) => {
-                    scratch.clear();
-                    if let Some(frame) = self.take_output(&mut scratch)? {
+                    if let Some(frame) = self.take_output()? {
                         produced.push(frame);
                     }
                 }
@@ -1672,7 +1668,7 @@ impl MftEncoder {
     ///
     /// `None` when the encoder had nothing to give, which is not a failure: it answers
     /// `MF_E_TRANSFORM_NEED_MORE_INPUT` until it has a frame.
-    fn take_output(&mut self, produced: &mut Vec<u8>) -> Result<Option<EncodedFrame>> {
+    fn take_output(&mut self) -> Result<Option<EncodedFrame>> {
         let mut attempts = 0u32;
         loop {
             attempts = attempts.saturating_add(1);
@@ -1744,12 +1740,15 @@ impl MftEncoder {
             // SAFETY: `data`/`length` are the out-parameters; the buffer is unlocked on every path below.
             unsafe { bytes.Lock(&mut data, None, Some(&mut length)) }
                 .context("IMFMediaBuffer::Lock")?;
-            if !data.is_null() && length > 0 {
+            let output = if !data.is_null() && length > 0 {
+                let mut buf = Vec::with_capacity(length as usize);
                 // SAFETY: `Lock` guarantees `length` readable bytes at `data` until `Unlock`.
-                produced.extend_from_slice(unsafe {
-                    std::slice::from_raw_parts(data, length as usize)
-                });
-            }
+                let slice = unsafe { std::slice::from_raw_parts(data, length as usize) };
+                buf.extend_from_slice(slice);
+                buf
+            } else {
+                Vec::new()
+            };
             // SAFETY: pairs the `Lock` above.
             unsafe {
                 let _ = bytes.Unlock();
@@ -1761,7 +1760,7 @@ impl MftEncoder {
             // went in, and the capture time is what the child's timeline is built from.
             let captured_at = self.pairing.finished();
             return Ok(Some(EncodedFrame {
-                bytes: std::mem::take(produced),
+                bytes: output,
                 captured_at,
             }));
         }
@@ -3378,7 +3377,6 @@ pub fn measure_encode_fps(
     // The measured window: the moment the encoder finished its first frame after the warm-up,
     // and the moment it finished its last.
     let mut window: Option<(Instant, Instant)> = None;
-    let mut scratch: Vec<u8> = Vec::new();
     let warm_until = Instant::now() + WARM_UP;
     let deadline = warm_until + budget + PROBE_SLACK;
     let mut spins = 0u32;
@@ -3411,11 +3409,8 @@ pub fn measure_encode_fps(
             }
             Some(EncoderEvent::HaveOutput) => {
                 let produced = encoder
-                    .take_output(&mut scratch)
+                    .take_output()
                     .with_context(|| probe_failure_note(&encoder, fed, frames))?;
-                // The bytes are not the measurement; the count is. Dropped so the probe does
-                // not hold a window's worth of encoded video.
-                scratch.clear();
                 let now = Instant::now();
                 if now >= warm_until && produced.is_some() {
                     frames = frames.saturating_add(1);

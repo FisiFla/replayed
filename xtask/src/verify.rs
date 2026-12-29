@@ -521,10 +521,12 @@ impl Session {
 // The run of the CLI under test
 // ---------------------------------------------------------------------------------------
 
-/// One line of the child's output, with the tracing timestamp when it has one.
+/// One line of the child's output, with the tracing timestamp when it has one and the
+/// harness-side elapsed seconds since the child was spawned.
 #[derive(Debug, Clone)]
 struct LogLine {
     at_ms: Option<u64>,
+    observed_s: Option<f64>,
     text: String,
 }
 
@@ -1355,16 +1357,7 @@ impl Session {
                     "criterion 1 (commit dd921b3)",
                     "if the source offers > 1.2× the rate the pacer admits, skipped > 0",
                     &measured,
-                    if !source_faster || last.skipped > 0 {
-                        Outcome::Pass // nothing to skip, or the surplus was skipped cheaply
-                    } else {
-                        Outcome::Fail(
-                            "the source delivered more frames than the pacer admits and \
-                             skipped stayed 0: every surplus frame was read back before being \
-                             dropped, which is the measured 50.8%-of-a-core cost"
-                                .to_string(),
-                        )
-                    },
+                    readback_skip_outcome(source_faster, last.skipped, offered_rate, last.declared),
                 );
             }
 
@@ -1627,12 +1620,11 @@ impl Session {
 
         // The steady-state window: after startup and before the trigger.
         let window_start = (self.opts.seconds as f64 / 4.0).max(5.0);
+        let first_ms = first_log_ms(run);
         let trigger_t = run
             .find("waiting for post-roll")
-            .and_then(|l| l.at_ms)
-            .zip(run.stdout.first().and_then(|l| l.at_ms))
-            .map(|(trigger, first)| (trigger.saturating_sub(first)) as f64 / 1000.0)
-            .unwrap_or_else(|| run.wall.as_secs_f64());
+            .and_then(|l| log_elapsed_s(l, first_ms))
+            .unwrap_or(run.wall.as_secs_f64());
         let window: Vec<&Sample> = run
             .samples
             .iter()
@@ -1712,19 +1704,17 @@ impl Session {
             SAMPLE_INTERVAL.as_secs_f64()
         );
 
-        // What the display was doing while that was measured. The cost the pipeline is being
-        // judged on is per frame it is *offered*, and Windows Graphics Capture offers a frame
-        // whenever the screen changes: a still desktop offers a few per second, a playing video or
-        // an animating page offers the display's full rate. The same code therefore reads several
-        // times higher on a busy screen, and a number without this context cannot be compared
-        // with a run that had a quiet one (the ledger's 3.1–4.0% was measured on a screen offering
-        // almost nothing; the box's 2026-10-24 runs offered ~58/s with Chrome animating and read
-        // 5.2–7.5%). The target is unchanged — this only says what it was measured against.
-        let offered = offered_frame_rate(run);
+        // What the display was doing while that was measured. Measure the offered rate over the
+        // same steady-state window as the CPU samples (falling back to the full run only when
+        // fewer than two status lines landed inside the window) so startup or post-roll activity
+        // cannot misclassify a quiet steady state as busy or vice versa.
+        let offered = offered_frame_rate_in_window(run, first.t_s, last.t_s)
+            .or_else(|| offered_frame_rate(run));
         let context = match offered {
             Some((rate, skipped)) => format!(
-                "; the display offered {rate:.1} frames/s during the run (pacer skipped \
-                 {skipped}), so the cost is per offered frame, not per admitted one"
+                "; the display offered {rate:.1} frames/s during the steady-state window (pacer \
+                 skipped {skipped} over the run), so the cost is per offered frame, not per \
+                 admitted one"
             ),
             None => String::new(),
         };
@@ -2017,13 +2007,17 @@ impl Session {
                 // reports the codec, never the implementation. Matching on the name would fail every
                 // software-encoder run and a correct `-c copy` splice.
                 let encoder_family = encoder_family(&wrote.encoder);
-                let splice_ms = at_ms.zip(trigger_at_ms).map(|(w, t)| w.saturating_sub(t));
+                let splice_ms = at_ms
+                    .zip(trigger_at_ms)
+                    .map(|(w, t)| splice_duration_ms(t, w, RUN_CONFIG.post_seconds));
                 let measured = format!(
-                    "clip video codec={video_codec}, logged encoder={}, extraction took {}{}",
+                    "clip video codec={video_codec}, logged encoder={}, extraction took {} \
+                     (after {}s post-roll){}",
                     wrote.encoder,
                     splice_ms
                         .map(|m| format!("{m}ms"))
                         .unwrap_or_else(|| "?".into()),
+                    RUN_CONFIG.post_seconds,
                     splice_ms
                         .map(|_| format!(" against a clip of {}ms of media", info.duration_ms))
                         .unwrap_or_default()
@@ -2368,6 +2362,7 @@ impl Session {
                 match stream {
                     Stream::Stdout => stdout.push(LogLine {
                         at_ms: parse_epoch_ms(&text),
+                        observed_s: Some(started.elapsed().as_secs_f64()),
                         text,
                     }),
                     Stream::Stderr => {
@@ -2410,6 +2405,7 @@ impl Session {
             match stream {
                 Stream::Stdout => stdout.push(LogLine {
                     at_ms: parse_epoch_ms(&text),
+                    observed_s: Some(started.elapsed().as_secs_f64()),
                     text,
                 }),
                 Stream::Stderr => {
@@ -2689,22 +2685,89 @@ fn cpu_envelope_percent(offered_fps: f64) -> f64 {
     3.5 + 0.08 * offered_fps.max(0.0)
 }
 
-/// The rate the display offered the pacer over the run, and the count it skipped.
+/// The outcome of `skipped_readback_skip`: a source that never offered more frames than the pacer
+/// admits gives the skip path nothing to skip, so claiming PASS with `skipped=0` would report a
+/// check that never exercised the code under test.
+fn readback_skip_outcome(
+    source_faster: bool,
+    skipped: u64,
+    offered_rate: f64,
+    declared: u32,
+) -> Outcome {
+    if skipped > 0 {
+        Outcome::Pass
+    } else if !source_faster {
+        Outcome::NotPerformed(format!(
+            "the source offered {offered_rate:.1} frames/s against {declared} declared \
+             (<= 1.2x), so there were no surplus frames for the pacer to skip"
+        ))
+    } else {
+        Outcome::Fail(
+            "the source delivered more frames than the pacer admits and skipped stayed 0: \
+             every surplus frame was read back before being dropped, which is the measured \
+             50.8%-of-a-core cost"
+                .to_string(),
+        )
+    }
+}
+
+/// Time spent splicing after the configured post-roll wait has elapsed.
+///
+/// `trigger_ms` is logged when the hotkey fires ("waiting for post-roll"), so
+/// `wrote_ms - trigger_ms` includes the whole `post_seconds` wait before the splice begins.
+fn splice_duration_ms(trigger_ms: u64, wrote_ms: u64, post_seconds: u64) -> u64 {
+    wrote_ms
+        .saturating_sub(trigger_ms)
+        .saturating_sub(post_seconds.saturating_mul(1_000))
+}
+
+/// Earliest parseable tracing timestamp in `run.stdout`.
+fn first_log_ms(run: &RunOutput) -> Option<u64> {
+    run.stdout.iter().find_map(|l| l.at_ms)
+}
+
+/// Elapsed seconds since child spawn for one log line, preferring the harness's own monotonic
+/// observation time and falling back to tracing timestamps when absent (e.g. unit-test fixtures).
+fn log_elapsed_s(line: &LogLine, first_ms: Option<u64>) -> Option<f64> {
+    line.observed_s.or_else(|| {
+        line.at_ms
+            .zip(first_ms)
+            .map(|(t, t0)| t.saturating_sub(t0) as f64 / 1000.0)
+    })
+}
+
+/// The rate the display offered the pacer over the whole run, and the total count it skipped.
 ///
 /// Computed from the same `frames=`/`skipped=` status lines the rate checks read: offered is
 /// `frames + skipped` between the first and last sample, over the wall time between them. `None`
 /// when the run has fewer than two samples to difference (the caller then says nothing rather
 /// than naming a rate it does not have).
-///
-/// It exists because the CPU criterion is a cost *per offered frame*: the same pipeline reads
-/// several times higher on a screen that presents 60 frames a second than on one that presents
-/// three, and a figure without that context is not comparable with a run that had a quieter
-/// screen.
 fn offered_frame_rate(run: &RunOutput) -> Option<(f64, u64)> {
     let parsed: Vec<(Option<u64>, Status)> = run
         .find_all("frames=")
         .filter_map(|line| parse_status(&line.text).map(|status| (line.at_ms, status)))
         .collect();
+    offered_rate_from_samples(&parsed)
+}
+
+/// The rate the display offered the pacer during `[start_s, end_s]`, matching the steady-state
+/// CPU sampling window so startup or post-roll bursts cannot skew the scenario classification.
+fn offered_frame_rate_in_window(run: &RunOutput, start_s: f64, end_s: f64) -> Option<(f64, u64)> {
+    let first_ms = first_log_ms(run);
+    let parsed: Vec<(Option<u64>, Status)> = run
+        .find_all("frames=")
+        .filter_map(|line| {
+            let t_s = log_elapsed_s(line, first_ms)?;
+            if t_s < start_s || t_s > end_s {
+                return None;
+            }
+            parse_status(&line.text).map(|status| (line.at_ms, status))
+        })
+        .collect();
+    offered_rate_from_samples(&parsed)
+}
+
+fn offered_rate_from_samples(parsed: &[(Option<u64>, Status)]) -> Option<(f64, u64)> {
     let (first_t, first) = parsed.first()?;
     let (last_t, last) = parsed.last()?;
     let offered = (last.frames + last.skipped).saturating_sub(first.frames + first.skipped);
@@ -3141,11 +3204,47 @@ fn measured_working_set(queried: Option<u64>) -> Option<u64> {
     queried.filter(|&bytes| bytes > 0)
 }
 
+/// Convert Mach absolute time ticks (returned by Darwin's `proc_pid_rusage`) into seconds using
+/// `mach_timebase_info`'s `numer / denom` nanoseconds-per-tick ratio.
+///
+/// On x86_64 Macs the ratio is `1 / 1` (already nanoseconds); on Apple Silicon it is `125 / 3`
+/// (24 MHz clock, 41.667 ns/tick), so dividing raw ticks by `1e9` under-reported CPU by 41.67x.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn mach_ticks_to_secs(ticks: u64, numer: u32, denom: u32) -> f64 {
+    if denom == 0 {
+        return 0.0;
+    }
+    (ticks as f64) * (numer as f64) / (denom as f64) / 1_000_000_000.0
+}
+
+#[cfg(target_os = "macos")]
+fn macos_timebase() -> (u32, u32) {
+    #[repr(C)]
+    struct MachTimebaseInfo {
+        numer: u32,
+        denom: u32,
+    }
+    extern "C" {
+        fn mach_timebase_info(info: *mut MachTimebaseInfo) -> libc::c_int;
+    }
+    static TIMEBASE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    *TIMEBASE.get_or_init(|| {
+        let mut tb = MachTimebaseInfo { numer: 1, denom: 1 };
+        // SAFETY: `tb` is a valid out-parameter for `mach_timebase_info`.
+        let rc = unsafe { mach_timebase_info(&mut tb) };
+        if rc == 0 && tb.denom > 0 {
+            (tb.numer, tb.denom)
+        } else {
+            (1, 1)
+        }
+    })
+}
+
 #[cfg(target_os = "macos")]
 fn sample_process(child: &Child) -> Option<(f64, u64)> {
     // `proc_pid_rusage` rather than `ps`: no subprocess (a sandboxed shell denies `ps`) and exactly
-    // the two numbers wanted. `ri_user_time` + `ri_system_time` are nanoseconds of CPU;
-    // `ri_resident_size` is the resident set in bytes, macOS's analogue of the working set.
+    // the two numbers wanted. `ri_user_time` + `ri_system_time` are in Mach absolute time units
+    // (scaled via `mach_timebase_info`); `ri_resident_size` is the resident set in bytes.
     let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
     // SAFETY: `info` is a live, fully owned `rusage_info_v2`; `proc_pid_rusage` fills it
     // in for a pid that is our own live child. The cast is the signature libc declares
@@ -3165,7 +3264,12 @@ fn sample_process(child: &Child) -> Option<(f64, u64)> {
         if info.ri_resident_size == 0 {
             return None;
         }
-        let cpu_s = (info.ri_user_time + info.ri_system_time) as f64 / 1_000_000_000.0;
+        let (numer, denom) = macos_timebase();
+        let cpu_s = mach_ticks_to_secs(
+            info.ri_user_time.saturating_add(info.ri_system_time),
+            numer,
+            denom,
+        );
         Some((cpu_s, info.ri_resident_size))
     }
 }
@@ -3437,12 +3541,14 @@ mod tests {
             stdout: vec![
                 LogLine {
                     at_ms: Some(1_000),
+                    observed_s: None,
                     text: "frames=10 segments=1 bytes=0 span=1000ms evicted=0 dropped=0 \
                            dropped_audio=0 skipped=30 fps=10.0/30 configured=30"
                         .to_string(),
                 },
                 LogLine {
                     at_ms: Some(3_000),
+                    observed_s: None,
                     text: "frames=50 segments=1 bytes=0 span=5000ms evicted=0 dropped=0 \
                            dropped_audio=0 skipped=106 fps=25.0/30 configured=30"
                         .to_string(),
@@ -3462,6 +3568,79 @@ mod tests {
         let mut single = run;
         single.stdout.truncate(1);
         assert_eq!(offered_frame_rate(&single), None);
+    }
+
+    #[test]
+    fn offered_rate_in_window_ignores_activity_outside_steady_state() {
+        let status = |at_ms, observed_s, frames, skipped| LogLine {
+            at_ms: Some(at_ms),
+            observed_s: Some(observed_s),
+            text: format!(
+                "frames={frames} segments=1 bytes=0 span=1000ms evicted=0 dropped=0 \
+                 dropped_audio=0 skipped={skipped} fps=10.0/30 configured=30"
+            ),
+        };
+        let run = RunOutput {
+            stdout: vec![
+                // Busy startup burst (0s..2s): 120 offered frames over 2s = 60/s
+                status(1_000, 0.5, 0, 0),
+                status(3_000, 2.5, 60, 60),
+                // Quiet steady-state window (5s..15s): 40 offered frames over 10s = 4/s
+                status(6_000, 5.5, 65, 60),
+                status(16_000, 15.5, 105, 60),
+                // Busy post-roll burst (20s..22s): 120 offered frames over 2s = 60/s
+                status(21_000, 20.5, 110, 60),
+                status(23_000, 22.5, 170, 120),
+            ],
+            command: "replayed-cli buffer".to_string(),
+            exit_code: Some(0),
+            timed_out: false,
+            stderr: String::new(),
+            wall: Duration::from_secs(25),
+            samples: Vec::new(),
+        };
+        let (window_rate, _) =
+            offered_frame_rate_in_window(&run, 5.0, 16.0).expect("two samples in window");
+        assert!((window_rate - 4.0).abs() < 0.001, "got {window_rate}/s");
+        assert_eq!(cpu_verdict(Some(window_rate)), CpuVerdict::Judged);
+    }
+
+    #[test]
+    fn mach_ticks_convert_for_intel_and_apple_silicon() {
+        // Intel x86_64: 1/1 (already nanoseconds).
+        assert!((mach_ticks_to_secs(1_000_000_000, 1, 1) - 1.0).abs() < 1e-9);
+        // Apple Silicon: 24 MHz clock (125/3 ns per tick), so 24_000_000 ticks = 1.0 s.
+        assert!((mach_ticks_to_secs(24_000_000, 125, 3) - 1.0).abs() < 1e-9);
+        // Zero denominator never divides by zero.
+        assert_eq!(mach_ticks_to_secs(1_000, 125, 0), 0.0);
+    }
+
+    #[test]
+    fn readback_skip_is_not_performed_when_the_source_offers_no_surplus() {
+        assert!(matches!(
+            readback_skip_outcome(true, 10, 58.0, 30),
+            Outcome::Pass
+        ));
+        assert!(matches!(
+            readback_skip_outcome(false, 2, 10.0, 30),
+            Outcome::Pass
+        ));
+        assert!(matches!(
+            readback_skip_outcome(false, 0, 4.0, 30),
+            Outcome::NotPerformed(_)
+        ));
+        assert!(matches!(
+            readback_skip_outcome(true, 0, 58.0, 30),
+            Outcome::Fail(_)
+        ));
+    }
+
+    #[test]
+    fn splice_duration_excludes_the_post_roll_wait() {
+        // 4,000 ms elapsed from trigger to write with a 3 s post-roll means 1,000 ms of splice.
+        assert_eq!(splice_duration_ms(10_000, 14_000, 3), 1_000);
+        // Saturates cleanly if a stub writes earlier than post_seconds.
+        assert_eq!(splice_duration_ms(10_000, 11_000, 3), 0);
     }
 
     #[test]

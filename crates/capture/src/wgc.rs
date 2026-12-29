@@ -990,12 +990,17 @@ impl Session {
         let content = frame
             .ContentSize()
             .context("Direct3D11CaptureFrame::ContentSize")?;
-        let texture = self.surface_size(&frame)?;
-        match classify_frame((content.Width, content.Height), texture, self.size) {
+        let (texture, desc) = Self::frame_texture(&frame)?;
+        match classify_frame(
+            (content.Width, content.Height),
+            (desc.Width, desc.Height),
+            self.size,
+        ) {
             FrameGeometry::Current => {}
             FrameGeometry::Resized(to) => {
                 let from = self.size;
                 // Whether or not the rebuild works, this frame is a crop or a padding and is released.
+                drop(texture);
                 let rebuilt = self.recreate_pool(to);
                 let closed = frame.Close();
                 rebuilt?;
@@ -1010,6 +1015,7 @@ impl Session {
             FrameGeometry::Stale | FrameGeometry::Empty => {
                 // Queued by the pool before it was rebuilt, or a minimised window with no area:
                 // nothing to copy, and the pool is not to be rebuilt for either.
+                drop(texture);
                 frame
                     .Close()
                     .context("closing a WGC frame that is not copied")?;
@@ -1028,7 +1034,8 @@ impl Session {
         let wall = clock_base().elapsed();
         let pts = self.clock.at(stamp, wall);
 
-        let staged = self.copy_out(&frame, pts);
+        let staged = self.copy_out(&texture, &desc, pts);
+        drop(texture);
         // Release the frame whether or not the copy worked, or the pool starves after BUFFER_COUNT frames.
         let closed = frame.Close();
         let frame = staged?;
@@ -1071,8 +1078,10 @@ impl Session {
         Ok(discarded)
     }
 
-    /// The size of the frame's own surface, which is the size the pool was built for.
-    fn surface_size(&self, frame: &Direct3D11CaptureFrame) -> Result<(u32, u32)> {
+    /// Extract the underlying D3D11 texture and its descriptor once per captured frame.
+    fn frame_texture(
+        frame: &Direct3D11CaptureFrame,
+    ) -> Result<(ID3D11Texture2D, D3D11_TEXTURE2D_DESC)> {
         let surface: IDirect3DSurface =
             frame.Surface().context("Direct3D11CaptureFrame::Surface")?;
         let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
@@ -1082,7 +1091,7 @@ impl Session {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: `desc` is a valid out-parameter for this texture.
         unsafe { texture.GetDesc(&mut desc) };
-        Ok((desc.Width, desc.Height))
+        Ok((texture, desc))
     }
 
     /// Rebuild the frame pool for content of another size, and record the change for the owner.
@@ -1130,17 +1139,12 @@ impl Session {
     }
 
     /// Hand over a GPU texture or stage-copy the frame into CPU-visible memory as BGRA8.
-    fn copy_out(&mut self, frame: &Direct3D11CaptureFrame, pts: Duration) -> Result<PolledFrame> {
-        let surface: IDirect3DSurface =
-            frame.Surface().context("Direct3D11CaptureFrame::Surface")?;
-        let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
-        // SAFETY: `access` is the frame's own surface; `GetInterface` is the documented way to reach the
-        // underlying D3D11 texture from it.
-        let texture: ID3D11Texture2D = unsafe { access.GetInterface() }?;
-
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: `desc` is a valid out-parameter for this texture.
-        unsafe { texture.GetDesc(&mut desc) };
+    fn copy_out(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        desc: &D3D11_TEXTURE2D_DESC,
+        pts: Duration,
+    ) -> Result<PolledFrame> {
         if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
             // The encoder pipe is fixed to `bgra`; a different pixel layout would give colour-shifted
             // video, so refuse the frame and say why.
@@ -1154,7 +1158,7 @@ impl Session {
         // Handed over rather than read back when textures were asked for: no staging texture, `Map` or
         // row copy; the pixels stay in VRAM and only a COM reference crosses.
         if self.handover.is_some() {
-            let Some(owned) = self.handover_texture(&texture)? else {
+            let Some(owned) = self.handover_texture(texture, desc)? else {
                 return Ok(PolledFrame::Skipped);
             };
             return Ok(PolledFrame::Ready(Frame {
@@ -1167,7 +1171,12 @@ impl Session {
             }));
         }
 
-        let row_bytes = width as usize * 4;
+        let row_bytes = (width as usize)
+            .checked_mul(4)
+            .context("WGC frame row size overflowed")?;
+        let data_len = row_bytes
+            .checked_mul(height as usize)
+            .context("WGC frame byte size overflowed")?;
         let staging = self.staging_texture(width, height, desc.Format)?;
         let dst: &ID3D11Resource = &staging;
 
@@ -1178,9 +1187,9 @@ impl Session {
         // issued on the same immediate context the `Map` below is ordered against, so the copy is
         // complete before the mapped bytes are read. The textures match in size, format, mip level,
         // array size and sample count, which makes the whole-resource copy valid.
-        unsafe { self.context.CopyResource(dst, &texture) };
+        unsafe { self.context.CopyResource(dst, texture) };
 
-        let mut data = vec![0u8; row_bytes * height as usize];
+        let mut data = vec![0u8; data_len];
 
         // SAFETY: as above, `dst` belongs to this immediate context's device. `Map` is checked before
         // the copy and the `Unmap` below runs on every path that successfully mapped.
@@ -1189,15 +1198,20 @@ impl Session {
             self.context
                 .Map(dst, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .map(|()| mapped)
-        };
-        let mapped = match mapped {
-            Ok(mapped) => mapped,
-            Err(e) => bail!("mapping the WGC staging texture failed: {e}"),
-        };
+        }
+        .context("mapping the WGC staging texture failed")?;
         if mapped.pData.is_null() {
             // SAFETY: paired with the successful `Map` above.
             unsafe { self.context.Unmap(dst, 0) };
             bail!("D3D11 Map returned a null data pointer for the WGC staging texture");
+        }
+        if (mapped.RowPitch as usize) < row_bytes {
+            // SAFETY: paired with the successful `Map` above.
+            unsafe { self.context.Unmap(dst, 0) };
+            bail!(
+                "D3D11 Map returned RowPitch {} smaller than row length {row_bytes}",
+                mapped.RowPitch
+            );
         }
         // SAFETY: `pData` points at a mapped staging texture holding at least `RowPitch * height`
         // readable bytes; `data` is exactly `row_bytes * height` long, so each row copy stays inside both
@@ -1239,10 +1253,11 @@ impl Session {
     ///
     /// `CopyResource` moves the 33 MB on the GPU in microseconds, where the staging copy and row-by-row
     /// `Map` it replaces moved the same bytes through system memory per frame.
-    fn handover_texture(&mut self, source: &ID3D11Texture2D) -> Result<Option<GpuTexture>> {
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: `desc` is a valid out-parameter for `source`.
-        unsafe { source.GetDesc(&mut desc) };
+    fn handover_texture(
+        &mut self,
+        source: &ID3D11Texture2D,
+        desc: &D3D11_TEXTURE2D_DESC,
+    ) -> Result<Option<GpuTexture>> {
         let Some(slot) = self
             .handover
             .get_or_insert_with(Handover::default)
