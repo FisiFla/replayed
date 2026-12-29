@@ -2077,6 +2077,7 @@ fn merge_migrated(
                 toml::Value::Table(new),
             ) => {
                 merge_migrated(&mut existing, old, new)?;
+                table.insert(key, toml_edit::Item::Table(existing));
             }
             (Some(existing), _, value) => {
                 if item_value(&existing).as_ref() != Some(value) {
@@ -4420,5 +4421,28 @@ mod tests {
                 "{bad:?} must be refused"
             );
         }
+    }
+
+    #[test]
+    fn nested_table_migrations_persist_into_the_document() {
+        let text = "schema_version = 1\n\n[encode]\n# keep this comment\nfps = 30\nlegacy = true\n";
+        let mut doc: toml_edit::DocumentMut = text.parse().unwrap();
+        let step = |table: &mut toml::Table| -> Result<(), String> {
+            let encode = table
+                .get_mut("encode")
+                .and_then(toml::Value::as_table_mut)
+                .unwrap();
+            encode.remove("legacy");
+            encode.insert("fps".to_string(), toml::Value::Integer(60));
+            encode.insert("quality".to_string(), toml::Value::String("high".into()));
+            Ok(())
+        };
+        migrate_document(&mut doc, text, 2, &[step]).unwrap();
+        let rendered = doc.to_string();
+        assert!(rendered.contains("schema_version = 2"), "{rendered}");
+        assert!(rendered.contains("# keep this comment"), "{rendered}");
+        assert!(rendered.contains("fps = 60"), "{rendered}");
+        assert!(rendered.contains("quality = \"high\""), "{rendered}");
+        assert!(!rendered.contains("legacy"), "{rendered}");
     }
 }

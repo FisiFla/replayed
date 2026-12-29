@@ -148,10 +148,12 @@ fn steam_roots_from(registered: Option<PathBuf>) -> Vec<PathBuf> {
 /// the default locations still apply, so this can only add a root, never remove one.
 #[cfg(windows)]
 fn registered_steam_path() -> Option<PathBuf> {
-    let output = replayed_media::sidecar_command("reg")
-        .args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"])
-        .output()
-        .ok()?;
+    let output = replayed_media::sidecar_command(crate::background::windows_system_exe(
+        r"System32\reg.exe",
+    ))
+    .args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"])
+    .output()
+    .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -434,23 +436,17 @@ fn write_cfg_atomically_with(
     write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let dir = dest.parent().unwrap_or_else(|| Path::new("."));
-    // The name carries the pid and a counter so two installs cannot share it.
-    static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = dir.join(format!(".{GSI_CFG_NAME}.{}.{seq}.tmp", std::process::id()));
-    let attempt = || -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp)?;
-        write(&mut file, text.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, dest)
-    };
-    if let Err(err) = attempt() {
-        // The temp file goes, whatever the failure was: a leftover would be a half-written
-        // cfg sitting in the game's directory under a name nothing reads.
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
+    // CSPRNG-randomised temp name opened exclusively (`O_EXCL` / `CREATE_NEW`) so a pre-planted
+    // symlink in a shared Steam `cfg` directory cannot redirect the write, and the file is
+    // removed automatically on drop if writing or syncing fails.
+    let mut temp = tempfile::Builder::new()
+        .prefix(&format!(".{GSI_CFG_NAME}."))
+        .suffix(".tmp")
+        .rand_bytes(12)
+        .tempfile_in(dir)?;
+    write(temp.as_file_mut(), text.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(dest).map_err(|err| err.error)?;
     Ok(())
 }
 

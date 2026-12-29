@@ -15,13 +15,14 @@
   interface Props {
     sessions: SessionView[];
     selectedId: number | null;
+    busy?: boolean;
     activeSession?: [number, number] | null;
     onSelect: (id: number) => void;
     onFavourite: (id: number, startedAtMs: number, favourite: boolean) => void;
     onDelete: (id: number, startedAtMs: number) => void;
   }
 
-  let { sessions, selectedId, activeSession = null, onSelect, onFavourite, onDelete }: Props = $props();
+  let { sessions, selectedId, busy = false, activeSession = null, onSelect, onFavourite, onDelete }: Props = $props();
 
   /** The session whose delete button is armed, if any. */
   let confirming = $state<string | null>(null);
@@ -63,6 +64,7 @@
           <button
             type="button"
             class="icon star"
+            disabled={busy}
             aria-pressed={session.favourite}
             aria-label={session.favourite ? 'Unfavourite session' : 'Favourite session'}
             title={session.favourite
@@ -74,7 +76,7 @@
           </button>
 
           {#if confirming === identity}
-            <button type="button" class="danger" onclick={() => { confirming = null; onDelete(session.id, session.startedAtMs); }}>
+            <button type="button" class="danger" disabled={busy} onclick={() => { confirming = null; onDelete(session.id, session.startedAtMs); }}>
               Confirm
             </button>
             <button type="button" onclick={() => (confirming = null)}>Cancel</button>
@@ -82,6 +84,7 @@
             <button
               type="button"
               class="icon"
+              disabled={busy}
               aria-label="Delete this session"
               title="Delete this session"
               onclick={() => (confirming = identity)}

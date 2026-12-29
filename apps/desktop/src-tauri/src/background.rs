@@ -884,26 +884,208 @@ fn remove_entry(
     ))
 }
 
-/// Apply `[app] start_with_system` through `reg.exe`.
+/// Resolve a Windows system executable under `%SystemRoot%` so `CreateProcessW` cannot be
+/// hijacked by a stray binary in the application directory or current working directory.
+#[cfg(windows)]
+pub(crate) fn windows_system_exe(relative: &str) -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    root.join(relative)
+}
+
+/// Apply `[app] start_with_system` directly through Win32 Registry APIs.
+///
+/// Uses `RegGetValueW` / `RegSetValueExW` / `RegDeleteValueW` rather than `reg.exe`, so it works
+/// identically on every Windows locale (`ERROR_FILE_NOT_FOUND` instead of English stderr text),
+/// preserves consecutive spaces in paths, and spawns no subprocess.
 ///
 /// A failure is returned, never fatal: an autostart entry that could not be written must not
 /// stop a recording session.
 #[cfg(windows)]
 pub fn apply_autostart(enabled: bool, exe: &Path) -> Result<AutostartOutcome, String> {
-    let mut run = |argv: &[String]| -> Result<RegOutput, String> {
-        let output = replayed_media::sidecar_command("reg")
-            .args(argv)
-            .output()
-            .map_err(|err| format!("reg.exe could not be run: {err}"))?;
-        // What the command produced, not what it meant: the "there is nothing there" rule is
-        // one rule, and it lives with the sync rather than here.
-        Ok(RegOutput {
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            code: output.status.code(),
-        })
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
     };
-    sync_autostart(enabled, exe, &mut run)
+
+    const SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    const VALUE_NAME: PCWSTR = w!("replayed");
+
+    let read_value = || -> Result<Option<String>, String> {
+        let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+        let mut bytes: u32 = 0;
+        // SAFETY: querying the required buffer size with a null data pointer.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                SUBKEY,
+                VALUE_NAME,
+                flags,
+                None,
+                None,
+                Some(&mut bytes),
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if status != ERROR_SUCCESS {
+            return Err(format!("RegGetValueW failed with code {}", status.0));
+        }
+        if bytes == 0 {
+            return Ok(Some(String::new()));
+        }
+        let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+        let mut out_bytes = (buf.len() * 2) as u32;
+        // SAFETY: `buf` is at least `out_bytes` bytes long and properly aligned for UTF-16.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                SUBKEY,
+                VALUE_NAME,
+                flags,
+                None,
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut out_bytes),
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if status != ERROR_SUCCESS {
+            return Err(format!("RegGetValueW failed with code {}", status.0));
+        }
+        let units = (out_bytes as usize) / 2;
+        let slice = &buf[..units.min(buf.len())];
+        let trimmed = slice.strip_suffix(&[0]).unwrap_or(slice);
+        Ok(Some(String::from_utf16_lossy(trimmed)))
+    };
+
+    let write_value = |data: &str| -> Result<(), String> {
+        let mut key = HKEY::default();
+        // SAFETY: creating/opening our own HKCU Run key with write access.
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                SUBKEY,
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut key,
+                None,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(format!(
+                "could not open the Windows autostart key: error {}",
+                status.0
+            ));
+        }
+        let wide: Vec<u16> = data.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is NUL-terminated UTF-16LE, reinterpreted as its exact byte slice.
+        let byte_slice =
+            unsafe { std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2) };
+        // SAFETY: `key` is a live opened HKEY closed immediately below.
+        let set_status = unsafe { RegSetValueExW(key, VALUE_NAME, None, REG_SZ, Some(byte_slice)) };
+        // SAFETY: pairs the successful `RegCreateKeyExW` above.
+        unsafe {
+            let _ = RegCloseKey(key);
+        }
+        if set_status != ERROR_SUCCESS {
+            return Err(format!(
+                "could not write the Windows autostart entry: error {}",
+                set_status.0
+            ));
+        }
+        Ok(())
+    };
+
+    let delete_value = || -> Result<bool, String> {
+        let mut key = HKEY::default();
+        // SAFETY: opening our own HKCU Run key for value deletion.
+        let status =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, SUBKEY, None, KEY_SET_VALUE, &mut key) };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(false);
+        }
+        if status != ERROR_SUCCESS {
+            return Err(format!(
+                "could not open the Windows autostart key: error {}",
+                status.0
+            ));
+        }
+        // SAFETY: `key` is a live opened HKEY closed immediately below.
+        let del_status = unsafe { RegDeleteValueW(key, VALUE_NAME) };
+        // SAFETY: pairs the successful `RegOpenKeyExW` above.
+        unsafe {
+            let _ = RegCloseKey(key);
+        }
+        if del_status == ERROR_SUCCESS {
+            Ok(true)
+        } else if del_status == ERROR_FILE_NOT_FOUND {
+            Ok(false)
+        } else {
+            Err(format!(
+                "could not remove the Windows autostart entry: error {}",
+                del_status.0
+            ))
+        }
+    };
+
+    let mut read_failed = false;
+    let registered = match read_value() {
+        Ok(value) => value,
+        Err(err) => {
+            if enabled {
+                return Err(format!("could not read the Windows autostart entry: {err}"));
+            }
+            read_failed = true;
+            tracing::warn!("the Windows autostart entry could not be read: {err}");
+            None
+        }
+    };
+    let wanted = autostart_command(exe);
+
+    match (enabled, registered) {
+        (true, Some(path)) if path == wanted => Ok(AutostartOutcome::Unchanged),
+        (true, Some(path)) => {
+            if !is_our_entry(&path, exe) {
+                return Err(format!(
+                    "the Windows autostart entry {AUTOSTART_VALUE} points at {path}, which is not \
+                     this application, so it was left alone"
+                ));
+            }
+            write_value(&wanted)?;
+            Ok(AutostartOutcome::Enabled)
+        }
+        (true, None) => {
+            write_value(&wanted)?;
+            Ok(AutostartOutcome::Enabled)
+        }
+        (false, Some(path)) => {
+            if !is_our_entry(&path, exe) {
+                return Err(format!(
+                    "the Windows autostart entry {AUTOSTART_VALUE} points at {path}, which is not \
+                     this application, so it was left alone"
+                ));
+            }
+            delete_value()?;
+            Ok(AutostartOutcome::Removed)
+        }
+        (false, None) if read_failed => Ok(if delete_value()? {
+            AutostartOutcome::Removed
+        } else {
+            AutostartOutcome::Unchanged
+        }),
+        (false, None) => Ok(AutostartOutcome::Unchanged),
+    }
 }
 
 /// Off Windows there is no entry to keep in sync, and the shell says so rather than pretending.
@@ -1000,13 +1182,20 @@ impl FileManager {
     }
 }
 
-/// The program and arguments that reveal `path`: the file itself, selected, when it exists, and
-/// its folder when it does not, so a user without a `config.toml` has somewhere to create it.
+/// The program and arguments that reveal `path`: the file itself, selected, when it exists as a
+/// file; the directory itself when `path` is an existing directory; and its parent folder when
+/// `path` does not exist yet (so a user without a `config.toml` has somewhere to create it).
 ///
 /// Pure, so a test pins the shape for every platform on any host. `tauri-plugin-opener` would
 /// add a dependency, a JavaScript package and a capability for the same two lines.
 pub fn reveal_command(path: &Path, manager: FileManager) -> (String, Vec<String>) {
-    let folder = || path.parent().unwrap_or(path).display().to_string();
+    let folder = || {
+        if path.is_dir() {
+            path.display().to_string()
+        } else {
+            path.parent().unwrap_or(path).display().to_string()
+        }
+    };
     match (manager, path.is_file()) {
         (FileManager::Explorer, true) => (
             "explorer".to_string(),
@@ -1035,6 +1224,13 @@ pub fn reveal_command(path: &Path, manager: FileManager) -> (String, Vec<String>
 /// Every call site that spawns [`reveal_command`] should spawn this instead.
 pub fn reveal_process(path: &Path, manager: FileManager) -> std::process::Command {
     let (program, args) = reveal_command(path, manager);
+    #[cfg(windows)]
+    let mut command = if manager == FileManager::Explorer {
+        replayed_media::sidecar_command(windows_system_exe("explorer.exe"))
+    } else {
+        replayed_media::sidecar_command(&program)
+    };
+    #[cfg(not(windows))]
     let mut command = replayed_media::sidecar_command(&program);
     for arg in &args {
         #[cfg(windows)]
@@ -2155,6 +2351,25 @@ mod tests {
                 assert!(why.contains("nothing to register"), "{why}");
             }
             other => panic!("off Windows there is nothing to apply, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reveal_opens_an_existing_directory_directly_not_its_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("replayed");
+        std::fs::create_dir_all(&data).unwrap();
+        for manager in [
+            FileManager::Explorer,
+            FileManager::MacOs,
+            FileManager::XdgOpen,
+        ] {
+            let (_prog, args) = reveal_command(&data, manager);
+            assert_eq!(
+                args,
+                vec![data.display().to_string()],
+                "existing directory must open itself for {manager:?}"
+            );
         }
     }
 }

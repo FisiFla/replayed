@@ -61,7 +61,17 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
     let spec = clipboard_command(path, FileManager::current()).ok_or_else(|| {
         "copying a file to the clipboard is not supported on this platform".to_string()
     })?;
-    let output = replayed_media::sidecar_command(&spec.program)
+    #[cfg(windows)]
+    let mut command = if spec.program == "powershell" {
+        replayed_media::sidecar_command(crate::background::windows_system_exe(
+            r"System32\WindowsPowerShell\v1.0\powershell.exe",
+        ))
+    } else {
+        replayed_media::sidecar_command(&spec.program)
+    };
+    #[cfg(not(windows))]
+    let mut command = replayed_media::sidecar_command(&spec.program);
+    let output = command
         .args(&spec.args)
         .envs(spec.env.iter().map(|(k, v)| (k, v)))
         .output()

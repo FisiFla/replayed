@@ -254,6 +254,7 @@
           <button
             class="icon star"
             type="button"
+            disabled={busy}
             aria-pressed={clip.favourite}
             aria-label={clip.favourite ? 'Remove from favourites' : 'Add to favourites'}
             title="Favourites are exempt from the storage policy's cap and age rules"

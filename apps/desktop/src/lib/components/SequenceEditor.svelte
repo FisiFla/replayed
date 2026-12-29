@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick, untrack } from 'svelte';
   import type { ClipView } from '../clips';
+  import { errorMessage } from '../ipc';
   import {
     assemblyCuts, maxCuts, maxMs, readProjects, validProjectName, writeProjects,
     type SequenceProject,
@@ -342,7 +343,7 @@
       baseline = signature;
       message = `Saved “${name}” on this device.`;
     } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
+      const reason = errorMessage(error);
       storageError = `Project not saved. ${reason} Your edits are still open. Favourites may have changed.`;
     } finally {
       protecting = false;
