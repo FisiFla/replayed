@@ -764,7 +764,8 @@ mod wasapi_impl {
         // SAFETY: both out-parameters are valid.
         unsafe { audio.GetDevicePeriod(Some(&mut default_period), Some(&mut minimum_period)) }
             .map_err(wasapi_call("IAudioClient::GetDevicePeriod"))?;
-        let buffer_duration = crate::buffer_duration_for(default_period, minimum_period);
+        let buffer_duration = crate::buffer_duration_for(default_period, minimum_period)
+            .map_err(anyhow::Error::msg)?;
 
         // Deliberately no fallback to the device's own format if this fails: those bytes would be
         // labelled 48kHz stereo and the byte-count timeline would drift against the game track and the
