@@ -845,11 +845,15 @@ mod tests {
         assert!(packet_hns < anchor_hns, "timestamp wrapped around zero");
 
         // Works both when the app started recently (< 51.24 h) and after long tray uptime (>= 51.24 h).
+        // `2^64` is not an exact multiple of `frequency`, so the engine's integer division loses at
+        // most one 100 ns tick across the wrap instant.
         for anchor in [Duration::from_secs(10), Duration::from_secs(60 * 3600)] {
-            assert_eq!(
-                qpc_to_shared_with_frequency(packet_hns, anchor_hns, anchor, frequency),
-                Some(anchor + Duration::from_secs(1)),
-                "packet 1 s after anchor across the wrap boundary (anchor={anchor:?})"
+            let got = qpc_to_shared_with_frequency(packet_hns, anchor_hns, anchor, frequency)
+                .expect("wrapped packet must stay on the shared clock");
+            let expected = anchor + Duration::from_secs(1);
+            assert!(
+                got.abs_diff(expected) <= Duration::from_nanos(200),
+                "expected ~{expected:?} across wrap boundary, got {got:?} (anchor={anchor:?})"
             );
         }
     }

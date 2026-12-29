@@ -4425,9 +4425,7 @@ mod tests {
 
     #[test]
     fn nested_table_migrations_persist_into_the_document() {
-        let text = "schema_version = 1\n\n[encode]\n# keep this comment\nfps = 30\nlegacy = true\n";
-        let mut doc: toml_edit::DocumentMut = text.parse().unwrap();
-        let step = |table: &mut toml::Table| -> Result<(), String> {
+        fn step(table: &mut toml::Table) {
             let encode = table
                 .get_mut("encode")
                 .and_then(toml::Value::as_table_mut)
@@ -4435,8 +4433,9 @@ mod tests {
             encode.remove("legacy");
             encode.insert("fps".to_string(), toml::Value::Integer(60));
             encode.insert("quality".to_string(), toml::Value::String("high".into()));
-            Ok(())
-        };
+        }
+        let text = "schema_version = 1\n\n[encode]\n# keep this comment\nfps = 30\nlegacy = true\n";
+        let mut doc: toml_edit::DocumentMut = text.parse().unwrap();
         migrate_document(&mut doc, text, 2, &[step]).unwrap();
         let rendered = doc.to_string();
         assert!(rendered.contains("schema_version = 2"), "{rendered}");
