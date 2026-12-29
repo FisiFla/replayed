@@ -63,7 +63,7 @@ fi
 # Injecting, hooking, reading or writing another process, and synthesising input.
 # SendKeys / AutoHotkey / WScript.Shell are how a *script* does the same thing without
 # naming a Win32 call.
-pattern='WriteProcessMemory|ReadProcessMemory|SetWindowsHookEx|SetWinEventHook|SendInput|CreateRemoteThread|NtWriteVirtualMemory|NtReadVirtualMemory|ZwWriteVirtualMemory|VirtualAllocEx|keybd_event|mouse_event|SetThreadContext|GetThreadContext|QueueUserAPC|LoadLibrary([AW])?(Ex)?([AW])?\(|OpenProcess|SuspendThread|ResumeThread|RtlCreateUserThread|NtCreateThreadEx|DeviceIoControl|CreateFileMapping|MapViewOfFile|PostMessage|SendMessage|GetProcAddress|GetModuleHandle[AW]|GetAsyncKeyState|GetKeyState|FindWindow|EnumDesktopWindows|GetForegroundWindow|SendKeys|AutoHotkey|WScript\.Shell|AttachThreadInput|SetCursorPos|Inject(Keyboard|Mouse|Touch)Input|RegisterRawInputDevices|BlockInput|\.[[:space:]]*set_focus[[:space:]]*\('
+pattern='WriteProcessMemory|ReadProcessMemory|SetWindowsHookEx|SetWinEventHook|SendInput|CreateRemoteThread|NtWriteVirtualMemory|NtReadVirtualMemory|ZwWriteVirtualMemory|ZwReadVirtualMemory|VirtualAllocEx|VirtualProtectEx|VirtualQueryEx|keybd_event|mouse_event|SetThreadContext|GetThreadContext|QueueUserAPC|LoadLibrary([AW])?(Ex)?([AW])?|OpenProcess|NtOpenProcess|SuspendThread|ResumeThread|RtlCreateUserThread|NtCreateThreadEx|DeviceIoControl|CreateFileMapping|MapViewOfFile|PostMessage|SendMessage|GetProcAddress|GetModuleHandle(Ex)?[AW]|GetAsyncKeyState|GetKeyState|FindWindow|EnumDesktopWindows|GetForegroundWindow|SendKeys|AutoHotkey|WScript\.Shell|AttachThreadInput|SetCursorPos|Inject(Keyboard|Mouse|Touch|SyntheticPointer)Input|RegisterRawInputDevices|BlockInput|\.[[:space:]]*set_focus[[:space:]]*\('
 
 # `.set_focus(` is in the list although it is not a Win32 name: on Windows, tao implements the
 # window's `set_focus` by sending a synthetic Alt key through `SendInput` (see
@@ -195,6 +195,7 @@ fi
 feature_owners() {
   case "$1" in
     Win32_System_Memory | Win32_System_Diagnostics_Debug | Win32_System_Ioctl | \
+      Win32_System_LibraryLoader | Wdk_System_Threading | \
       Win32_UI_Accessibility | Win32_UI_Input | Win32_UI_Input_Pointer | \
       Win32_UI_Input_Touch) echo "-" ;;
     Win32_UI_Input_KeyboardAndMouse | Win32_System_Diagnostics_ToolHelp) echo "crates/events/Cargo.toml" ;;
@@ -205,7 +206,7 @@ feature_owners() {
   esac
 }
 feature_failures=""
-for manifest in Cargo.toml crates/*/Cargo.toml xtask/Cargo.toml apps/desktop/src-tauri/Cargo.toml; do
+for manifest in Cargo.toml crates/*/Cargo.toml xtask/Cargo.toml apps/*/Cargo.toml apps/desktop/src-tauri/Cargo.toml; do
   [ -f "$manifest" ] || continue
   for feature in $(grep -oE '"(Win32|Wdk)_[A-Za-z0-9_]+"' "$manifest" | tr -d '"' | sort -u); do
     owners=$(feature_owners "$feature")

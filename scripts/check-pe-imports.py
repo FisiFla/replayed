@@ -75,25 +75,71 @@ FORBIDDEN = [
     r"CreateRemoteThread(Ex)?",
     r"OpenProcess",
     r"NtOpenProcess",
+    r"ZwOpenProcess",
     r"NtReadVirtualMemory",
     r"NtWriteVirtualMemory",
     r"ZwReadVirtualMemory",
     r"ZwWriteVirtualMemory",
+    r"NtAllocateVirtualMemory",
+    r"ZwAllocateVirtualMemory",
+    r"NtProtectVirtualMemory",
+    r"ZwProtectVirtualMemory",
     r"NtCreateThreadEx",
+    r"ZwCreateThreadEx",
     r"RtlCreateUserThread",
     r"QueueUserAPC",
+    r"NtQueueApcThread",
+    r"ZwQueueApcThread",
     r"SetThreadContext",
+    r"GetThreadContext",
+    r"SuspendThread",
+    r"ResumeThread",
+    r"NtSuspendThread",
+    r"NtResumeThread",
 ]
 FORBIDDEN_RE = re.compile(r"^(?:%s)$" % "|".join(FORBIDDEN), re.IGNORECASE)
 
 # The same names as they would appear as *text* inside the image (a `GetProcAddress` operand,
-# a string literal). Bounded by non-identifier bytes, so `SendInputTimeout` is not `SendInput`
-# and a longer identifier that merely contains a name is not a hit.
+# a string literal), in both ASCII and UTF-16LE wide-string form. Bounded by non-identifier
+# characters, so `SendInputTimeout` is not `SendInput`.
 STRING_SCAN_NAMES = FORBIDDEN
 STRING_RE = re.compile(
     rb"(?<![A-Za-z0-9_])(?:%s)(?![A-Za-z0-9_])" % "|".join(STRING_SCAN_NAMES).encode(),
     re.IGNORECASE,
 )
+
+
+def _utf16le_pattern(expr):
+    """Turn a simple ASCII regex of letters, `[AW]?` and `(Ex)?` into a UTF-16LE byte pattern."""
+    out = []
+    i = 0
+    while i < len(expr):
+        ch = expr[i]
+        if ch == "[":
+            end = expr.index("]", i)
+            chars = expr[i + 1 : end]
+            out.append("(?:%s)" % "|".join(re.escape(c) + r"\x00" for c in chars))
+            i = end + 1
+        elif ch in "()?|":
+            out.append(ch)
+            i += 1
+        else:
+            out.append(re.escape(ch) + r"\x00")
+            i += 1
+    return "".join(out)
+
+
+STRING_UTF16_RE = re.compile(
+    (
+        r"(?<![A-Za-z0-9_]\x00)(?:%s)(?![A-Za-z0-9_]\x00)"
+        % "|".join(_utf16le_pattern(name) for name in STRING_SCAN_NAMES)
+    ).encode("ascii"),
+    re.IGNORECASE,
+)
+
+# Core system DLLs whose functions should never be imported opaquely by ordinal (unlike uxtheme
+# or comctl32, which toolkits legitimately bind by ordinal for theming).
+NO_ORDINAL_DLLS = {"kernel32.dll", "ntdll.dll"}
 
 
 class NotAPe(Exception):
@@ -239,7 +285,9 @@ def check(path, allow, show_list):
 
     failures = []
     for dll, fn in found:
-        if FORBIDDEN_RE.match(fn) and fn.lower() not in allow:
+        if fn.startswith("#") and dll.lower() in NO_ORDINAL_DLLS and fn.lower() not in allow:
+            failures.append("imports %s!%s by ordinal (cannot verify function name)" % (dll, fn))
+        elif FORBIDDEN_RE.match(fn) and fn.lower() not in allow:
             failures.append("imports %s!%s" % (dll, fn))
     seen = set()
     for match in STRING_RE.finditer(data):
@@ -251,6 +299,16 @@ def check(path, allow, show_list):
         # lookup by name (GetProcAddress) or a string literal, and either deserves a human.
         if not any(fn.lower() == text.lower() for _, fn in found):
             failures.append("names %s as text, at byte %d (resolved at run time?)" % (text, match.start()))
+    for match in STRING_UTF16_RE.finditer(data):
+        text = match.group(0).decode("utf-16-le")
+        if text.lower() in allow or text.lower() in seen:
+            continue
+        seen.add(text.lower())
+        if not any(fn.lower() == text.lower() for _, fn in found):
+            failures.append(
+                "names %s as UTF-16LE text, at byte %d (resolved at run time?)"
+                % (text, match.start())
+            )
 
     if failures:
         print("%s: forbidden Windows API (docs/anti-cheat.md):" % path, file=sys.stderr)
