@@ -3889,14 +3889,25 @@ impl Engine {
             split,
         );
         // The ring is held to a RAM cap, not scratch: overrunning it means the OS kills the process. The
-        // ring evicts on every push, so this only fires if eviction stopped working, which is worth failing
-        // loudly over. A full session has no cap, structurally (its segments are the recording).
+        // ring evicts on every push down to at least one segment, so a multi-segment ring over its cap
+        // means eviction stopped working, which is worth failing loudly over. A single fragment larger
+        // than the cap is kept (so the ring is never left empty) and logged instead of aborting.
         if let Ledger::Memory(ring) = &self.ledger {
-            let held = ring.bytes()?;
-            if held > self.ram_cap_bytes {
+            let stats = ring.stats()?;
+            if stats.segments > 1 && stats.ram_bytes > self.ram_cap_bytes {
                 bail!(
-                    "the in-memory ring is over its RAM budget: {held} bytes held against {},                      which means its eviction has stopped working",
+                    "the in-memory ring is over its RAM budget: {} bytes held across {} segments \
+                     against {}, which means its eviction has stopped working",
+                    stats.ram_bytes,
+                    stats.segments,
                     self.ram_cap_bytes
+                );
+            } else if stats.segments == 1 && stats.ram_bytes > self.ram_cap_bytes {
+                tracing::warn!(
+                    bytes = stats.ram_bytes,
+                    cap = self.ram_cap_bytes,
+                    "a single encoded fragment exceeds buffer.ram_cap_bytes; raise ram_cap_bytes \
+                     or lower encode.bitrate_kbps"
                 );
             }
         }

@@ -819,18 +819,51 @@ fn serve(
                         continue;
                     }
                     let _ = stream.set_nodelay(true);
-                    if pending.len() >= MAX_PENDING {
-                        if let Some(victim) = evict(&mut pending) {
-                            lock(state).counters.busy();
-                            turn_away(victim.stream);
-                        }
-                    }
-                    pending.push(Pending {
+                    let mut conn = Pending {
                         stream,
                         buf: Vec::new(),
                         arrived,
                         eof: false,
-                    });
+                    };
+                    // Read immediately on accept before competing for a `pending` slot: a game
+                    // POST over loopback is normally already buffered in the kernel socket, so
+                    // dispatching it here prevents slowloris peers holding `pending` from
+                    // evicting a legitimate request before it is ever read.
+                    let now = Instant::now();
+                    match intake_step(&mut conn, now, config) {
+                        Step::Wait => {
+                            if pending.len() >= MAX_PENDING {
+                                if let Some(victim) = evict(&mut pending) {
+                                    lock(state).counters.busy();
+                                    turn_away(victim.stream);
+                                }
+                            }
+                            pending.push(conn);
+                        }
+                        Step::Gone => {}
+                        Step::Refuse(reject) => {
+                            lock(state).counters.refused(reject);
+                            refuse(conn.stream, reject.status());
+                        }
+                        Step::Dispatch(lane) => {
+                            if lane == Lane::Anonymous && !limiter.allow(now) {
+                                lock(state).counters.rate_limited();
+                                turn_away(conn.stream);
+                                continue;
+                            }
+                            seq += 1;
+                            let job = Job {
+                                stream: conn.stream,
+                                arrived: conn.arrived,
+                                request: conn.buf,
+                                seq,
+                            };
+                            if let Err(job) = queue.push(lane, job) {
+                                lock(state).counters.busy();
+                                turn_away(job.stream);
+                            }
+                        }
+                    }
                 }
                 Err(err) if err.kind() == ErrorKind::WouldBlock => break,
                 Err(err) if err.kind() == ErrorKind::Interrupted => {}

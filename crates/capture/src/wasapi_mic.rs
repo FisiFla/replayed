@@ -322,7 +322,9 @@ mod wasapi_impl {
     // Shared with the loopback backend rather than copied: the same three questions asked of a
     // different endpoint, which keeps the log lines comparable and the published format identical.
     use crate::audio_recovery::{RecoveringSource, SourceGone, SourceOpener};
-    use crate::audio_timeline::{qpc_to_shared, AudioTimeline, PacketInfo, PacketSource};
+    use crate::audio_timeline::{
+        qpc_to_shared_with_frequency, AudioTimeline, PacketInfo, PacketSource,
+    };
     use crate::wasapi::{
         check_apartment, native_format, qpc_anchor, requested_format, ApartmentOwner,
         MixFormatGuard, TARGET,
@@ -346,9 +348,6 @@ mod wasapi_impl {
     /// Bytes per captured frame: two channels of 16-bit PCM. Every packet is already stereo whatever
     /// the device is (see the module docs), so the timeline is derivable from the byte count.
     const BYTES_PER_FRAME: usize = TARGET.channels as usize * 2;
-
-    /// 100-nanosecond units per millisecond, for `IAudioClient::Initialize`.
-    const HNS_PER_MS: i64 = 10_000;
 
     /// How long the stream may deliver nothing before the endpoint's state is checked.
     ///
@@ -428,6 +427,7 @@ mod wasapi_impl {
         converting: bool,
         /// One instant read on both the QPC and the shared clock, to move packet timestamps across.
         anchor_hns: u64,
+        qpc_frequency: u64,
         anchor: Duration,
         /// When a packet last came out of the engine. Persisted across `next_buffer` calls because the
         /// caller polls in short slices, so a per-call timestamp could never reach [`DEVICE_STALL`].
@@ -764,11 +764,7 @@ mod wasapi_impl {
         // SAFETY: both out-parameters are valid.
         unsafe { audio.GetDevicePeriod(Some(&mut default_period), Some(&mut minimum_period)) }
             .map_err(wasapi_call("IAudioClient::GetDevicePeriod"))?;
-        let buffer_duration = if default_period > 0 {
-            default_period
-        } else {
-            10 * HNS_PER_MS
-        };
+        let buffer_duration = crate::buffer_duration_for(default_period, minimum_period);
 
         // Deliberately no fallback to the device's own format if this fails: those bytes would be
         // labelled 48kHz stereo and the byte-count timeline would drift against the game track and the
@@ -812,7 +808,7 @@ mod wasapi_impl {
             .map_err(wasapi_call("IAudioClient::GetService(IAudioCaptureClient)"))?;
         // SAFETY: the stream is fully configured at this point.
         unsafe { audio.Start() }.map_err(wasapi_call("IAudioClient::Start"))?;
-        let (anchor_hns, anchor) = qpc_anchor()?;
+        let (anchor_hns, qpc_frequency, anchor) = qpc_anchor()?;
 
         // Which microphone was opened and whether the engine is converting for it: `converting = true`
         // plus audible 48kHz stereo audio in the microphone track is checkable without a debugger, and
@@ -846,6 +842,7 @@ mod wasapi_impl {
             event,
             converting: native.needs_conversion(),
             anchor_hns,
+            qpc_frequency,
             anchor,
             last_packet_at: Instant::now(),
             last_state_check: Instant::now(),
@@ -962,7 +959,14 @@ mod wasapi_impl {
             Ok(Some(PacketInfo {
                 frames: frames as usize,
                 time: timestamp_ok
-                    .then(|| qpc_to_shared(qpc_position, self.anchor_hns, self.anchor))
+                    .then(|| {
+                        qpc_to_shared_with_frequency(
+                            qpc_position,
+                            self.anchor_hns,
+                            self.anchor,
+                            self.qpc_frequency,
+                        )
+                    })
                     .flatten(),
                 discontinuity: flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0,
             }))

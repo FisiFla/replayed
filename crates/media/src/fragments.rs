@@ -51,6 +51,12 @@ pub struct Fragment {
     pub keyframe: bool,
 }
 
+/// Default upper bound on a single MP4 box buffered by [`FragmentSplitter`].
+///
+/// Prevents a corrupt or truncated stream declaring a huge 64-bit box size from accumulating
+/// unbounded memory outside the replay ring's `ram_cap_bytes`.
+pub const DEFAULT_MAX_BOX_BYTES: usize = 64 * 1024 * 1024;
+
 /// An incremental splitter for ffmpeg's fragmented-MP4 output. Not `Clone`: it owns the
 /// unconsumed tail of a stream, and two would be two readers.
 #[derive(Debug, Default)]
@@ -60,6 +66,9 @@ pub struct FragmentSplitter {
     /// `ftyp` + `moov`, once both have been seen. Kept whole: a clip is this plus a range of
     /// fragments.
     header: Option<Vec<u8>>,
+    /// Set once the first `moov` has been appended to `header`, so repeated `ftyp`/`moov` boxes
+    /// cannot grow `header` unboundedly.
+    header_complete: bool,
     /// Track id to `(is_video, timescale)`, read out of the `moov`. A fragment's `tfdt` is in its
     /// track's own timescale (15360 for video, 48000 for audio in one measured stream), and the
     /// video one is the clock a clip's range is measured on.
@@ -69,11 +78,16 @@ pub struct FragmentSplitter {
     /// assembly would leave the ring guessing.
     pending: Option<(Placement, Vec<u8>)>,
     next_seq: u64,
+    max_box_bytes: Option<usize>,
 }
 
 impl FragmentSplitter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn max_box_bytes(&self) -> usize {
+        self.max_box_bytes.unwrap_or(DEFAULT_MAX_BOX_BYTES)
     }
 
     /// The `ftyp`+`moov` header once seen, `None` until then. A clip needs it, and it is the one
@@ -117,22 +131,30 @@ impl FragmentSplitter {
             let Some((kind, size)) = peek_box(&self.buf)? else {
                 break;
             };
+            let limit = self.max_box_bytes();
+            if size > limit {
+                bail!(
+                    "MP4 box `{kind}` declares {size} bytes, exceeding the {limit}-byte safety \
+                     limit"
+                );
+            }
             if self.buf.len() < size {
                 break; // the rest of this box has not arrived yet
             }
             let body: Vec<u8> = self.buf.drain(..size).collect();
             match kind.as_str() {
-                "ftyp" => {
+                "ftyp" if !self.header_complete => {
                     // The header starts here; `moov` appends to it. Anything before it is not header and does not
                     // accumulate.
                     self.header = Some(body);
                 }
-                "moov" => {
+                "moov" if !self.header_complete => {
                     self.tracks = parse_tracks(&body)
                         .context("reading the track table from ffmpeg's fragmented-MP4 header")?;
                     let mut header = self.header.take().unwrap_or_default();
                     header.extend_from_slice(&body);
                     self.header = Some(header);
+                    self.header_complete = true;
                 }
                 "moof" => {
                     if self.pending.is_some() {
@@ -417,7 +439,8 @@ fn sample_span_ticks(traf: &[u8]) -> Option<u64> {
     // `tfhd`: version(1) flags(3) track_id(4), then whichever of base_data_offset (8 bytes),
     // sample_description_index, default_sample_duration, default_sample_size and
     // default_sample_flags are present, in that order, four bytes each except the first.
-    let tf_flags = u32::from_be_bytes([tfhd[1], tfhd[2], tfhd[3], 0]) >> 8;
+    let tf_header = tfhd.get(1..4)?;
+    let tf_flags = u32::from_be_bytes([tf_header[0], tf_header[1], tf_header[2], 0]) >> 8;
     let mut at = 8usize;
     if tf_flags & 0x00_0001 != 0 {
         at += 8; // base_data_offset
@@ -433,8 +456,10 @@ fn sample_span_ticks(traf: &[u8]) -> Option<u64> {
     };
 
     let trun = *children(traf, 0, "trun").first()?;
-    let tr_flags = u32::from_be_bytes([trun[1], trun[2], trun[3], 0]) >> 8;
-    let sample_count = u32::from_be_bytes([trun[4], trun[5], trun[6], trun[7]]);
+    let tr_header = trun.get(1..8)?;
+    let tr_flags = u32::from_be_bytes([tr_header[0], tr_header[1], tr_header[2], 0]) >> 8;
+    let sample_count =
+        u32::from_be_bytes([tr_header[3], tr_header[4], tr_header[5], tr_header[6]]);
     let mut at = 8usize;
     if tr_flags & 0x00_0001 != 0 {
         at += 4; // data_offset
@@ -863,5 +888,48 @@ mod tests {
             "finishing the stream must produce exactly the fragments it always had"
         );
         assert_eq!(splitter.pending_bytes(), 0);
+    }
+
+    #[test]
+    fn truncated_tfhd_or_trun_returns_none_instead_of_panicking() {
+        // A `traf` containing a 2-byte `tfhd` body must return `None`, not panic on indexing.
+        let mut short_tfhd = Vec::new();
+        short_tfhd.extend_from_slice(&10u32.to_be_bytes());
+        short_tfhd.extend_from_slice(b"tfhd");
+        short_tfhd.extend_from_slice(&[0, 0]);
+        assert_eq!(sample_span_ticks(&short_tfhd), None);
+
+        // A valid `tfhd` paired with a 3-byte `trun` body must also return `None`.
+        let mut short_trun = Vec::new();
+        short_trun.extend_from_slice(&16u32.to_be_bytes());
+        short_trun.extend_from_slice(b"tfhd");
+        short_trun.extend_from_slice(&[0; 8]);
+        short_trun.extend_from_slice(&11u32.to_be_bytes());
+        short_trun.extend_from_slice(b"trun");
+        short_trun.extend_from_slice(&[0; 3]);
+        assert_eq!(sample_span_ticks(&short_trun), None);
+    }
+
+    #[test]
+    fn oversized_box_and_duplicate_moov_are_bounded() {
+        // A 64-bit box declaring 1 GiB must fail loudly instead of buffering without bound.
+        let mut huge = Vec::new();
+        huge.extend_from_slice(&1u32.to_be_bytes());
+        huge.extend_from_slice(b"mdat");
+        huge.extend_from_slice(&(1u64 << 30).to_be_bytes());
+        let mut splitter = FragmentSplitter::new();
+        let err = splitter.push(&huge).expect_err("oversized box must fail");
+        assert!(err.to_string().contains("safety limit"), "{err}");
+
+        // A second `moov` box after the header is complete must be ignored, not appended.
+        let data = stream(2);
+        let mut splitter = FragmentSplitter::new();
+        splitter.push(&data).unwrap();
+        let header_len = splitter.header().unwrap().len();
+        let mut extra_moov = Vec::new();
+        extra_moov.extend_from_slice(&8u32.to_be_bytes());
+        extra_moov.extend_from_slice(b"moov");
+        splitter.push(&extra_moov).unwrap();
+        assert_eq!(splitter.header().unwrap().len(), header_len);
     }
 }

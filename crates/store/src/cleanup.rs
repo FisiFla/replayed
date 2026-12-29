@@ -148,7 +148,9 @@ pub fn plan_cleanup(clips: &[Clip], policy: &CleanupPolicy, now_ms: i64) -> Clea
             over_cap_by_bytes: 0,
         };
     }
-    let max_age_ms = (policy.max_age_days as i64).saturating_mul(MS_PER_DAY);
+    let max_age_ms = i64::try_from(policy.max_age_days)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(MS_PER_DAY);
 
     // Oldest-created first, deterministic under ties. Both rules walk this one order.
     let mut ordered: Vec<&Clip> = clips.iter().collect();
@@ -721,6 +723,20 @@ mod tests {
         assert_eq!(
             plan_cleanup(&shuffled, &policy(u64::MAX, 7), now).ids(),
             first.ids()
+        );
+    }
+
+    #[test]
+    fn huge_max_age_days_saturates_instead_of_wrapping_negative() {
+        let now = 1_000 * DAY;
+        let clips = vec![
+            clip(1, now - 10 * DAY, 100, false),
+            clip(2, now - DAY, 100, false),
+        ];
+        let plan = plan_cleanup(&clips, &policy(u64::MAX, u64::MAX), now);
+        assert!(
+            plan.deletions.is_empty(),
+            "u64::MAX max_age_days must never wrap to a negative threshold and delete clips"
         );
     }
 }
