@@ -2069,20 +2069,32 @@ fn merge_migrated(
         if key == config_schema::SCHEMA_VERSION_KEY {
             continue;
         }
-        let existing = table.get(key).cloned();
-        match (existing, before.get(key), value) {
+        if before.get(key) == Some(value) && table.contains_key(key) {
+            continue;
+        }
+        match (table.get_mut(key), before.get(key), value) {
             (
-                Some(toml_edit::Item::Table(mut existing)),
+                Some(toml_edit::Item::Table(existing)),
                 Some(toml::Value::Table(old)),
                 toml::Value::Table(new),
             ) => {
-                merge_migrated(&mut existing, old, new)?;
-                table.insert(key, toml_edit::Item::Table(existing));
+                merge_migrated(existing, old, new)?;
+            }
+            (
+                Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(existing))),
+                Some(toml::Value::Table(old)),
+                toml::Value::Table(new),
+            ) => {
+                merge_migrated(existing, old, new)?;
             }
             (Some(existing), _, value) => {
-                if item_value(&existing).as_ref() != Some(value) {
-                    table.insert(key, item_from_value(value)?);
+                let mut replacement = item_from_value(value)?;
+                if let (Some(old_val), Some(new_val)) =
+                    (existing.as_value(), replacement.as_value_mut())
+                {
+                    *new_val.decor_mut() = old_val.decor().clone();
                 }
+                *existing = replacement;
             }
             (None, _, value) => {
                 table.insert(key, item_from_value(value)?);
@@ -2090,15 +2102,6 @@ fn merge_migrated(
         }
     }
     Ok(())
-}
-
-/// The value a document item holds, as the `toml` crate's own value type.
-///
-/// The two crates have no conversion between their values, so the item is rendered as TOML and
-/// read back. The comparison the merge needs is "did this value change", not "is this the same
-/// formatting".
-fn item_value(item: &toml_edit::Item) -> Option<toml::Value> {
-    toml::from_str::<toml::Value>(&item.to_string()).ok()
 }
 
 /// A migrated value, as a document item.

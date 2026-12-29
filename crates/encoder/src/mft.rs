@@ -2563,8 +2563,8 @@ fn encode_loop(
             // resolution. Drop the old MFT (bound to the removed device) so the branch below
             // reopens it on the texture's new device and publishes a fresh sequence header.
             // SAFETY: `texture` is a live D3D11 texture owned by this loop.
-            let changed_device = unsafe { texture.as_raw().GetDevice() }
-                .is_ok_and(|dev| &dev != active.device());
+            let changed_device =
+                unsafe { texture.as_raw().GetDevice() }.is_ok_and(|dev| &dev != active.device());
             if changed_device {
                 tracing::info!(
                     "capture rebuilt its D3D11 device; reopening the hardware encoder on the new \

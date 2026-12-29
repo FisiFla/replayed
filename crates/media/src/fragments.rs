@@ -458,8 +458,7 @@ fn sample_span_ticks(traf: &[u8]) -> Option<u64> {
     let trun = *children(traf, 0, "trun").first()?;
     let tr_header = trun.get(1..8)?;
     let tr_flags = u32::from_be_bytes([tr_header[0], tr_header[1], tr_header[2], 0]) >> 8;
-    let sample_count =
-        u32::from_be_bytes([tr_header[3], tr_header[4], tr_header[5], tr_header[6]]);
+    let sample_count = u32::from_be_bytes([tr_header[3], tr_header[4], tr_header[5], tr_header[6]]);
     let mut at = 8usize;
     if tr_flags & 0x00_0001 != 0 {
         at += 4; // data_offset

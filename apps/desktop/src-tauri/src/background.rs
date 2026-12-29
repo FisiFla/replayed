@@ -1631,16 +1631,17 @@ mod tests {
         let file = folder.join("config.toml");
         std::fs::write(&file, "[app]\n").unwrap();
 
+        let explorer = windows_system_exe("explorer.exe");
         let command = reveal_process(&file, FileManager::Explorer);
         let line = format!("{command:?}");
-        let expected = format!("\"explorer\" /select,\"{}\"", file.display());
+        let expected = format!("{explorer:?} /select,\"{}\"", file.display());
         assert_eq!(line, expected, "the quotes reach Explorer unescaped");
         assert!(!line.contains("\\\""), "no escaped quote anywhere: {line}");
 
         // The folder case has nothing quoted by hand: a plain argument, which Rust quotes itself.
         let missing = folder.join("not-created-yet.toml");
         let line = format!("{:?}", reveal_process(&missing, FileManager::Explorer));
-        assert!(line.starts_with("\"explorer\" "), "{line}");
+        assert!(line.starts_with(&format!("{explorer:?} ")), "{line}");
         assert!(!line.contains("/select,"), "{line}");
     }
 
