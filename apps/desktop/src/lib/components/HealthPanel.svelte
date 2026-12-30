@@ -158,7 +158,7 @@
             {:else}
               <p class="warn-text">Problems found:</p>
               <ul class="problems">
-                {#each report.problems as problem (problem)}
+                {#each report.problems as problem, i (i)}
                   <li>{problem}</li>
                 {/each}
               </ul>

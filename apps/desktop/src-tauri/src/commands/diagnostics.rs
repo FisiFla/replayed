@@ -234,11 +234,13 @@ fn redact_keys(text: &str) -> String {
             let Some((key, _)) = line.split_once('=') else {
                 return line.to_string();
             };
-            let name = key.trim().trim_matches('"');
-            if CREDENTIAL_KEYS
-                .iter()
-                .any(|candidate| candidate.eq_ignore_ascii_case(name))
-            {
+            let matches_credential = key.trim().split('.').any(|segment| {
+                let name = segment.trim().trim_matches(['"', '\'']);
+                CREDENTIAL_KEYS
+                    .iter()
+                    .any(|candidate| candidate.eq_ignore_ascii_case(name))
+            });
+            if matches_credential {
                 let indent = &line[..line.len() - line.trim_start().len()];
                 format!("{indent}{} = \"<redacted>\"", key.trim())
             } else {
@@ -265,23 +267,45 @@ fn redact(text: &str, secrets: &[String]) -> String {
     redact_bearer(&redacted)
 }
 
-/// A bearer token, replaced by whatever follows the scheme.
+/// A `Bearer` or `Basic` authorization credential, matched case-insensitively and replaced by
+/// `<redacted>`.
 fn redact_bearer(text: &str) -> String {
-    const MARKER: &str = "Bearer ";
+    let mut current = text.to_string();
+    for scheme in ["bearer ", "basic "] {
+        current = redact_auth_scheme(&current, scheme);
+    }
+    current
+}
+
+fn redact_auth_scheme(text: &str, scheme_lower: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(at) = rest.find(MARKER) {
-        out.push_str(&rest[..at]);
-        out.push_str(MARKER);
-        let after = &rest[at + MARKER.len()..];
+    let scheme_len = scheme_lower.len();
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some(at) = lower.find(scheme_lower) else {
+            out.push_str(rest);
+            return out;
+        };
+        let boundary = at == 0
+            || !rest[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !boundary {
+            let next = at + scheme_len;
+            out.push_str(&rest[..next]);
+            rest = &rest[next..];
+            continue;
+        }
+        out.push_str(&rest[..at + scheme_len]);
+        let after = &rest[at + scheme_len..];
         let end = after
             .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
             .unwrap_or(after.len());
         out.push_str("<redacted>");
         rest = &after[end..];
     }
-    out.push_str(rest);
-    out
 }
 
 /// The directories whose absolute path carries the account name, each with the label that
@@ -439,7 +463,17 @@ fn copy_file_contents_to_clipboard(path: &Path) -> Result<(), CommandError> {
             "copying to the clipboard is not supported on this platform".to_string(),
         ));
     };
-    let output = replayed_media::sidecar_command(&spec.program)
+    #[cfg(windows)]
+    let mut command = if spec.program == "powershell" {
+        replayed_media::sidecar_command(crate::background::windows_system_exe(
+            r"System32\WindowsPowerShell\v1.0\powershell.exe",
+        ))
+    } else {
+        replayed_media::sidecar_command(&spec.program)
+    };
+    #[cfg(not(windows))]
+    let mut command = replayed_media::sidecar_command(&spec.program);
+    let output = command
         .args(&spec.args)
         .envs(spec.env.iter().map(|(k, v)| (k, v)))
         .output()
@@ -849,5 +883,21 @@ mod tests {
         );
         assert!(report.log_tail.is_empty());
         assert!(report.problems.is_empty());
+    }
+
+    #[test]
+    fn dotted_single_quoted_keys_and_case_varied_auth_headers_are_redacted() {
+        let cfg = "events.token = \"secret1\"\n'token' = \"secret2\"\nnormal = \"kept\"\n";
+        let redacted_cfg = redact_keys(cfg);
+        assert!(!redacted_cfg.contains("secret1"), "{redacted_cfg}");
+        assert!(!redacted_cfg.contains("secret2"), "{redacted_cfg}");
+        assert!(redacted_cfg.contains("normal = \"kept\""), "{redacted_cfg}");
+
+        let log = "Authorization: bearer tok123 and Authorization: Basic dXNlcjpwYXNz";
+        let redacted_log = redact(log, &[]);
+        assert!(!redacted_log.contains("tok123"), "{redacted_log}");
+        assert!(!redacted_log.contains("dXNlcjpwYXNz"), "{redacted_log}");
+        assert!(redacted_log.contains("bearer <redacted>"), "{redacted_log}");
+        assert!(redacted_log.contains("Basic <redacted>"), "{redacted_log}");
     }
 }

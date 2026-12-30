@@ -200,14 +200,22 @@
    * screenshot harness — resolves to no directory, and the draft is left alone rather
    * than cleared.
    */
+  let browsing = $state(false);
+
   async function browseClipsDir() {
-    // `Promise.resolve().then(...)` rather than a bare call: a picker that is missing or
-    // throws synchronously is still a "no directory" to this panel, and a bare call would
-    // let that throw escape as an uncaught page error instead.
-    const selected = await Promise.resolve()
-      .then(() => onChooseClipsDir())
-      .catch(() => null);
-    if (typeof selected === 'string') clipsDir = selected;
+    if (browsing) return;
+    browsing = true;
+    try {
+      // `Promise.resolve().then(...)` rather than a bare call: a picker that is missing or
+      // throws synchronously is still a "no directory" to this panel, and a bare call would
+      // let that throw escape as an uncaught page error instead.
+      const selected = await Promise.resolve()
+        .then(() => onChooseClipsDir())
+        .catch(() => null);
+      if (typeof selected === 'string') clipsDir = selected;
+    } finally {
+      browsing = false;
+    }
   }
 
   function applyCapture() {
@@ -387,7 +395,7 @@
             disabled={busy}
             spellcheck={false}
           />
-          <button type="button" onclick={browseClipsDir} disabled={busy}>Browse</button>
+          <button type="button" onclick={browseClipsDir} disabled={busy || browsing}>Browse</button>
         </span>
       </label>
       <p class="muted footnote">

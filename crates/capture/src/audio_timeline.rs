@@ -254,9 +254,10 @@ impl AudioTimeline {
                  the live edge and is shorter than the video by the length of that stretch"
             );
         }
+        let pending_frames = (self.pending.len() / self.bytes_per_frame()) as u64;
         self.fills.clear();
         self.placed = frames;
-        self.emitted = frames;
+        self.emitted = frames.saturating_sub(pending_frames);
     }
 
     fn pad(&mut self, frames: u64) {
@@ -319,12 +320,42 @@ pub(crate) fn qpc_to_hns(counter: u64, frequency: u64) -> u64 {
 
 /// A device QPC position (100ns units) on the shared clock, given one instant read on both:
 /// `anchor_hns` on the QPC and `anchor` on the shared clock. `None` before the shared clock began.
-pub(crate) fn qpc_to_shared(hns: u64, anchor_hns: u64, anchor: Duration) -> Option<Duration> {
-    if hns >= anchor_hns {
+///
+/// Accounts for the audio engine's 64-bit `counter.wrapping_mul(10_000_000) / frequency` wrap
+/// (~51.24 hours of uptime on a 10 MHz QPC) by taking the shortest signed modular delta modulo the
+/// wrap period `2^64 / frequency`.
+pub(crate) fn qpc_to_shared_with_frequency(
+    hns: u64,
+    anchor_hns: u64,
+    anchor: Duration,
+    frequency: u64,
+) -> Option<Duration> {
+    let period = if frequency > 0 {
+        ((1u128 << 64) / u128::from(frequency)) as u64
+    } else {
+        0
+    };
+    if period > 1 {
+        let h = hns % period;
+        let a = anchor_hns % period;
+        let fwd = if h >= a { h - a } else { period - a + h };
+        let bwd = period - fwd;
+        if fwd <= bwd {
+            Some(anchor.saturating_add(Duration::from_nanos(fwd.saturating_mul(100))))
+        } else {
+            anchor.checked_sub(Duration::from_nanos(bwd.saturating_mul(100)))
+        }
+    } else if hns >= anchor_hns {
         Some(anchor.saturating_add(Duration::from_nanos((hns - anchor_hns).saturating_mul(100))))
     } else {
         anchor.checked_sub(Duration::from_nanos((anchor_hns - hns).saturating_mul(100)))
     }
+}
+
+/// [`qpc_to_shared_with_frequency`] assuming a standard 10 MHz QPC frequency.
+#[cfg(test)]
+pub(crate) fn qpc_to_shared(hns: u64, anchor_hns: u64, anchor: Duration) -> Option<Duration> {
+    qpc_to_shared_with_frequency(hns, anchor_hns, anchor, 10_000_000)
 }
 
 #[cfg(test)]
@@ -768,6 +799,48 @@ mod tests {
             qpc_to_shared(0, 200_000_000, anchor),
             None,
             "before the shared clock began"
+        );
+    }
+
+    #[test]
+    fn qpc_to_shared_survives_the_51_hour_wrap_boundary() {
+        let frequency = 10_000_000u64;
+        // One tick before `counter * 10_000_000` wraps modulo 2^64.
+        let before_wrap = (u64::MAX / 10_000_000) - 5_000_000;
+        let after_wrap = before_wrap.wrapping_add(10_000_000); // +1.0 s across the wrap
+        let anchor_hns = qpc_to_hns(before_wrap, frequency);
+        let packet_hns = qpc_to_hns(after_wrap, frequency);
+        assert!(packet_hns < anchor_hns, "timestamp wrapped around zero");
+
+        // Works both when the app started recently (< 51.24 h) and after long tray uptime (>= 51.24 h).
+        // `2^64` is not an exact multiple of `frequency`, so the engine's integer division loses at
+        // most one 100 ns tick across the wrap instant.
+        for anchor in [Duration::from_secs(10), Duration::from_secs(60 * 3600)] {
+            let got = qpc_to_shared_with_frequency(packet_hns, anchor_hns, anchor, frequency)
+                .expect("wrapped packet must stay on the shared clock");
+            let expected = anchor + Duration::from_secs(1);
+            assert!(
+                got.abs_diff(expected) <= Duration::from_nanos(200),
+                "expected ~{expected:?} across wrap boundary, got {got:?} (anchor={anchor:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn drop_stretch_keeps_emitted_in_sync_with_pending() {
+        let mut timeline = AudioTimeline::new(FORMAT, ORIGIN);
+        // Push one partial 5 ms packet (240 frames) so `pending` is non-empty.
+        let partial = packet(Some(ORIGIN), BLOCK / 2, 5, false);
+        timeline
+            .drain(&mut FakeSource::new(vec![partial]), 16)
+            .unwrap();
+        assert_eq!(timeline.pending.len(), (BLOCK / 2) * 4);
+        // Jump far ahead so `drop_stretch` fires while `pending` still holds 240 frames.
+        timeline.drop_stretch(48_000 * 60);
+        assert_eq!(
+            timeline.placed - timeline.emitted,
+            (BLOCK / 2) as u64,
+            "emitted must trail placed by the frames still buffered in pending"
         );
     }
 }

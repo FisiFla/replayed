@@ -264,6 +264,7 @@ pub fn keyframes_before(bin: &FfmpegBinaries, path: &Path, starts_ms: &[u64]) ->
         .arg(intervals)
         .args(["-show_entries", "packet=pts_time,flags", "-of", "json"])
         .args(CLIP_INPUT)
+        .arg("-i")
         .arg(path);
     let out = run_with_timeout(cmd, PROBE_TIMEOUT)?;
     if !out.status.success() {
@@ -366,6 +367,7 @@ pub(crate) fn probe_segment(
         PROBE_FIELDS,
     ])
     .args(CLIP_INPUT)
+    .arg("-i")
     .arg(path);
     let out = run_with_timeout(cmd, PROBE_TIMEOUT)?;
     if !out.status.success() {
@@ -521,6 +523,7 @@ impl MediaInfo {
             PROBE_FIELDS,
         ])
         .args(options)
+        .arg("-i")
         .arg(path);
         let out = run_with_timeout(cmd, PROBE_TIMEOUT)?;
         if !out.status.success() {

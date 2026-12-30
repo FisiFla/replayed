@@ -43,7 +43,9 @@
 
 use crate::audio_recovery::{RecoveringSource, SourceGone, RETRY_INTERVAL};
 use crate::audio_target::{EndpointFactory, LoopbackOpener};
-use crate::audio_timeline::{qpc_to_hns, qpc_to_shared, AudioTimeline, PacketInfo, PacketSource};
+use crate::audio_timeline::{
+    qpc_to_hns, qpc_to_shared_with_frequency, AudioTimeline, PacketInfo, PacketSource,
+};
 use crate::platform::init_com;
 use crate::{
     clock_base, is_silent_block, AudioBackend, AudioBuffer, AudioFormat, ConvertedSilenceWatch,
@@ -210,6 +212,7 @@ struct Client {
     converting: bool,
     /// One instant read on both the QPC and the shared clock, to move packet timestamps across.
     anchor_hns: u64,
+    qpc_frequency: u64,
     anchor: Duration,
 }
 
@@ -788,24 +791,26 @@ fn start_stream(
         unsafe { audio.GetService() }.context("IAudioClient::GetService(IAudioCaptureClient)")?;
     // SAFETY: the stream is fully configured at this point.
     unsafe { audio.Start() }.context("IAudioClient::Start")?;
-    let (anchor_hns, anchor) = qpc_anchor()?;
+    let (anchor_hns, qpc_frequency, anchor) = qpc_anchor()?;
     Ok(Client {
         audio,
         capture,
         event,
         converting,
         anchor_hns,
+        qpc_frequency,
         anchor,
     })
 }
 
-/// The QPC in 100ns units and the shared clock, read back to back. `Instant` is QPC-based on
-/// Windows, so the two then differ by a constant and one reading maps every packet timestamp.
+/// The QPC in 100ns units, its frequency, and the shared clock, read back to back. `Instant` is
+/// QPC-based on Windows, so the two then differ by a constant and one reading maps every packet
+/// timestamp.
 ///
 /// The QPC is converted the way the audio engine converts the one it puts in every packet
 /// ([`qpc_to_hns`]), so the anchor and the packet timestamps stay on one scale even after the
 /// engine's 64-bit multiply has wrapped.
-pub(crate) fn qpc_anchor() -> Result<(u64, Duration)> {
+pub(crate) fn qpc_anchor() -> Result<(u64, u64, Duration)> {
     let mut frequency = 0i64;
     let mut counter = 0i64;
     // SAFETY: both are valid out-parameters for the duration of the calls.
@@ -817,8 +822,9 @@ pub(crate) fn qpc_anchor() -> Result<(u64, Duration)> {
     if frequency <= 0 || counter < 0 {
         bail!("QueryPerformanceCounter returned frequency {frequency}, count {counter}");
     }
-    let hns = qpc_to_hns(counter as u64, frequency as u64);
-    Ok((hns, anchor))
+    let freq = frequency as u64;
+    let hns = qpc_to_hns(counter as u64, freq);
+    Ok((hns, freq, anchor))
 }
 
 /// Frees the mix-format blob the audio engine hands back.
@@ -957,7 +963,14 @@ impl PacketSource for Client {
         Ok(Some(PacketInfo {
             frames: frames as usize,
             time: timestamp_ok
-                .then(|| qpc_to_shared(qpc_position, self.anchor_hns, self.anchor))
+                .then(|| {
+                    qpc_to_shared_with_frequency(
+                        qpc_position,
+                        self.anchor_hns,
+                        self.anchor,
+                        self.qpc_frequency,
+                    )
+                })
                 .flatten(),
             discontinuity: flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0,
         }))

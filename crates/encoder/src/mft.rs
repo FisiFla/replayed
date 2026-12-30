@@ -2341,11 +2341,24 @@ impl MftFeed {
         self.dropped.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Close the queue and wait for the thread to encode what is already in it, then drain.
+    /// Close the input queue and let the thread drain its queued frames and MFT tail gracefully.
+    ///
+    /// Unlike [`Self::shutdown`] (used on `Drop`), this does not set `stopping` ahead of time, so
+    /// frames already in flight can wait up to [`HANDOVER_BUDGET`] for `pump_video` to drain them
+    /// into ffmpeg instead of being dropped immediately.
+    pub fn finish(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            if handle.join().is_err() {
+                tracing::warn!("the hardware encoder thread panicked");
+            }
+        }
+    }
+
+    /// Close the input queue, abort any handover wait immediately, and join the thread.
     ///
     /// Dropping the sender is the shutdown signal rather than a message down the queue, because a
-    /// full queue can refuse a message and a shutdown that can be refused is a hang. Closing the
-    /// sender ends the `recv` loop after the queued frames are taken, so nothing in flight is lost.
+    /// full queue can refuse a message and a shutdown that can be refused is a hang.
     pub fn shutdown(&mut self) {
         // The flag before the sender, and both before the join: this thread cannot finish a handover
         // waiting on a queue whose reader has stopped draining, and the join cannot return until it
@@ -2545,6 +2558,22 @@ fn encode_loop(
                 let Ok(frame) = rx.recv() else { break };
                 frame
             };
+        if let Some(active) = encoder.as_ref() {
+            // A GPU TDR rebuilds capture's D3D11 device without necessarily changing the display's
+            // resolution. Drop the old MFT (bound to the removed device) so the branch below
+            // reopens it on the texture's new device and publishes a fresh sequence header.
+            // SAFETY: `texture` is a live D3D11 texture owned by this loop.
+            let changed_device =
+                unsafe { texture.as_raw().GetDevice() }.is_ok_and(|dev| &dev != active.device());
+            if changed_device {
+                tracing::info!(
+                    "capture rebuilt its D3D11 device; reopening the hardware encoder on the new \
+                     device"
+                );
+                encoder = None;
+                frame_strikes = crate::Strikes::new(REFUSAL_LIMIT);
+            }
+        }
         if encoder.is_none() {
             match open_and_start(&texture, params, &out, &stopping) {
                 Ok(Some(opened)) => {
@@ -2627,8 +2656,15 @@ fn encode_loop(
                 captured_at: unit.captured_at,
                 writer_was_full: false,
             };
-            if let Err(err) = out.try_send(chunk) {
-                tracing::warn!("the hardware encoder's last frames did not fit the queue: {err}");
+            match hand_over(&out, chunk, &stopping) {
+                Handover::Queued => {}
+                Handover::Dropped => {
+                    tracing::warn!(
+                        "a drained tail frame did not fit the video queue within \
+                         {HANDOVER_BUDGET:?}"
+                    );
+                }
+                Handover::Closed => break,
             }
         }
         if let Err(err) = drained {

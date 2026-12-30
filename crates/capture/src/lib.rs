@@ -293,6 +293,10 @@ pub fn grab_frame(backend: &mut dyn CaptureBackend, timeout: Duration) -> anyhow
 /// wall clock and a stamp that disagrees with it by more than a factor of two is refused.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CaptureClock {
+    /// Epoch anchor on both clocks. Continuous pool deltas are measured from here so normal
+    /// per-frame read jitter (a delayed read followed by an immediately drained queued frame)
+    /// cannot permanently shorten the video timeline.
+    anchor: Option<FrameStamp>,
     /// The last frame's place on both clocks.
     last: Option<FrameStamp>,
     /// How many frames the pool's stamp and the wall clock disagreed about.
@@ -317,6 +321,7 @@ impl CaptureClock {
     /// A clock that has not seen a frame yet.
     pub fn new() -> Self {
         Self {
+            anchor: None,
             last: None,
             disagreements: 0,
         }
@@ -329,45 +334,54 @@ impl CaptureClock {
     /// The pool's continuity ends with it — the next stamped frame anchors itself again, rather
     /// than measuring an interval across a frame whose own time is a guess.
     pub fn at(&mut self, stamp: Option<Duration>, now: Duration) -> Duration {
+        const MAX_EPOCH_DRIFT: Duration = Duration::from_millis(500);
         let Some(stamp) = stamp else {
+            self.anchor = None;
             self.last = None;
             return now;
         };
-        let Some(last) = self.last else {
+        let (Some(anchor), Some(last)) = (self.anchor, self.last) else {
             // The first frame anchors the epoch on the wall clock: the pipeline's clock is the
             // audio's clock, and the pool's stamp for this frame may be seconds old.
-            self.last = Some(FrameStamp {
+            let origin = FrameStamp {
                 at: now,
                 stamp,
                 now,
-            });
+            };
+            self.anchor = Some(origin);
+            self.last = Some(origin);
             return now;
         };
-        // The two clocks say how long the frame before this one was on the screen. The pool's
-        // answer is the exact one; the wall clock's is the pipeline's own jitter on top of it.
+        let monotonic = stamp >= last.stamp;
+        let pool_since_anchor = stamp.saturating_sub(anchor.stamp);
+        let wall_since_anchor = now.saturating_sub(anchor.now);
+        let drift = pool_since_anchor.abs_diff(wall_since_anchor);
+        if monotonic && agree(pool_since_anchor, wall_since_anchor) && drift <= MAX_EPOCH_DRIFT {
+            let at = anchor.at.saturating_add(pool_since_anchor);
+            self.last = Some(FrameStamp { at, stamp, now });
+            return at;
+        }
+
         let pool = stamp.saturating_sub(last.stamp);
         let wall = now.saturating_sub(last.now);
-        let interval = if agree(pool, wall) {
-            pool
-        } else {
-            self.disagreements = self.disagreements.saturating_add(1);
-            // The first few are logged outright, because they are the ones that say what went
-            // wrong; after that only every thousandth, so a stamp that is wrong on every frame
-            // cannot bury the recording.
-            if self.disagreements <= 3 || self.disagreements.is_multiple_of(1000) {
-                tracing::warn!(
-                    pool_ms = pool.as_secs_f64() * 1000.0,
-                    wall_ms = wall.as_secs_f64() * 1000.0,
-                    disagreements = self.disagreements,
-                    "the capture pool's presentation stamp and the wall clock disagree about how \
-                     long the frame before this one was on the screen, by more than a factor of \
-                     two; the wall clock is used for this frame instead"
-                );
-            }
-            wall
-        };
-        let at = last.at.saturating_add(interval);
-        self.last = Some(FrameStamp { at, stamp, now });
+        self.disagreements = self.disagreements.saturating_add(1);
+        // The first few are logged outright, because they are the ones that say what went
+        // wrong; after that only every thousandth, so a stamp that is wrong on every frame
+        // cannot bury the recording.
+        if self.disagreements <= 3 || self.disagreements.is_multiple_of(1000) {
+            tracing::warn!(
+                pool_ms = pool.as_secs_f64() * 1000.0,
+                wall_ms = wall.as_secs_f64() * 1000.0,
+                disagreements = self.disagreements,
+                "the capture pool's presentation stamp and the wall clock disagree about how \
+                 long the frame before this one was on the screen, by more than a factor of \
+                 two; the wall clock is used for this frame instead"
+            );
+        }
+        let at = last.at.saturating_add(wall);
+        let next = FrameStamp { at, stamp, now };
+        self.anchor = Some(next);
+        self.last = Some(next);
         at
     }
 }
@@ -1083,6 +1097,31 @@ mod tests {
             second - first,
             Duration::from_millis(17),
             "the interval between two frames is the pool's own, not the delay in taking them",
+        );
+    }
+
+    #[test]
+    fn delayed_read_followed_by_queued_drain_preserves_timeline() {
+        let mut clock = CaptureClock::new();
+        let f0 = clock.at(
+            Some(Duration::from_millis(1_000)),
+            Duration::from_millis(10),
+        );
+        // Frame 1 is read 10 ms late, so wall advances 27 ms for a 17 ms pool interval.
+        let f1 = clock.at(
+            Some(Duration::from_millis(1_017)),
+            Duration::from_millis(37),
+        );
+        // Frame 2 was already waiting in the pool and is drained 2 ms later.
+        let f2 = clock.at(
+            Some(Duration::from_millis(1_034)),
+            Duration::from_millis(39),
+        );
+        assert_eq!(f1 - f0, Duration::from_millis(17));
+        assert_eq!(
+            f2 - f1,
+            Duration::from_millis(17),
+            "normal pool jitter must not discard the pool interval and shorten the video timeline",
         );
     }
 

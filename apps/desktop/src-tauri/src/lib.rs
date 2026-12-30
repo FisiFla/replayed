@@ -127,6 +127,17 @@ pub struct AppState {
     /// recording stopped. The panel asks "which encoder did the smoke test choose", and that
     /// answer has to outlive the recording.
     last_encoder: Mutex<Option<String>>,
+    /// Single-flight guard for `install_update` so navigating away from Settings and back cannot
+    /// launch two concurrent downloads.
+    updating: Arc<AtomicBool>,
+}
+
+struct UpdateGuard(Arc<AtomicBool>);
+
+impl Drop for UpdateGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl AppState {
@@ -277,6 +288,7 @@ impl AppState {
             log_path,
             installed_gsi,
             last_encoder: Mutex::new(None),
+            updating: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -1511,13 +1523,25 @@ async fn check_update(webview: tauri::Webview) -> Result<Option<UpdateOfferDto>,
 #[tauri::command(rename_all = "snake_case")]
 async fn install_update(
     app: AppHandle,
+    state: State<'_, AppState>,
     webview: tauri::Webview,
     rid: tauri::ResourceId,
     progress: tauri::ipc::Channel<(u64, Option<u64>)>,
 ) -> Result<(), CommandError> {
+    if state
+        .updating
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err(CommandError::new(
+            ErrorCode::InvalidInput,
+            "An update download is already in progress.",
+        ));
+    }
+    let _guard = UpdateGuard(Arc::clone(&state.updating));
     let offer = webview
         .resources_table()
-        .get::<CheckedUpdate>(rid)
+        .take::<CheckedUpdate>(rid)
         .map_err(|_| CommandError::new(ErrorCode::InvalidInput, "Check for updates again."))?;
     let mut update = offer.0.clone();
     update.timeout = Some(Duration::from_secs(30 * 60));
@@ -1794,14 +1818,23 @@ async fn preview_setup(
 /// The active microphones and outputs, for the device pickers. Empty off Windows.
 ///
 /// Listed on a thread of its own: enumeration takes a COM apartment, and the UI thread's is not
-/// ours to change. Async because the join waits for that thread: a synchronous command would
-/// wait on the UI thread for it.
-#[tauri::command(async, rename_all = "snake_case")]
-fn list_audio_devices() -> Result<replayed_capture::audio_devices::AudioDevices, CommandError> {
-    std::thread::spawn(replayed_capture::audio_devices::list_audio_devices)
-        .join()
-        .map_err(|_| CommandError::new(ErrorCode::Recording, "listing audio devices panicked"))?
-        .map_err(|e| CommandError::new(ErrorCode::Recording, format!("{e:#}")))
+/// ours to change. Awaited on the blocking pool so it never occupies a Tokio async worker.
+#[tauri::command(rename_all = "snake_case")]
+async fn list_audio_devices() -> Result<replayed_capture::audio_devices::AudioDevices, CommandError>
+{
+    tauri::async_runtime::spawn_blocking(|| {
+        std::thread::spawn(replayed_capture::audio_devices::list_audio_devices)
+            .join()
+            .map_err(|_| CommandError::new(ErrorCode::Recording, "listing audio devices panicked"))?
+            .map_err(|e| CommandError::new(ErrorCode::Recording, format!("{e:#}")))
+    })
+    .await
+    .map_err(|err| {
+        CommandError::new(
+            ErrorCode::Recording,
+            format!("the command did not finish: {err}"),
+        )
+    })?
 }
 
 /// The displays this machine has, and the one the capture is pointed at.
@@ -1827,23 +1860,27 @@ fn capture_displays(
 
 /// Only the image name is used for process matching. Never run, read or grant
 /// file access to the selected program.
-#[tauri::command(async, rename_all = "snake_case")]
-fn choose_game_exe(app: AppHandle) -> Result<Option<String>, CommandError> {
-    use tauri_plugin_dialog::{DialogExt, FilePath};
-    match app
-        .dialog()
-        .file()
-        .set_title("Choose the game executable, without starting it")
-        .add_filter("Windows executable", &["exe"])
-        .blocking_pick_file()
-    {
-        None => Ok(None),
-        Some(FilePath::Path(path)) => game_exe_name(&path).map(Some),
-        Some(_) => Err(CommandError::new(
-            ErrorCode::InvalidInput,
-            "Choose a Windows .exe file.",
-        )),
-    }
+#[tauri::command(rename_all = "snake_case")]
+async fn choose_game_exe(app: AppHandle) -> Result<Option<String>, CommandError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri_plugin_dialog::{DialogExt, FilePath};
+        match app
+            .dialog()
+            .file()
+            .set_title("Choose the game executable, without starting it")
+            .add_filter("Windows executable", &["exe"])
+            .blocking_pick_file()
+        {
+            None => Ok(None),
+            Some(FilePath::Path(path)) => game_exe_name(&path).map(Some),
+            Some(_) => Err(CommandError::new(
+                ErrorCode::InvalidInput,
+                "Choose a Windows .exe file.",
+            )),
+        }
+    })
+    .await
+    .map_err(|err| CommandError::new(ErrorCode::Io, format!("the command did not finish: {err}")))?
 }
 
 fn game_exe_name(path: &Path) -> Result<String, CommandError> {
@@ -1870,11 +1907,15 @@ fn game_exe_name(path: &Path) -> Result<String, CommandError> {
 ///
 /// The path this returns may be handed to `update_settings` as `clips_dir`: it is approved, so
 /// the write is allowed.
-#[tauri::command(async, rename_all = "snake_case")]
-fn choose_clips_dir(app: AppHandle, state: State<'_, AppState>) -> Result<String, CommandError> {
-    let path = pick_clips_folder(&app)?;
-    state.approve_clips_root(Path::new(&path));
-    Ok(path)
+#[tauri::command(rename_all = "snake_case")]
+async fn choose_clips_dir(app: AppHandle) -> Result<String, CommandError> {
+    let app_for_picker = app.clone();
+    blocking(&app, move |state| {
+        let path = pick_clips_folder(&app_for_picker)?;
+        state.approve_clips_root(Path::new(&path));
+        Ok(path)
+    })
+    .await
 }
 
 /// The native folder picker, and what the user picked in it.
@@ -1928,10 +1969,21 @@ fn pick_folder(app: &AppHandle, title: &'static str) -> Result<String, CommandEr
 ///
 /// Async because it writes the file and creates a directory: both are filesystem work, and the
 /// write is flushed to disk before it returns.
-#[tauri::command(async, rename_all = "snake_case")]
-fn update_settings(
-    state: State<'_, AppState>,
+#[tauri::command(rename_all = "snake_case")]
+async fn update_settings(
     app: AppHandle,
+    update: commands::SettingsUpdate,
+) -> Result<commands::UpdateSettingsOutcome, CommandError> {
+    let app_for_work = app.clone();
+    blocking(&app, move |state| {
+        update_settings_blocking(state, &app_for_work, update)
+    })
+    .await
+}
+
+fn update_settings_blocking(
+    state: &AppState,
+    app: &AppHandle,
     update: commands::SettingsUpdate,
 ) -> Result<commands::UpdateSettingsOutcome, CommandError> {
     // The clips directory decides what the window may read: the asset protocol is its only read
@@ -1954,13 +2006,13 @@ fn update_settings(
         // This is a read-only log source. It must never enter the asset scope
         // or become an approved clips root through this picker.
         update.selected_warcraft_logs = Some(pick_folder(
-            &app,
+            app,
             "Choose World of Warcraft → _retail_ → Logs",
         )?);
     }
     if let Some(dir) = update.clips_dir.clone() {
         if !state.clips_dir_allowed(&dir) {
-            let picked = pick_clips_folder(&app)?;
+            let picked = pick_clips_folder(app)?;
             state.approve_clips_root(Path::new(&picked));
             update.clips_dir = Some(picked);
         }
@@ -1990,7 +2042,7 @@ fn update_settings(
         outcome.settings.event_notifications,
     );
     if let Some(paths) = prepared {
-        commit_clips_dir(&state, &app, paths, &outcome.settings.clips_dir)?;
+        commit_clips_dir(state, app, paths, &outcome.settings.clips_dir)?;
     }
     // The file is written; now make Windows agree with it, and report what it said. Failing the
     // whole command would claim the setting was not saved, and it was — the next launch re-syncs
@@ -2157,49 +2209,6 @@ pub fn desktop_context() -> tauri::Context<tauri::Wry> {
 /// does not prove).
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let log_path = init_tracing();
-    // The move of the old data directory ran before the subscriber existed (it runs inside the
-    // first `app_data_dir` call, which is the log's own set-up), so its report is replayed here.
-    config::log_migration_report();
-
-    let app_data_dir = config::app_data_dir();
-    let config_path = app_data_dir.join("config.toml");
-
-    // The config story, said once at startup as the CLI does: which file, and whether it was there.
-    // A user who just edited `[hotkeys] clip` reads the path here.
-    let background_cfg = BackgroundConfig::load(&config_path);
-    if config_path.is_file() {
-        tracing::info!("config: {}", config_path.display());
-    } else {
-        tracing::info!(
-            "config: {} does not exist; the values in config.example.toml are in force",
-            config_path.display()
-        );
-    }
-
-    // The state is built before the window, so a command has something to answer from the moment
-    // the window exists. A config file that could not be read is a warning on the state, not a
-    // reason to end the process: see `open_state`.
-    let mut state = match open_state(&app_data_dir, &config_path, log_path) {
-        Ok(state) => state,
-        Err(err) => {
-            // The index could not be opened. There is no window to show that in and no way to
-            // repair it from, so the process ends; the reason is in the log.
-            tracing::error!("{err}");
-            eprintln!("replayed: {err}");
-            std::process::exit(1);
-        }
-    };
-    if let Err(err) = &background_cfg {
-        // Said out loud, because the two things this config decides — the hotkey and the
-        // start-with-Windows entry — are both off, and nothing else says so.
-        state.warn(format!(
-            "the config file could not be read, so no hotkey is installed and the \
-             start-with-Windows setting was not applied: {}",
-            err.message
-        ));
-    }
-    let asset_roots = state.asset_roots();
     // The Run entry's `--background` says this start came from the login and not from the user, so
     // the review window stays out of the way. Read from this process's own arguments only: a second
     // launch is handed to the running instance by the single-instance plugin below, which shows the
@@ -2234,12 +2243,45 @@ pub fn run() {
         // installed.
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
-            // The hotkey is installed here, and not before the builder: Tauri runs the plugins'
-            // setup before the application's own, and the single-instance plugin's check is one
-            // of them. A second launch is therefore gone before it can reach `RegisterHotKey` —
-            // which is the whole point, because the chord belongs to the instance that stays.
-            // (Registering it earlier handed the chord to whichever process lost the race, and
-            // the survivor was left with no hotkey and a message naming the wrong cause.)
+            // Tracing, config loading, and state opening run here rather than before the builder:
+            // Tauri runs the plugins' setup first, including `tauri_plugin_single_instance`, so a
+            // duplicate launch exits before creating a stray `replayed-<pid>.log` or racing on
+            // SQLite migrations and thumbnail sweeps.
+            let log_path = init_tracing();
+            config::log_migration_report();
+
+            let app_data_dir = config::app_data_dir();
+            let config_path = app_data_dir.join("config.toml");
+
+            let background_cfg = BackgroundConfig::load(&config_path);
+            if config_path.is_file() {
+                tracing::info!("config: {}", config_path.display());
+            } else {
+                tracing::info!(
+                    "config: {} does not exist; the values in config.example.toml are in force",
+                    config_path.display()
+                );
+            }
+
+            let mut state = match open_state(&app_data_dir, &config_path, log_path) {
+                Ok(state) => state,
+                Err(err) => {
+                    tracing::error!("{err}");
+                    eprintln!("replayed: {err}");
+                    std::process::exit(1);
+                }
+            };
+            if let Err(err) = &background_cfg {
+                state.warn(format!(
+                    "the config file could not be read, so no hotkey is installed and the \
+                     start-with-Windows setting was not applied: {}",
+                    err.message
+                ));
+            }
+            let asset_roots = state.asset_roots();
+
+            // The hotkey is installed here, after the single-instance check has confirmed this
+            // process owns the chords.
             let (hotkey_status, presses) = match &background_cfg {
                 Ok(cfg) => install_clip_hotkey(cfg),
                 Err(err) => (

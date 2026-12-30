@@ -1232,9 +1232,12 @@ impl Encoder for FfmpegEncoder {
         //
         // The first frame is also where the audio starts: whatever audio was held for it is cut at
         // its capture time and released *before* the frame is queued (see [`AudioOrigin`]).
-        self.start_audio_at(frame.pts)?;
         #[cfg(windows)]
         if let Some(texture) = frame.texture {
+            if self.mft.is_none() {
+                bail!("this encoder does not accept GPU textures (or is already finished)");
+            }
+            self.start_audio_at(frame.pts)?;
             self.encode_texture(texture, frame.pts)?;
             return Ok(());
         }
@@ -1248,6 +1251,10 @@ impl Encoder for FfmpegEncoder {
                 "this frame's pixels are not in CPU memory, and this encoder feeds ffmpeg a raw                  byte stream: a zero-length frame would be read as the next frame's bytes. A                  frame must carry pixels to reach this encoder."
             );
         }
+        if self.video_tx.is_none() {
+            bail!("encoder already finished");
+        }
+        self.start_audio_at(frame.pts)?;
         let chunk = VideoChunk {
             bytes: frame.data,
             captured_at: Some(frame.pts),
@@ -1264,6 +1271,7 @@ impl Encoder for FfmpegEncoder {
     /// [`Encoder::submit_video`], counted in `Encoder::dropped_audio_blocks`.
     fn submit_audio(&mut self, audio: AudioBuffer) -> Result<()> {
         let input = require_game_audio(self.game_audio.as_mut())?;
+        input.validate(&audio)?;
         input.submit(audio).map_err(|e| self.explain_dead_writer(e))
     }
 
@@ -1295,7 +1303,7 @@ impl Encoder for FfmpegEncoder {
         // last frames were still on their way.
         #[cfg(windows)]
         let mft_failure = if let Some(mut mft) = self.mft.take() {
-            mft.shutdown();
+            mft.finish();
             let dropped = mft.dropped();
             if dropped > 0 {
                 tracing::warn!(
@@ -1560,11 +1568,13 @@ impl FfmpegEncoder {
         texture: replayed_capture::GpuTexture,
         captured_at: Duration,
     ) -> Result<()> {
-        if let Some(mft) = self.mft.as_ref() {
-            // An error is the encoder's death (see [`crate::mft::MftFeed::submit`]), and it is this
-            // recording's: it fails here, through the pump, instead of carrying on with no video.
-            mft.submit(texture, captured_at)?;
-        }
+        let mft = self
+            .mft
+            .as_ref()
+            .context("this encoder does not accept GPU textures (or is already finished)")?;
+        // An error is the encoder's death (see [`crate::mft::MftFeed::submit`]), and it is this
+        // recording's: it fails here, through the pump, instead of carrying on with no video.
+        mft.submit(texture, captured_at)?;
         Ok(())
     }
 

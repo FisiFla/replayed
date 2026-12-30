@@ -136,8 +136,9 @@
   let thumbnails = $state<Record<number, string>>({});
   /** Where the window is: a rail destination, or a clip / session opened from one. */
   let view = $state<View>(INITIAL_VIEW);
-  /** A command is in flight; the controls that mutate are held while it is. */
-  let busy = $state(false);
+  /** Count of in-flight mutating commands; overlapping actions keep controls held until all settle. */
+  let busyCount = $state(0);
+  const busy = $derived(busyCount > 0);
   let transfer = $state<{
     id: number; operation: TransferOperation | 'reconnect' | 'import' | 'render'; written: number; total: number; cancelling: boolean;
   } | null>(null);
@@ -410,7 +411,7 @@
   }
 
   async function installGsi(game: GsiGame) {
-    busy = true;
+    busyCount += 1;
     try {
       const outcome = await source.installGsiCfg(game);
       const label = gsiTargets.find((t) => t.game === game)?.label ?? game;
@@ -419,7 +420,7 @@
     } catch (err) {
       error = errorMessage(err);
     } finally {
-      busy = false;
+      busyCount = Math.max(0, busyCount - 1);
     }
   }
 
@@ -506,7 +507,7 @@
   }
 
   async function toggleFavourite(id: number, createdAtMs: number, favourite: boolean) {
-    busy = true;
+    busyCount += 1;
     try {
       await source.setFavourite(id, createdAtMs, favourite);
       notice = favourite
@@ -516,12 +517,12 @@
     } catch (err) {
       error = errorMessage(err);
     } finally {
-      busy = false;
+      busyCount = Math.max(0, busyCount - 1);
     }
   }
 
   async function runClipAction(action: () => Promise<unknown>, done: string) {
-    busy = true;
+    busyCount += 1;
     try {
       await action();
       notice = done;
@@ -529,7 +530,7 @@
     } catch (err) {
       error = errorMessage(err);
     } finally {
-      busy = false;
+      busyCount = Math.max(0, busyCount - 1);
     }
   }
 
@@ -554,7 +555,7 @@
   }
 
   async function deleteClip(id: number, createdAtMs: number, name: string) {
-    busy = true;
+    busyCount += 1;
     try {
       const outcome = await source.deleteClip(id, createdAtMs);
       notice = describeDelete(outcome, name);
@@ -568,7 +569,7 @@
     } catch (err) {
       error = errorMessage(err);
     } finally {
-      busy = false;
+      busyCount = Math.max(0, busyCount - 1);
     }
   }
 
@@ -581,7 +582,7 @@
    * emptying the index.
    */
   async function pruneMissing() {
-    busy = true;
+    busyCount += 1;
     try {
       const outcome = await source.pruneMissing();
       notice = describePrune(outcome);
@@ -589,13 +590,13 @@
     } catch (err) {
       error = errorMessage(err);
     } finally {
-      busy = false;
+      busyCount = Math.max(0, busyCount - 1);
     }
   }
 
   async function transferLibrary(operation: TransferOperation | MissingRecording) {
     if (busy || transfer || !recording || recording.running || recording.watching_games || recordingBusy) return;
-    busy = true;
+    busyCount += 1;
     const id = nextJobId();
     transfer = { id, operation: typeof operation === 'string' ? operation : 'reconnect', written: 0, total: 0, cancelling: false };
     const progress = ([written, total]: [number, number]) => {
@@ -626,7 +627,7 @@
         + summary.screenshots + ' screenshots · ' + summary.session_files + ' session videos.';
     } catch (e) {
       error = errorMessage(e);
-    } finally { transfer = null; busy = false; }
+    } finally { transfer = null; busyCount = Math.max(0, busyCount - 1); }
   }
 
   async function cancelTransfer() {
@@ -675,11 +676,11 @@
   }
 
   async function protectProjectClips(references: ClipView[]) {
-    busy = true;
+    busyCount += 1;
     try {
       await source.protectProjectSources(references.map((clip) => [clip.id, clip.createdAtMs]));
       await refresh();
-    } finally { busy = false; }
+    } finally { busyCount = Math.max(0, busyCount - 1); }
   }
 
   function goTo(rail: RailView) {
@@ -697,7 +698,7 @@
       error = 'Finish the current library operation before rendering.';
       return;
     }
-    busy = true;
+    busyCount += 1;
     const job = framing ? nextJobId() : null;
     if (job !== null) transfer = { id: job, operation: 'render', written: 0, total: 0, cancelling: false };
     try {
@@ -718,7 +719,7 @@
       error = errorMessage(err);
     } finally {
       if (job !== null && transfer?.id === job) transfer = null;
-      busy = false;
+      busyCount = Math.max(0, busyCount - 1);
     }
   }
 
@@ -737,7 +738,7 @@
    * display to present.
    */
   async function screenshotNow() {
-    busy = true;
+    busyCount += 1;
     try {
       const clip = await source.screenshotNow();
       notice = `Screenshot saved as ${basename(clip.path)}.`;
@@ -745,7 +746,7 @@
     } catch (err) {
       error = errorMessage(err);
     } finally {
-      busy = false;
+      busyCount = Math.max(0, busyCount - 1);
     }
   }
 
@@ -758,7 +759,7 @@
    */
   async function combineClips() {
     if (combineIds.length < 2 || picked.some((item) => item.isScreenshot)) return;
-    busy = true;
+    busyCount += 1;
     try {
       const written = await source.combineClips(picked.map((clip) => [clip.id, clip.createdAtMs]));
       notice = describeCombine(combineIds.length, written);
@@ -769,26 +770,26 @@
     } catch (err) {
       error = errorMessage(err);
     } finally {
-      busy = false;
+      busyCount = Math.max(0, busyCount - 1);
     }
   }
 
   async function exportClip(
     id: number, createdAtMs: number, preset: string, audio?: ExportAudioMix, video?: ExportVideoEdits,
   ) {
-    busy = true;
+    busyCount += 1;
     try {
       const outcome = await source.exportClip(id, createdAtMs, preset, audio, video);
       notice = describeExport(outcome);
     } catch (err) {
       error = errorMessage(err);
     } finally {
-      busy = false;
+      busyCount = Math.max(0, busyCount - 1);
     }
   }
 
   async function trimClip(clip: ClipView, range: TrimRange) {
-    busy = true;
+    busyCount += 1;
     try {
       const written = await source.trimClip(clip.id, clip.createdAtMs, range.startMs, range.endMs);
       notice = describeTrim(range, written);
@@ -799,7 +800,7 @@
     } catch (err) {
       error = errorMessage(err);
     } finally {
-      busy = false;
+      busyCount = Math.max(0, busyCount - 1);
     }
   }
 
@@ -815,7 +816,7 @@
    * changes what the storage panel reports.
    */
   async function updateSettings(update: SettingsUpdate) {
-    busy = true;
+    busyCount += 1;
     try {
       const outcome = await source.updateSettings(update);
       notice = describeSettingsUpdate(outcome);
@@ -826,7 +827,7 @@
       error = errorMessage(err);
       return false;
     } finally {
-      busy = false;
+      busyCount = Math.max(0, busyCount - 1);
     }
   }
 
@@ -872,7 +873,7 @@
   async function extractClip(range: TrimRange) {
     const session = selectedSession;
     if (session === null) return;
-    busy = true;
+    busyCount += 1;
     try {
       const written = await source.extractClip(session.id, session.startedAtMs, range.startMs, range.endMs);
       notice = describeExtraction(session.title, written);
@@ -883,14 +884,14 @@
     } catch (err) {
       error = errorMessage(err);
     } finally {
-      busy = false;
+      busyCount = Math.max(0, busyCount - 1);
     }
   }
 
   async function extractHighlights(index: number | null, kinds: string[], before: number, after: number) {
     const session = selectedSession;
     if (session === null || busy) return;
-    busy = true;
+    busyCount += 1;
     try {
       const written = await source.extractHighlights(session.id, session.startedAtMs, index, kinds, before, after);
       notice = `Saved highlight reel #${written.id} in the library.`;
@@ -899,14 +900,14 @@
     } catch (err) {
       error = errorMessage(err);
     } finally {
-      busy = false;
+      busyCount = Math.max(0, busyCount - 1);
     }
   }
 
   async function extractMatch(index: number) {
     const session = selectedSession;
     if (session === null) return;
-    busy = true;
+    busyCount += 1;
     try {
       const written = await source.extractMatch(session.id, session.startedAtMs, index);
       notice = describeExtraction(session.title, written);
@@ -915,12 +916,12 @@
     } catch (err) {
       error = errorMessage(err);
     } finally {
-      busy = false;
+      busyCount = Math.max(0, busyCount - 1);
     }
   }
 
   async function toggleSessionFavourite(id: number, startedAtMs: number, favourite: boolean) {
-    busy = true;
+    busyCount += 1;
     try {
       await source.setSessionFavourite(id, startedAtMs, favourite);
       notice = favourite
@@ -930,13 +931,13 @@
     } catch (err) {
       error = errorMessage(err);
     } finally {
-      busy = false;
+      busyCount = Math.max(0, busyCount - 1);
     }
   }
 
   async function deleteSession(id: number, startedAtMs: number) {
     const title = sessions.find((s) => s.id === id && s.startedAtMs === startedAtMs)?.title ?? `session #${id}`;
-    busy = true;
+    busyCount += 1;
     try {
       const outcome = await source.deleteSession(id, startedAtMs);
       notice = describeSessionDelete(outcome, title);
@@ -946,7 +947,7 @@
       // and the row stays where it was.
       error = errorMessage(err);
     } finally {
-      busy = false;
+      busyCount = Math.max(0, busyCount - 1);
     }
   }
 
@@ -1160,6 +1161,7 @@
             <SessionList
               {sessions}
               selectedId={selectedSessionId}
+              {busy}
               activeSession={recording?.running ? recording.active_session ?? null : null}
               onSelect={selectSession}
               onFavourite={toggleSessionFavourite}

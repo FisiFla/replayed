@@ -178,6 +178,7 @@
       <button
         type="button"
         class="fav"
+        disabled={busy}
         aria-pressed={session.favourite}
         onclick={() => onFavourite(!session.favourite)}
       >

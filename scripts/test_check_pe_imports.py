@@ -147,6 +147,24 @@ class CheckPeImports(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("as text", err)
 
+    def test_a_utf16le_wide_name_is_caught_as_text(self):
+        wide = "\0SendInput\0".encode("utf-16-le")
+        status, err = self.run_check(build_pe(self.KERNEL, text=wide))
+        self.assertEqual(status, 1)
+        self.assertIn("UTF-16LE", err)
+
+    def test_ordinal_imports_from_core_dlls_are_refused(self):
+        status, err = self.run_check(
+            build_pe({"KERNEL32.dll": ["GetCurrentProcess", "#42"]})
+        )
+        self.assertEqual(status, 1)
+        self.assertIn("#42", err)
+        # Toolkit theming DLLs (e.g. uxtheme) may legitimately bind by ordinal.
+        status, _ = self.run_check(
+            build_pe({**self.KERNEL, "uxtheme.dll": ["#132"]})
+        )
+        self.assertEqual(status, 0)
+
     def test_the_allowlist_is_per_name_and_explicit(self):
         image = build_pe({**self.KERNEL, "USER32.dll": ["SendInput", "SetWindowsHookExW"]})
         status, err = self.run_check(image, allow="SendInput  # tao, tracked\n")
