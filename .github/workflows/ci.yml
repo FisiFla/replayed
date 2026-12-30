@@ -398,7 +398,6 @@ jobs:
           # was doing would be lost with everything else. The file is uploaded below
           # whatever happens.
           REPLAYED_TEST_LOG: ${{ github.workspace }}\target\self_test_clip.log
-        env:
           RUST_TEST_THREADS: 12
         run: cargo test --locked --workspace --features replayed-encoder/test-encoders,replayed-cli/test-encoders
       - name: Upload the self-test's log
