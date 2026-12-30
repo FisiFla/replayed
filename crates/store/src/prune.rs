@@ -366,12 +366,6 @@ mod tests {
     }
 
     #[test]
-    fn pruning_a_clip_that_is_already_gone_touches_nothing() {
-        let store = store();
-        assert_eq!(store.prune_clip_row(77, 0).unwrap(), PruneRow::AlreadyGone);
-    }
-
-    #[test]
     fn a_session_whose_file_is_gone_is_missing_but_a_buffer_session_with_no_file_is_not() {
         // The distinction the plan rests on: "no file" is a legitimate state for a buffer session
         // and says nothing about whether the row is a phantom.

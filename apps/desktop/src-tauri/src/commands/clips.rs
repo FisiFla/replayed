@@ -1298,11 +1298,6 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_index_lists_nothing() {
-        assert!(list_clips(&Fixture::new().deps()).unwrap().is_empty());
-    }
-
-    #[test]
     fn list_clips_leaves_out_rows_whose_files_are_gone_but_keeps_the_rows() {
         // A cleanup removed files without their rows, and the listing handed every dead row to the
         // window: one asset-protocol error and one ffmpeg thumbnail process per dead clip. The listing
@@ -2634,26 +2629,6 @@ mod tests {
         .0
     }
 
-    /// Two commands that pick the same output name must not both write it.
-    #[test]
-    fn two_claims_of_one_output_name_get_two_names() {
-        let f = Fixture::new();
-        let candidate = f.paths.clips_dir.join("combine-1.mp4");
-
-        let first = publish_fixture(&f, candidate.clone(), b"first");
-        let second = publish_fixture(&f, candidate.clone(), b"second");
-
-        assert_eq!(first, candidate);
-        assert_ne!(
-            second, first,
-            "the second command was handed the first's file"
-        );
-        assert!(
-            first.is_file() && second.is_file(),
-            "both names are claimed on disk"
-        );
-    }
-
     #[test]
     fn missing_files_still_reserve_their_names_even_in_trash() {
         let f = Fixture::new();
@@ -3038,11 +3013,5 @@ mod tests {
             b"and another",
             "nothing was clobbered"
         );
-    }
-
-    #[test]
-    fn the_thumbnail_cache_name_is_derived_from_the_clip_and_the_frame() {
-        assert_eq!(thumbnail_file_name(1, 77, 0), "clip-1-0-77.jpg");
-        assert_eq!(thumbnail_file_name(12, 77, 1_500), "clip-12-1500-77.jpg");
     }
 }

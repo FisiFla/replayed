@@ -2617,9 +2617,11 @@ const AUDIO_OPEN_BUDGET: Duration = Duration::from_secs(5);
 /// The same bound, shortened for the tests.
 ///
 /// The mechanism is what the tests are about, and a test that waits five seconds to prove a
-/// refusal happens is a test nobody runs. The shipping value is the one above.
+/// refusal happens is a test nobody runs. The shipping value is the one above. Two seconds and not
+/// less: every test that starts a recorder is held to it, and with the suite's tests running side
+/// by side on a hosted Windows runner a healthy stub has missed 500 ms.
 #[cfg(test)]
-const AUDIO_OPEN_BUDGET: Duration = Duration::from_millis(500);
+const AUDIO_OPEN_BUDGET: Duration = Duration::from_secs(2);
 
 /// How long an audio backend may take to deliver its first block after it opened.
 ///
@@ -2632,7 +2634,7 @@ const AUDIO_FIRST_BLOCK_BUDGET: Duration = Duration::from_secs(3);
 
 /// The same bound, shortened for the tests; see [`AUDIO_OPEN_BUDGET`].
 #[cfg(test)]
-const AUDIO_FIRST_BLOCK_BUDGET: Duration = Duration::from_millis(500);
+const AUDIO_FIRST_BLOCK_BUDGET: Duration = Duration::from_secs(2);
 
 /// What the audio side did during a run, in one sentence.
 ///

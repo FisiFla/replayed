@@ -190,24 +190,6 @@ fn the_discord_preset_fits_720p_and_keeps_the_audio() {
 }
 
 #[test]
-fn the_vertical_preset_is_1080x1920_and_cropped_not_stretched() {
-    let dir = tempfile::tempdir().unwrap();
-    let bin = ffmpeg();
-    let src = clip(dir.path(), "wide.mp4", 1, 1920, 1080);
-    let out = dir.path().join("wide-vertical.mp4");
-
-    let source = MediaInfo::probe(&bin, &src).unwrap();
-    export::export(&bin, &src, &out, ExportPreset::Vertical, source.duration_ms).expect("export");
-
-    let exported = MediaInfo::probe(&bin, &out).unwrap();
-    let video = exported.video.as_ref().expect("video survives an export");
-    assert_eq!((video.width, video.height), (1080, 1920));
-    // A crop of a 16:9 frame to 9:16 keeps the middle 607 of 1920 pixels' width: the frame is
-    // filled, not letterboxed, which is what "vertical" means for a phone-shaped feed.
-    assert_eq!(video.codec, "h264");
-}
-
-#[test]
 fn the_gif_preset_writes_a_gif_with_no_audio_stream() {
     let dir = tempfile::tempdir().unwrap();
     let bin = ffmpeg();

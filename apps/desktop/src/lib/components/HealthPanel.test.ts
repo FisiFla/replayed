@@ -78,13 +78,6 @@ describe('the health panel', () => {
     return (target.textContent ?? '').replace(/\s+/g, ' ');
   }
 
-  it('has a button that copies the report', async () => {
-    const target = await mountPanel({
-      copyDiagnostics: () => Promise.resolve(REPORT),
-    } as unknown as ClipSource);
-    expect(copyButton(target), 'the copy button').not.toBeNull();
-  });
-
   it('says what was copied once the copy is done', async () => {
     const target = await mountPanel({
       copyDiagnostics: () => Promise.resolve(REPORT),

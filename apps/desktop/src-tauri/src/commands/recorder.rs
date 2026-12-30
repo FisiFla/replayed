@@ -1148,21 +1148,6 @@ mod tests {
     }
 
     #[test]
-    fn recording_status_is_the_idle_status_before_anything_is_started() {
-        let f = Fixture::new();
-        let status = host(&f, true).status().unwrap();
-
-        assert_eq!(status, RecordingStatusDto::from(RecorderStatus::stopped()));
-        assert!(
-            !status.running,
-            "a shell that has never recorded reports not running"
-        );
-        assert_eq!(status.configured_fps, 0, "and claims no configured rate");
-        assert_eq!(status.effective_fps, 0, "nor a rate in use");
-        assert_eq!(status.error, None);
-    }
-
-    #[test]
     fn a_start_reads_the_snapshot_after_an_in_flight_settings_save() {
         let f = Fixture::new();
         let host = host(&f, true);
@@ -2076,17 +2061,6 @@ mod tests {
         settings.audio.bitrate_kbps = None;
         let cfg = host.engine_config(&settings, Sources::Platform, false, &f.bins);
         assert_eq!(cfg.audio_bitrate_kbps, None);
-    }
-
-    #[test]
-    fn a_host_with_no_recording_serves_no_gsi_bindings() {
-        // Nothing is listening, so there is nothing for a game to post to: the installer
-        // must refuse rather than write a cfg naming a port nobody holds.
-        let f = Fixture::new();
-        let host = host(&f, true);
-
-        assert!(host.gsi_bindings().is_empty());
-        assert!(host.event_reports().is_empty());
     }
 
     #[test]

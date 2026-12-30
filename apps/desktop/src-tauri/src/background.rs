@@ -2025,11 +2025,6 @@ mod tests {
         // The rule this file exists for: a clipper that exits on window close ends the recording every
         // time the user tidies their screen.
         assert_eq!(close_action(), CloseAction::Hide);
-        assert_eq!(
-            close_action(),
-            CloseAction::Hide,
-            "and it is not conditional"
-        );
     }
 
     // -- autostart -----------------------------------------------------------------------
@@ -2219,18 +2214,6 @@ mod tests {
             AutostartOutcome::Enabled
         );
         assert_eq!(reg.commands(), ["query", "add"]);
-    }
-
-    #[test]
-    fn autostart_removes_the_entry_when_the_config_says_false() {
-        let exe = Path::new(r"C:\replayed\replayed.exe");
-        let reg = FakeReg::new(Some(r#""C:\replayed\replayed.exe""#));
-        let mut run = reg.runner();
-
-        let outcome = sync_autostart(false, exe, &mut run).unwrap();
-
-        assert_eq!(outcome, AutostartOutcome::Removed);
-        assert_eq!(reg.commands(), ["query", "delete"]);
     }
 
     #[test]

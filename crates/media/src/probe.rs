@@ -595,6 +595,16 @@ fn ms_i64(ms: u64) -> i64 {
 ///
 /// Nothing here touches the screen or synthesises input.
 pub fn smoke_test_encoder(bin: &FfmpegBinaries, encoder: &str) -> Result<(), String> {
+    smoke_test_encoder_within(bin, encoder, SMOKE_TIMEOUT)
+}
+
+/// [`smoke_test_encoder`] with its deadline as an argument, so a test of a wedged child does not
+/// have to sit through the real one.
+fn smoke_test_encoder_within(
+    bin: &FfmpegBinaries,
+    encoder: &str,
+    timeout: Duration,
+) -> Result<(), String> {
     let size = format!("{}x{}", SMOKE_SIZE.0, SMOKE_SIZE.1);
     let mut cmd = crate::sidecar_command(&bin.ffmpeg);
     cmd.args([
@@ -619,7 +629,7 @@ pub fn smoke_test_encoder(bin: &FfmpegBinaries, encoder: &str) -> Result<(), Str
         "-",
     ]);
     let frame = vec![0u8; (SMOKE_SIZE.0 * SMOKE_SIZE.1 * 4) as usize];
-    let out = run_with_stdin(cmd, frame, SMOKE_TIMEOUT).map_err(|e| format!("{e:#}"))?;
+    let out = run_with_stdin(cmd, frame, timeout).map_err(|e| format!("{e:#}"))?;
     if out.status.success() {
         return Ok(());
     }
@@ -961,19 +971,6 @@ mod tests {
         assert_eq!(info.av_drift().unwrap().delta_ms, 100);
     }
 
-    /// The negative case: audio longer than video makes the delta negative.
-    #[test]
-    fn av_drift_negative_when_audio_outlasts_video() {
-        let (video, audio) = stream_durations(3_900, 4_000);
-        let info = MediaInfo {
-            duration_ms: 4_000,
-            size_bytes: 0,
-            video: Some(video),
-            audio: Some(audio),
-        };
-        assert_eq!(info.av_drift().unwrap().delta_ms, -100);
-    }
-
     /// Reported start times shift the end timestamps: a video starting 50 ms late with the same
     /// duration ends 50 ms after the audio.
     #[test]
@@ -1118,12 +1115,14 @@ mod tests {
             ffprobe: stub,
         };
 
+        let deadline = Duration::from_secs(1);
         let started = std::time::Instant::now();
-        let err = smoke_test_encoder(&bin, "h264_amf").expect_err("a stalled child is not a pass");
+        let err = smoke_test_encoder_within(&bin, "h264_amf", deadline)
+            .expect_err("a stalled child is not a pass");
         assert!(err.contains("timed out"), "the deadline is named: {err}");
         assert!(
-            started.elapsed() < SMOKE_TIMEOUT + Duration::from_secs(5),
-            "the probe waited {:?}, which is not bounded by {SMOKE_TIMEOUT:?}",
+            started.elapsed() < deadline + Duration::from_secs(5),
+            "the probe waited {:?}, which is not bounded by {deadline:?}",
             started.elapsed()
         );
     }

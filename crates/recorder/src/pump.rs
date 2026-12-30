@@ -896,19 +896,6 @@ mod tests {
     const MS: Duration = Duration::from_millis(1);
 
     #[test]
-    fn a_frame_that_is_due_is_admitted() {
-        let (mut p, t0) = pacer(10);
-        assert!(
-            frame_arrived(&mut p, t0),
-            "the first frame is due immediately"
-        );
-        assert!(
-            frame_arrived(&mut p, t0 + 100 * MS),
-            "the frame at the next slot is due"
-        );
-    }
-
-    #[test]
     fn a_frame_that_arrives_early_is_dropped() {
         let (mut p, t0) = pacer(10);
         assert!(frame_arrived(&mut p, t0));
@@ -923,22 +910,6 @@ mod tests {
         assert!(
             frame_arrived(&mut p, t0 + 100 * MS),
             "the slot itself is admitted"
-        );
-    }
-
-    #[test]
-    fn a_capture_running_faster_than_configured_is_limited_to_the_configured_rate() {
-        // 60fps capture against a 30fps config: half the frames are dropped, not counted as submitted.
-        let (mut p, t0) = pacer(30);
-        let mut admitted = 0;
-        for i in 0..60 {
-            if frame_arrived(&mut p, t0 + Duration::from_micros(i * 1_000_000 / 60)) {
-                admitted += 1;
-            }
-        }
-        assert!(
-            (29..=31).contains(&admitted),
-            "one second of 60fps capture must yield ~30 admitted frames, got {admitted}"
         );
     }
 

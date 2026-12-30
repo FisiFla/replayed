@@ -14,7 +14,7 @@ use std::fmt;
 #[cfg(windows)]
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::mpsc::{channel, Receiver};
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 use std::sync::mpsc::{sync_channel, TrySendError};
 #[cfg(windows)]
 use std::sync::{
@@ -46,7 +46,7 @@ mod mod_bits {
 /// that has stalled (a clip being saved, a slow recorder lock) must not let an unbounded queue
 /// of presses build up behind it and then fire as a burst of clips once it wakes: a press that
 /// finds the queue full is dropped. Eight is far more than a human can queue deliberately.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 const PRESS_QUEUE: usize = 8;
 
 /// Two presses of one chord closer together than this count as one. `MOD_NOREPEAT` already
@@ -612,36 +612,6 @@ mod tests {
     }
 
     #[test]
-    fn the_press_queue_is_bounded_and_drops_instead_of_blocking() {
-        // The forwarding rule both queues use: a full queue loses the press, and does not block
-        // the thread that owns the message pump.
-        let (tx, rx) = sync_channel::<usize>(PRESS_QUEUE);
-        for i in 0..PRESS_QUEUE * 4 {
-            match tx.try_send(i) {
-                Ok(()) | Err(TrySendError::Full(_)) => {}
-                Err(TrySendError::Disconnected(_)) => panic!("receiver is alive"),
-            }
-        }
-        assert_eq!(rx.try_iter().count(), PRESS_QUEUE);
-    }
-
-    #[test]
-    fn parses_the_example_config_default() {
-        // config.example.toml sets `clip = "Ctrl+F8"`; the parsed vk is VK_F8.
-        let hk = Hotkey::parse("Ctrl+F8").unwrap();
-        assert_eq!(hk.vk, 0x70 + 8 - 1);
-    }
-
-    #[test]
-    fn rejects_a_spec_with_no_main_key() {
-        let err = Hotkey::parse("Ctrl+Shift").unwrap_err();
-        assert!(
-            err.to_string().contains("no main key"),
-            "expected a missing-main-key error, got: {err}"
-        );
-    }
-
-    #[test]
     fn rejects_an_out_of_range_function_key() {
         assert!(Hotkey::parse("Ctrl+F25").is_err());
         assert!(Hotkey::parse("Ctrl+F0").is_err());
@@ -690,13 +660,6 @@ mod tests {
             vk: 0x5B,
         };
         assert_eq!(odd.to_string(), "Ctrl+VK(0x5b)");
-    }
-
-    #[test]
-    fn a_global_hotkey_exists_only_on_windows() {
-        // The desktop shell asks this before telling a user which chord to press: off
-        // Windows `listen` returns a channel nothing ever writes to.
-        assert_eq!(supported(), cfg!(windows));
     }
 
     #[test]

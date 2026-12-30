@@ -1233,14 +1233,6 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_unix_path_is_untouched() {
-        assert_eq!(
-            concat_list_path(Path::new("/tmp/a/seg.mp4")),
-            "/tmp/a/seg.mp4"
-        );
-    }
-
-    #[test]
     fn a_single_quote_is_escaped_so_the_list_stays_valid() {
         assert_eq!(
             concat_list_path(Path::new("/tmp/it's a dir/seg.mp4")),

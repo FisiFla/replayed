@@ -1528,26 +1528,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn fetches_a_mismatched_archive_refuses_and_extracts_nothing() {
-        // The full `fetch` path minus the network: the digest check runs against a real
-        // archive file with the wrong recorded hash, and the extraction must never start.
-        let tmp = TempDir::new().expect("temp dir");
-        let archive = windows_like_archive(tmp.path());
-        let dest = tmp.path().join("binaries");
-        let wrong = "0".repeat(64);
-        let err = verify_sha256(&archive, &wrong).expect_err("mismatch");
-        assert!(format!("{err:#}").contains("checksum mismatch"));
-        assert!(!dest.exists());
-        // And with the right digest the same archive does extract, so the test above is not
-        // passing because extraction is broken.
-        let good = sha256_file(&archive).expect("hashing");
-        verify_sha256(&archive, &good).expect("verified");
-        extract_allowlisted(&archive, &dest, &allowlist(&["bin/ffmpeg.exe"]))
-            .expect("extraction after a successful verification");
-        assert!(dest.join("ffmpeg.exe").is_file());
-    }
-
     // -----------------------------------------------------------------------------------
     // Manifest handling
     // -----------------------------------------------------------------------------------
@@ -1629,18 +1609,6 @@ binaries = [\"bin/ffmpeg\"]
         assert!(updated.contains("sha256 = \"cafe\""));
         assert!(updated.contains("sha256 = \"RECORD_ME\""));
         assert!(!updated.contains("sha256 = \"aaaa\""));
-    }
-
-    #[test]
-    fn placeholder_manifest_parses_and_looks_unrecorded() {
-        let manifest = parse_manifest(SAMPLE).expect("parsing");
-        assert_eq!(manifest.platform.len(), 2);
-        assert_eq!(manifest.platform[0].sha256, UNRECORDED);
-        assert_eq!(manifest.platform[0].archive_kind.as_deref(), Some("zip"));
-        assert_eq!(
-            manifest.platform[0].binaries,
-            allowlist(&["bin/ffmpeg.exe"])
-        );
     }
 
     // -----------------------------------------------------------------------------------

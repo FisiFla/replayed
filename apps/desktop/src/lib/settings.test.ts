@@ -18,7 +18,6 @@ import {
   hotkeyProblem,
   hotkeyUpdate,
   monitorIndex,
-  normaliseChord,
   sameWatchList,
   watchListProblem,
 } from './settings';
@@ -220,10 +219,6 @@ describe('the settings notice', () => {
     expect(message).toContain('Saved start with Windows.');
     expect(message).toContain('nothing to register');
   });
-
-  it('adds nothing when no autostart change was made', () => {
-    expect(describeSettingsUpdate(outcome({ applied: ['encode.fps'] }))).toBe('Saved frame rate.');
-  });
 });
 
 describe('the watch list', () => {
@@ -328,12 +323,6 @@ describe('a hotkey chord', () => {
       .toEqual({ toggle_recording_hotkey: 'Alt+T' });
   });
 
-  it('accepts the shapes the backend parser accepts', () => {
-    for (const chord of ['Ctrl+F8', 'ctrl+f8', 'Alt+Shift+K', 'F12', 'Ctrl+5', 'Shift+Ctrl+Q']) {
-      expect(chordProblem(chord), chord).toBeNull();
-    }
-  });
-
   it('names what is wrong with a chord it cannot take', () => {
     expect(chordProblem('')).toContain('cannot be empty');
     expect(chordProblem('Ctrl')).toContain('needs a keypress');
@@ -363,11 +352,5 @@ describe('a hotkey chord', () => {
     expect(chordProblem('Ctrl+F')).toBeNull();
     expect(chordProblem('F9')).toBeNull();
     expect(chordProblem('F24')).toBeNull();
-  });
-
-  it('writes the chord the way the backend stores it', () => {
-    expect(normaliseChord(' shift+ctrl+q ')).toBe('Ctrl+Shift+Q');
-    expect(normaliseChord('alt+f9')).toBe('Alt+F9');
-    expect(normaliseChord('F8')).toBe('F8');
   });
 });

@@ -16,9 +16,9 @@
 //! * `a_source_faster_than_the_pacer_is_discarded_without_being_read_back` is a one-second
 //!   real-time run: ~30 frames materialised (the configured rate) while a source four times
 //!   faster offers ~120. The load-bearing assertions are the counter identities
-//!   (`submitted == read back`, `skipped == discarded`) and the ordering
-//!   (`discarded > read_back`); the bands around 30 and 50 are generous so scheduling jitter on
-//!   a loaded CI machine does not fail it.
+//!   (`submitted == read back`, `skipped == discarded`) and that the discard path is taken at
+//!   all; the band around 30 is generous so scheduling jitter on a loaded CI machine does not
+//!   fail it.
 //!
 //! Gating: deliberately not `#![cfg(feature = "test-encoders")]`, which is enabled on the
 //! encoder package, so a `cfg` gate here would run an empty test binary. It needs
@@ -195,20 +195,17 @@ fn a_source_faster_than_the_pacer_is_discarded_without_being_read_back() {
         counts.skipped
     );
 
-    // --- The load-bearing ordering: with a source four times faster than the target, the pacer
-    // throws away far more than it keeps. The old order read every offered frame back and dropped
-    // ~3/4 of them.
+    // --- The discard path is taken at all. A pump that stopped taking it, or that read every
+    // offered frame back first, makes `discarded` 0.
+    //
+    // Not `discarded > read_back`, and no other floor: `read_back` is the pacer's rate, so its band
+    // is stable, while `discarded` is what is left of the source's offered rate, and on a busy
+    // machine the stub source is itself starved (11 discarded against 29 read back, measured). Any
+    // floor would measure the machine, not the pump.
     assert!(
-        discarded > read_back,
-        "a 4x-faster source must lose more frames than it contributes: {discarded} discarded \
-         vs {read_back} materialised"
+        discarded > 0,
+        "a source faster than the pacer must have frames discarded unread, and none were"
     );
-    // No absolute floor on `discarded`: the two counts are governed by different things.
-    // `read_back` is the pacer's rate (~TARGET_FPS/s), so its band is stable, while `discarded` is
-    // the source's offered rate minus that, and on a loaded runner the stub source is itself
-    // starved (CI saw only 34 discarded). An absolute floor would measure the machine, not the
-    // pump. A pump that stopped taking the discard path would make `discarded` 0 and fail
-    // `discarded > read_back` above; the counter accounting pins the behaviour exactly.
 
     // --- The configured rate, not the source's. Generous bands: exact counts depend on where the
     // run starts relative to the frame grid and on scheduling under load; what is asserted is that

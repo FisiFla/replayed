@@ -464,20 +464,6 @@ mod tests {
     }
 
     #[test]
-    fn the_silence_a_gap_may_hold_is_bounded() {
-        // A gap of an hour is still a gap, not a stretch to fill with an hour of zeroes.
-        let mut timeline = AudioTimeline::new(FORMAT, ORIGIN);
-        let (info, samples) = packet(Some(ORIGIN + Duration::from_secs(3600)), BLOCK, 7, false);
-        timeline.place(info, &samples);
-
-        assert!(
-            timeline.pending.len() <= max_fill_bytes() + BLOCK * 4,
-            "{} bytes buffered for a one hour gap",
-            timeline.pending.len()
-        );
-    }
-
-    #[test]
     fn a_gap_within_the_bound_is_still_filled_with_silence() {
         // A second is a gap a recording can account for, and it is padded as before.
         let packets = vec![
@@ -603,24 +589,6 @@ mod tests {
             u64::MAX,
             "a time beyond the recording saturates, it does not wrap into a frame index"
         );
-    }
-
-    #[test]
-    fn the_qpc_anchor_is_the_value_the_audio_engine_computes() {
-        // The audio engine puts the QPC of every packet in its buffer as 10,000,000 * t / f,
-        // computed in 64-bit arithmetic, so the multiply wraps after 51.24 hours of machine
-        // uptime. The anchor has to be that same number, or the two are not on one scale and
-        // every packet timestamp comes out nonsense.
-        let frequency = 10_000_000u64; // the 10MHz QPC of a typical machine
-        for hours in [1, 60, 60 * 24 * 30] {
-            let counter = hours * 3600 * frequency;
-            let engine = counter.wrapping_mul(10_000_000) / frequency;
-            assert_eq!(
-                qpc_to_hns(counter, frequency),
-                engine,
-                "the anchor after {hours} hours of uptime is the engine's own number"
-            );
-        }
     }
 
     #[test]

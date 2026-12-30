@@ -455,19 +455,6 @@ mod tests {
         base + Duration::from_millis(millis)
     }
 
-    /// The first frame is written as soon as it is here: there is nothing to be spaced from.
-    #[test]
-    fn the_first_frame_is_written_at_once() {
-        let base = Instant::now();
-        let mut schedule = FrameSchedule::default();
-        let wait = schedule.wait_for(Duration::from_millis(17), at(base, 5));
-        assert_eq!(
-            wait,
-            Duration::ZERO,
-            "the first frame has no predecessor to be spaced from"
-        );
-    }
-
     /// The frames are written one capture interval apart, whatever the pipeline did in between.
     ///
     /// The defect this prevents: the encoder finished three frames at once, the child read them

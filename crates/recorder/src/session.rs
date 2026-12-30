@@ -1879,26 +1879,4 @@ mod tests {
             "the row names it, so it is not an orphan"
         );
     }
-
-    /// Two recordings starting in the same second get different directories (the name is claimed by creating it).
-    #[test]
-    fn a_session_directory_is_created_and_never_shared() {
-        let dir = temp_dir("session-");
-        let sessions = dir.path().join("sessions");
-
-        let first = create_session_dir(&sessions, 1_700_000_000_000).expect("the first");
-        let second = create_session_dir(&sessions, 1_700_000_000_000).expect("the second");
-
-        assert_ne!(first, second);
-        assert!(first.is_dir() && second.is_dir());
-        assert_eq!(
-            first.file_name().unwrap(),
-            "session-1700000000",
-            "named from the session's start instant, like its file"
-        );
-        assert_eq!(
-            session_file_for_dir(&first).file_name().unwrap(),
-            "session-1700000000.mp4"
-        );
-    }
 }

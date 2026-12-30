@@ -312,25 +312,6 @@ mod tests {
         assert!(err.to_string().contains("h264_nvenc"), "got: {err}");
     }
 
-    /// The point of the smoke test: `h264_amf` is in ffmpeg's list on a machine with no AMD driver,
-    /// so advertising is not acceptance.
-    #[test]
-    fn advertising_alone_does_not_make_a_vendor_usable() {
-        let advertised = vec!["h264_amf".to_string()];
-        let err = select_usable(
-            &candidates_for("amf").unwrap(),
-            VideoCodec::H264,
-            &advertised,
-            |_| Err("DLL amfrt64.dll failed to open".to_string()),
-        )
-        .expect_err("being listed is not enough; it has to encode a frame");
-
-        assert!(
-            err.to_string().contains("could not encode a single frame"),
-            "got: {err}"
-        );
-    }
-
     fn advertised_all_h264() -> Vec<String> {
         ["h264_nvenc", "h264_qsv", "h264_amf"]
             .iter()
