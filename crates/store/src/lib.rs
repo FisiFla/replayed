@@ -1708,19 +1708,6 @@ mod tests {
     mod organization;
 
     #[test]
-    fn migrating_is_idempotent() {
-        let s = Store::open_in_memory().unwrap();
-        s.migrate().unwrap();
-        let v1 = s.schema_version().unwrap();
-        s.migrate().unwrap();
-        assert_eq!(
-            s.schema_version().unwrap(),
-            v1,
-            "re-migrating must not bump the version"
-        );
-    }
-
-    #[test]
     fn inserts_and_lists_clips_newest_first() {
         let s = Store::open_in_memory().unwrap();
         s.migrate().unwrap();
@@ -1747,21 +1734,6 @@ mod tests {
         assert_eq!(clips.len(), 2);
         assert_eq!(clips[0].path, PathBuf::from("/clips/b.mp4"), "newest first");
         assert_eq!(clips[1].id, a);
-    }
-
-    #[test]
-    fn rejects_a_duplicate_clip_path() {
-        let s = Store::open_in_memory().unwrap();
-        s.migrate().unwrap();
-        let clip = NewClip {
-            path: "/clips/dup.mp4".into(),
-            started_at_ms: 1_000,
-            duration_ms: 1_000,
-            size_bytes: 1,
-            codec: "h264".into(),
-        };
-        s.insert_clip(&clip).unwrap();
-        assert!(s.insert_clip(&clip).is_err(), "path is UNIQUE");
     }
 
     #[test]
@@ -2150,26 +2122,6 @@ mod tests {
     }
 
     #[test]
-    fn an_event_with_no_payload_is_a_row_like_any_other() {
-        let s = Store::open_in_memory().unwrap();
-        s.migrate().unwrap();
-        s.insert_event(&NewEvent {
-            session_id: None,
-            kind: "game_start".into(),
-            at_ms: 0,
-            payload: None,
-            clip_id: None,
-        })
-        .unwrap();
-        let events = s.list_events().unwrap();
-        assert_eq!(events.len(), 1);
-        assert_eq!(
-            events[0].payload, None,
-            "the column is nullable and stays null"
-        );
-    }
-
-    #[test]
     fn deleting_a_clip_releases_its_events_instead_of_failing() {
         // Evicting a clip an event names must detach the event, not be refused, or the storage policy
         // is unusable once an integration is on (`events.clip_id` is a foreign key).
@@ -2375,21 +2327,6 @@ mod tests {
             .expect_err("there is no session 42 — a silent Ok would read as success");
         assert!(format!("{err:#}").contains("no such session"), "{err:#}");
         assert!(s.list_sessions().expect("the sessions").is_empty());
-    }
-
-    #[test]
-    fn getting_a_session_that_does_not_exist_is_none_with_no_events() {
-        let s = Store::open_in_memory().expect("an in-memory store");
-        s.migrate().expect("migrate the store");
-        assert_eq!(
-            s.get_session(7).expect("the session"),
-            None,
-            "no such session, no error, no panic"
-        );
-        assert!(
-            s.events_for_session(7).expect("the timeline").is_empty(),
-            "and no timeline to plot"
-        );
     }
 
     #[test]

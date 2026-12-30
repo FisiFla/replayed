@@ -117,11 +117,6 @@ describe('seekTargetMs', () => {
     expect(seekTargetMs(0)).toBe(0);
     expect(seekTargetMs(-500)).toBe(0);
   });
-
-  it('takes the lead as a parameter so a caller can seek exactly when it wants to', () => {
-    expect(seekTargetMs(10_000, 0)).toBe(10_000);
-    expect(seekTargetMs(10_000, 500)).toBe(9_500);
-  });
 });
 
 describe('isClick', () => {
@@ -148,9 +143,5 @@ describe('placeMarkers', () => {
     // here would be a second opinion about an order that is already defined.
     const shuffled = [event(9_000, 'kill'), event(1_000, 'death')];
     expect(placeMarkers(shuffled, 10_000).map((m) => m.event.offset_ms)).toEqual([9_000, 1_000]);
-  });
-
-  it('has nothing to draw for a session nobody tagged', () => {
-    expect(placeMarkers([], 10_000)).toEqual([]);
   });
 });

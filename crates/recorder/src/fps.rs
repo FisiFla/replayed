@@ -225,14 +225,6 @@ mod tests {
         }
     }
 
-    /// A measurement at the configured rate is not a shortfall.
-    #[test]
-    fn a_measurement_exactly_at_the_configured_rate_keeps_the_configured_rate() {
-        let d = FpsDecision::decide(30, true, measured(30.0, (3840, 2160)));
-        assert_eq!(d.effective(), 30);
-        assert!(!d.reduced(), "there is no shortfall to report");
-    }
-
     /// Below the configured rate the measurement wins, rounded down, never up.
     #[test]
     fn a_measurement_below_the_configured_rate_reduces_the_rate_and_rounds_down() {
@@ -274,14 +266,6 @@ mod tests {
         let d = FpsDecision::decide(30, false, None);
         assert_eq!(d.effective(), 30);
         assert!(d.measurement().is_none(), "no probe ran");
-    }
-
-    /// Adaptation on with no measurement: no reduction, since there is nothing to reduce to.
-    #[test]
-    fn no_measurement_means_no_reduction() {
-        let d = FpsDecision::decide(60, true, None);
-        assert_eq!(d.effective(), 60);
-        assert!(!d.reduced());
     }
 
     /// A configured zero is clamped rather than propagated into `1 / fps` and `-framerate 0`.

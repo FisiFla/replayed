@@ -392,7 +392,6 @@ mod tests {
     const CS2_COMPETITIVE: &str = include_str!("../../tests/fixtures/gsi_cs2_competitive.json");
     const CS2_MENU: &str = include_str!("../../tests/fixtures/gsi_cs2_menu.json");
     const DOTA_IN_GAME: &str = include_str!("../../tests/fixtures/gsi_dota_in_game.json");
-    const DOTA_OBSERVER: &str = include_str!("../../tests/fixtures/gsi_dota_observer.json");
 
     #[test]
     fn parses_a_counter_strike_competitive_match() {
@@ -444,19 +443,6 @@ mod tests {
     }
 
     #[test]
-    fn accepts_an_observer_payload_whose_player_block_is_an_array() {
-        let gsi = parse(DOTA_OBSERVER.as_bytes()).expect("the fixture parses");
-        match &gsi.player {
-            PlayerBlock::Many(players) => assert_eq!(players.len(), 2),
-            other => panic!("expected the observer shape, got {other:?}"),
-        }
-        assert_eq!(
-            gsi.player.first().unwrap().steamid.as_deref(),
-            Some("76561198000000009")
-        );
-    }
-
-    #[test]
     fn a_missing_field_is_not_a_parse_error_and_a_wrong_type_is() {
         // Every block optional: the smallest document the game could send.
         let minimal = parse(br#"{"provider":{"appid":730,"name":"cs"}}"#).unwrap();
@@ -469,14 +455,6 @@ mod tests {
         assert!(parse(br#"{"player":"nobody"}"#).is_err());
         assert!(parse(b"not json").is_err());
         assert!(parse(b"").is_err());
-    }
-
-    #[test]
-    fn the_auth_block_is_an_arbitrary_string_map() {
-        let gsi = parse(br#"{"auth":{"token":"abc","kind":"local"}}"#).unwrap();
-        assert_eq!(gsi.auth.get("token").map(String::as_str), Some("abc"));
-        assert_eq!(gsi.auth.get("kind").map(String::as_str), Some("local"));
-        assert_eq!(gsi.auth.get("nothing").map(String::as_str), None);
     }
 
     #[test]

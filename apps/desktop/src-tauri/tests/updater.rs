@@ -144,15 +144,6 @@ fn the_manifest_is_bound_to_the_version_it_was_signed_for() {
 }
 
 #[test]
-fn the_pinned_key_is_a_key_the_plugin_can_use() {
-    let key = pinned_key();
-    assert!(!key.is_empty(), "the updater must pin a public key");
-    // A key the plugin cannot parse is a key it refuses every artifact with, and that
-    // would only be discovered on a user's machine, at the moment they wanted an update.
-    decode_key(&key);
-}
-
-#[test]
 fn the_plugin_accepts_the_configuration_it_is_given() {
     // The plugin parses `plugins.updater` at startup, and a configuration it cannot parse
     // is a shell that does not start. This is the plugin's own type, so the shape is

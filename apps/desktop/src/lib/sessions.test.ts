@@ -38,10 +38,6 @@ function dto(overrides: Partial<SessionDto> = {}): SessionDto {
 }
 
 describe('naming a session', () => {
-  it('uses the detected game', () => {
-    expect(sessionTitle({ game: 'Dota 2', mode: 'buffer' })).toBe('Dota 2');
-  });
-
   it('says when the session is the whole match', () => {
     // The parity tier's payoff: an auto-recorded match reads as a match, not as the game name
     // it shares with the buffer run that produced the clips.

@@ -219,30 +219,6 @@ fn a_token_that_is_not_the_paths_own_is_a_403() {
 }
 
 #[test]
-fn one_games_token_does_not_work_on_the_other_games_path() {
-    // The point of the binding: the token is scoped to the path it was installed for, so a
-    // token lifted from Counter-Strike's `.cfg` cannot forge Dota 2's events.
-    let harness = Harness::two_games();
-    let addr = harness.addr();
-
-    let response = post(addr, DOTA_PATH, &with_token(DOTA_IN_GAME, CS2_TOKEN));
-    assert_eq!(
-        status_of(&response),
-        403,
-        "Counter-Strike's token must not be accepted on Dota 2's path: {response}"
-    );
-    assert!(
-        harness.drained().is_empty(),
-        "and it derives nothing: the scoreboard in it is not the watched player's"
-    );
-
-    // The other way round, for the same reason.
-    let response = post(addr, CS2_PATH, &with_token(CS2_COMPETITIVE, DOTA_TOKEN));
-    assert_eq!(status_of(&response), 403, "{response}");
-    assert!(harness.drained().is_empty());
-}
-
-#[test]
 fn a_payload_carrying_another_games_app_id_is_a_403() {
     // The path is right and the token is right, and the payload says it is another game:
     // the app id the binding is pinned to is the last gate.

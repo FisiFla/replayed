@@ -3,16 +3,15 @@
 # ---------------------------------------------------------------------------
 # RUNNERS
 # ---------------------------------------------------------------------------
-# Five jobs on three runners, and *what each runner is for* matters as much as what
+# Six jobs on three runners, and *what each runner is for* matters as much as what
 # runs on it:
 #
 #   - `macos-latest` is this project's development host. The Windows-only code is
-#     cross-checked from there, the desktop frontend is built there, and the macOS
-#     bundle is produced there.
+#     cross-checked from there and the macOS bundle is produced there.
 #   - `windows-latest` is the only runner that *executes* the Windows code: the whole
 #     workspace test suite runs there natively, and the NSIS installer is built there.
-#   - `ubuntu-latest` runs the dependency and secret audits, which need neither a
-#     desktop nor a GPU.
+#   - `ubuntu-latest` runs the frontend's checks and the dependency and secret audits,
+#     which need neither a desktop nor a GPU.
 #
 # No runner here can capture. A hosted runner has no GPU encoder and no interactive
 # desktop, so the checks that need either are skipped by the tests themselves, honestly,
@@ -32,9 +31,8 @@
 #   - `cargo clippy --all-targets` for `x86_64-pc-windows-msvc` type-checks
 #     and lints the Windows-only code and tests without linking. The target's
 #     std is enough for the cross-checkable crates;
-#   - the desktop frontend: clean install, typecheck (`svelte-check`), unit tests
-#     (`vitest`) and a production build; and then the desktop shell's own Rust tests;
-#   - the Chromium UI checks and the software-encoder verification harness.
+#   - the desktop frontend's production build, and then the desktop shell's own Rust tests;
+#   - the software-encoder verification harness.
 #
 # WHAT IT DOES NOT COVER
 #
@@ -68,6 +66,8 @@
 # ---------------------------------------------------------------------------
 # THE OTHER JOBS
 # ---------------------------------------------------------------------------
+#   - `frontend` (ubuntu-latest): clean install, typecheck (`svelte-check`), unit tests
+#     (`vitest`) and the Chromium UI checks (`npm run shots`).
 #   - `windows` (windows-latest): the same workspace test suite, run natively on the
 #     target the Windows code is written for; the desktop shell's tests; and the clippy
 #     run that lints every `#[cfg(windows)]` block — the store, the recorder, the CLI
@@ -141,7 +141,7 @@ env:
 
 jobs:
   test:
-    name: Tests, Windows cross-check and frontend
+    name: Tests and Windows cross-check
     runs-on: macos-latest
     timeout-minutes: 75
     steps:
@@ -167,9 +167,14 @@ jobs:
         with:
           # Two workspaces: the repo's own (target/) and the desktop shell's, which
           # is a separate workspace rooted at apps/desktop/src-tauri.
+          #
+          # Only `main` saves (`save-if`, on every job here). A pull request restores main's
+          # cache either way, but its own copy cost up to 3.5 minutes per Windows job to upload
+          # and, at about 5 GB per pull request against GitHub's 10 GB limit, evicted main's.
           workspaces: |
             . -> target
             apps/desktop/src-tauri -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Set up Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -215,6 +220,13 @@ jobs:
         # (0xc0000005). With it, the test drives the sources its own documentation says
         # it drives, and the real path stays available to a person on real hardware
         # through `REPLAYED_REAL_SOURCES=1`.
+        # Twelve threads, not Cargo's one per core. The recorder and encoder suites record in real
+        # time, so a test mostly waits, and on a hosted runner's three or four cores the suite
+        # queued behind sleeping tests. Tests that need the machine to themselves take a lock of
+        # their own (`wall_clock_slot` in `crates/encoder/tests/timeline.rs`). Set here and not for
+        # the whole workflow: the cache action hashes every `RUST*` variable into its key.
+        env:
+          RUST_TEST_THREADS: 12
         run: cargo test --locked --workspace --features replayed-encoder/test-encoders,replayed-cli/test-encoders
 
       - name: Windows cross-check and Clippy (cross-checkable crates only)
@@ -230,36 +242,22 @@ jobs:
           --target x86_64-pc-windows-msvc
           -- -D warnings
 
-      - name: Frontend — install, typecheck, unit tests, production build
-        # `npm ci` installs from the committed lockfile into a clean tree. `npm run
-        # build` produces apps/desktop/dist, which the desktop shell's
+      - name: Frontend build
+        # `npm run build` produces apps/desktop/dist, which the desktop shell's
         # `tauri::generate_context!` reads at compile time (a release build panics if
-        # it is missing), so it must exist before the desktop Rust tests below.
+        # it is missing), so it must exist before the desktop Rust tests below. The
+        # frontend's own checks are the `frontend` job's.
         working-directory: apps/desktop
         run: |
           npm ci
-          npm run check
-          npm test
           npm run build
-
-      - name: Check desktop flows in Chromium
-        # The isolated shots build exercises short windows and catches unhandled
-        # IPC failures that component tests can miss.
-        working-directory: apps/desktop
-        run: npm run shots
-
-      - name: Upload the screenshot harness's pictures
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: desktop-screenshots
-          path: target/desktop-shots/*.png
-          if-no-files-found: ignore
 
       - name: Desktop shell Rust tests
         # The desktop crate is its own workspace, so run its tests from its manifest
         # directory — after the frontend build above has produced apps/desktop/dist.
         working-directory: apps/desktop/src-tauri
+        env:
+          RUST_TEST_THREADS: 12
         run: cargo test --locked
 
       - name: Clippy (fatal)
@@ -316,6 +314,45 @@ jobs:
           # The harness may have failed before writing anything; that is a result too.
           if-no-files-found: warn
 
+  # The desktop frontend's own checks. Nothing in them depends on the host, so they run on Linux,
+  # beside the macOS job instead of in the middle of it.
+  frontend:
+    name: Frontend checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Install, typecheck, unit tests
+        # `npm ci` installs from the committed lockfile into a clean tree.
+        working-directory: apps/desktop
+        run: |
+          npm ci
+          npm run check
+          npm test
+      - name: Install ffmpeg
+        # `shots` makes the clips it plays with ffmpeg, and without one it downgrades the
+        # player checks to advice instead of failing.
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends ffmpeg
+      - name: Check desktop flows in Chromium
+        # The isolated shots build exercises short windows and catches unhandled
+        # IPC failures that component tests can miss.
+        working-directory: apps/desktop
+        run: npm run shots
+      - name: Upload the screenshot harness's pictures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-screenshots
+          path: target/desktop-shots/*.png
+          if-no-files-found: ignore
+
   # Executes the Windows code that needs no GPU: bundled SQLite on MSVC, the store,
   # recorder, CLI and the desktop shell's command layer. Hosted runners have no
   # hardware encoder, so tests that need one must skip; if this job is red on a
@@ -337,6 +374,7 @@ jobs:
           workspaces: |
             . -> target
             apps/desktop/src-tauri -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -360,6 +398,8 @@ jobs:
           # was doing would be lost with everything else. The file is uploaded below
           # whatever happens.
           REPLAYED_TEST_LOG: ${{ github.workspace }}\target\self_test_clip.log
+        env:
+          RUST_TEST_THREADS: 12
         run: cargo test --locked --workspace --features replayed-encoder/test-encoders,replayed-cli/test-encoders
       - name: Upload the self-test's log
         if: always()
@@ -375,6 +415,8 @@ jobs:
           npm run build
       - name: Desktop shell Rust tests
         working-directory: apps/desktop/src-tauri
+        env:
+          RUST_TEST_THREADS: 12
         run: cargo test --locked
       - name: Clippy (workspace)
         # The host target here *is* `x86_64-pc-windows-msvc`, so this lints the
@@ -498,6 +540,7 @@ jobs:
           workspaces: |
             . -> target
             apps/desktop/src-tauri -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Set up Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -591,6 +634,7 @@ jobs:
           workspaces: |
             . -> target
             apps/desktop/src-tauri -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Set up Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -611,8 +655,10 @@ jobs:
         # `shell: bash`, because PowerShell strips the `--` that separates the CLI's flags from
         # cargo's (docs/packaging.md §3); everything after the second `--` is passed to
         # `cargo build`, which is how `--locked` reaches it. The `nsis` target comes from
-        # tauri.windows.conf.json. This is the same command, character for character, the
-        # release workflow runs.
+        # tauri.windows.conf.json. This is the release workflow's command plus one `--config`:
+        # tauri.ci-installer.conf.json swaps the installer's LZMA for zlib. LZMA took four
+        # minutes to squeeze an installer that the next step unpacks and nobody downloads.
+        # The files packed are the same; only the release's own compressor is not run here.
         #
         # `--no-sign`: `bundle.createUpdaterArtifacts` is on, so this build also produces
         # the updater's artifact and wants to sign it with the release key — a secret this
@@ -621,7 +667,7 @@ jobs:
         # exactly right here; the release workflow signs the real one.
         shell: bash
         working-directory: apps/desktop
-        run: npm run tauri -- build --target x86_64-pc-windows-msvc --no-sign -- --locked
+        run: npm run tauri -- build --target x86_64-pc-windows-msvc --no-sign --config src-tauri/tauri.ci-installer.conf.json -- --locked
 
       - name: Verify the installed media tools, exports and binary imports
         shell: pwsh

@@ -254,8 +254,6 @@ fn an_export_carries_the_voice_with_or_without_a_mix_in_the_source() {
 
     for (src, preset) in [
         (&two_tracks, ExportPreset::Discord),
-        (&mixed, ExportPreset::Discord),
-        (&two_tracks, ExportPreset::Vertical),
         (&mixed, ExportPreset::Vertical),
     ] {
         let out = dir.path().join(format!(

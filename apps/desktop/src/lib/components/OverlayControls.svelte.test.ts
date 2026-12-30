@@ -58,26 +58,25 @@ describe('recording overlay controls', () => {
     );
   });
 
-  for (const mode of ['dashboard_portrait', 'dashboard_landscape']) {
-    it('can place ' + mode + ' on a second display while idle and hide it again', async () => {
-      const { source, field, choose, toggle, action, click } = await render();
-      await choose('Show', mode);
-      await choose('Display', '1');
-      await choose('Corner', 'bottom_left');
-      expect(document.querySelector('section')!.textContent).toContain('Clicks pass through');
-      expect(action().disabled).toBe(false);
-      await click(action());
-      expect(source.setOverlay).toHaveBeenCalledExactlyOnceWith({ mode, display: 1, corner: 'bottom_left' });
-      expect(document.activeElement).toBe(toggle);
-      await vi.advanceTimersByTimeAsync(2000);
-      expect(source.overlayOptions).toHaveBeenCalledOnce();
-      await click(toggle);
-      expect(field('Show').value).toBe(mode);
-      expect(field('Show').disabled).toBe(true);
-      await click(action());
-      expect(source.setOverlay).toHaveBeenLastCalledWith(null);
-    });
-  }
+  it('can place the dashboard on a second display while idle and hide it again', async () => {
+    const mode = 'dashboard_portrait';
+    const { source, field, choose, toggle, action, click } = await render();
+    await choose('Show', mode);
+    await choose('Display', '1');
+    await choose('Corner', 'bottom_left');
+    expect(document.querySelector('section')!.textContent).toContain('Clicks pass through');
+    expect(action().disabled).toBe(false);
+    await click(action());
+    expect(source.setOverlay).toHaveBeenCalledExactlyOnceWith({ mode, display: 1, corner: 'bottom_left' });
+    expect(document.activeElement).toBe(toggle);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(source.overlayOptions).toHaveBeenCalledOnce();
+    await click(toggle);
+    expect(field('Show').value).toBe(mode);
+    expect(field('Show').disabled).toBe(true);
+    await click(action());
+    expect(source.setOverlay).toHaveBeenLastCalledWith(null);
+  });
 
   it('only enables webcam placement during a recording and sends size without device details', async () => {
     const { state, source, field, choose, toggle, action, click } = await render();

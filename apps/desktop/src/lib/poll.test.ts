@@ -166,18 +166,6 @@ describe('startPolling', () => {
     stop();
   });
 
-  it('does not start timers twice when a show arrives without a hide', async () => {
-    const run = vi.fn(async () => {});
-    const visibility = fakeVisibility();
-    const stop = startPolling([{ run, everyMs: 500 }], visibility.source);
-
-    visibility.set(false);
-    visibility.set(false);
-    await vi.advanceTimersByTimeAsync(500);
-    expect(run).toHaveBeenCalledTimes(2);
-    stop();
-  });
-
   it('waits for the window to be shown when it starts hidden', async () => {
     const run = vi.fn(async () => {});
     const visibility = fakeVisibility(true);

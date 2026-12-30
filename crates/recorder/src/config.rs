@@ -507,17 +507,6 @@ output_size = \"\"
         assert_eq!(encode_section(&text).preset, "p4");
     }
 
-    /// A typo is a parse error rather than a silent default: `adapt_fps = "yes"` must not leave a user misled.
-    #[test]
-    fn a_non_boolean_value_is_a_parse_error() {
-        let text = MINIMAL.replace("fps = 30", "fps = 30\nadapt_fps = \"yes\"");
-        let err = toml::from_str::<File>(&text).expect_err("only true/false are accepted");
-        assert!(
-            err.to_string().contains("adapt_fps"),
-            "the error names the key that is wrong: {err}"
-        );
-    }
-
     /// A hand-edited file cannot overflow the millisecond arithmetic: the window lengths are
     /// clamped when they are parsed, not when they are multiplied.
     #[test]

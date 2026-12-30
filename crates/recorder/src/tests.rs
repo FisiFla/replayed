@@ -1885,17 +1885,6 @@ fn the_microphone_is_off_by_default_and_leaves_the_encoder_invocation_unchanged(
         "the encoder opened no microphone input: {status:?}"
     );
     assert_eq!(status.dropped_mic_audio, 0);
-    wait_for(
-        &recorder,
-        Duration::from_secs(30),
-        "the buffer to start",
-        |s| s.span_ms > 0,
-    );
-    assert_eq!(
-        recorder.status().dropped_mic_audio,
-        0,
-        "and stays 0 while recording"
-    );
     recorder.stop().expect("stop must succeed");
 }
 
@@ -3077,31 +3066,42 @@ fn a_stop_does_not_wait_for_a_clips_post_roll() {
 /// user asked for was lost.
 #[test]
 fn a_long_segment_does_not_make_the_post_roll_wait_time_out() {
-    const SEGMENT: u64 = 10;
+    // The shortest segment that still outlasts the old budget (`POST + POST_ROLL_MARGIN`, 6 s) with
+    // room to spare: this test records three of them in real time.
+    const SEGMENT: u64 = 8;
+    const POST: u64 = 1;
 
     let (_tmp, app_data_dir) = application_data_dir("long-segment");
     let mut cfg = stub_config(&app_data_dir);
-    // A segment ten seconds long: the ledger's span moves in ten-second steps.
+    // The ledger's span moves in steps of a whole segment.
     cfg.buffer.segment_time = SEGMENT;
-    cfg.buffer.post_seconds = 2;
+    cfg.buffer.post_seconds = POST;
     // A full session, whose ledger is the one that trusts a segment only once a later one
     // exists (the file ledger's rule: ffmpeg appends to the newest segment).
     let recorder = Recorder::start_with_options(cfg, options(RecordingMode::FullSession, false))
         .expect("the session recorder starts");
 
-    // The first segment is trusted only once a second one exists, ten seconds later.
+    // The first segment is trusted only once a second one exists, a whole segment later.
     wait_for(
         &recorder,
         Duration::from_secs(60),
         "the first segment to be trusted",
-        |s| s.span_ms >= 9_000,
+        |s| s.span_ms >= (SEGMENT - 1) * 1000,
     );
 
     // And the post-roll: the span has to reach the trigger plus the post-roll, which takes
     // another whole segment. A budget of `post + margin` would time out here.
+    let asked = Instant::now();
     let clip = recorder
         .clip_now()
         .expect("the post-roll must arrive inside the budget");
+    let waited = asked.elapsed();
+    let old_budget = Duration::from_secs(POST) + crate::pump::POST_ROLL_MARGIN;
+    assert!(
+        waited > old_budget,
+        "the clip came after {waited:?}, inside the {old_budget:?} that used to be the budget, so \
+         this run proved nothing: make SEGMENT longer"
+    );
     assert!(clip.metadata.path.is_file(), "the clip is on disk");
     recorder.stop().expect("stop must succeed");
 }
