@@ -220,13 +220,6 @@ jobs:
         # (0xc0000005). With it, the test drives the sources its own documentation says
         # it drives, and the real path stays available to a person on real hardware
         # through `REPLAYED_REAL_SOURCES=1`.
-        # Twelve threads, not Cargo's one per core. The recorder and encoder suites record in real
-        # time, so a test mostly waits, and on a hosted runner's three or four cores the suite
-        # queued behind sleeping tests. Tests that need the machine to themselves take a lock of
-        # their own (`wall_clock_slot` in `crates/encoder/tests/timeline.rs`). Set here and not for
-        # the whole workflow: the cache action hashes every `RUST*` variable into its key.
-        env:
-          RUST_TEST_THREADS: 12
         run: cargo test --locked --workspace --features replayed-encoder/test-encoders,replayed-cli/test-encoders
 
       - name: Windows cross-check and Clippy (cross-checkable crates only)
@@ -256,8 +249,6 @@ jobs:
         # The desktop crate is its own workspace, so run its tests from its manifest
         # directory — after the frontend build above has produced apps/desktop/dist.
         working-directory: apps/desktop/src-tauri
-        env:
-          RUST_TEST_THREADS: 12
         run: cargo test --locked
 
       - name: Clippy (fatal)
@@ -398,7 +389,6 @@ jobs:
           # was doing would be lost with everything else. The file is uploaded below
           # whatever happens.
           REPLAYED_TEST_LOG: ${{ github.workspace }}\target\self_test_clip.log
-          RUST_TEST_THREADS: 12
         run: cargo test --locked --workspace --features replayed-encoder/test-encoders,replayed-cli/test-encoders
       - name: Upload the self-test's log
         if: always()
@@ -414,8 +404,6 @@ jobs:
           npm run build
       - name: Desktop shell Rust tests
         working-directory: apps/desktop/src-tauri
-        env:
-          RUST_TEST_THREADS: 12
         run: cargo test --locked
       - name: Clippy (workspace)
         # The host target here *is* `x86_64-pc-windows-msvc`, so this lints the

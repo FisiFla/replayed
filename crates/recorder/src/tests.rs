@@ -2833,11 +2833,21 @@ fn an_event_that_arrives_during_a_clip_is_marked_when_it_arrived() {
     let stop = AtomicBool::new(false);
     let kill = || GameEvent::bare(replayed_events::Source::Lol, EventKind::Kill);
 
+    // A failed wait below unwinds into the scope, which joins the driver: without this the driver is
+    // never told to stop and the failure is a hang.
+    struct StopOnDrop<'a>(&'a AtomicBool);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     let arrived_second = std::thread::scope(|scope| {
         let driver = scope.spawn(|| {
             let on_clip: crate::event_driver::ClipHook = Box::new(|_| {});
             drive(&recorder, sources, &stop, &policy, &on_clip)
         });
+        let _stop = StopOnDrop(&stop);
         tx.send(kill()).expect("the first kill");
         // The second trigger arrives while the first clip is awaiting footage.
         std::thread::sleep(Duration::from_millis(1_000));
