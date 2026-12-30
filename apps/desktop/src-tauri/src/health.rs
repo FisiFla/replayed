@@ -148,12 +148,11 @@ fn steam_roots_from(registered: Option<PathBuf>) -> Vec<PathBuf> {
 /// the default locations still apply, so this can only add a root, never remove one.
 #[cfg(windows)]
 fn registered_steam_path() -> Option<PathBuf> {
-    let output = replayed_media::sidecar_command(crate::background::windows_system_exe(
-        r"System32\reg.exe",
-    ))
-    .args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"])
-    .output()
-    .ok()?;
+    let output =
+        replayed_media::sidecar_command(crate::background::windows_system_exe(r"System32\reg.exe"))
+            .args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"])
+            .output()
+            .ok()?;
     if !output.status.success() {
         return None;
     }
