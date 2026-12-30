@@ -427,7 +427,7 @@ WARN replayed_recorder: encode.fps = 120 is not achievable at 1280x720 on this m
 > tree right now**, and the gate below was reproduced by hand instead: the exact steps, run
 > locally in order, from the tree of that day (§11).
 
-CI (`.github/workflows/ci.yml`) runs six jobs on three runners: **`macos-latest`** (the
+CI (`.github/workflows/ci.yml`) runs eight jobs on three runners: **`macos-latest`** (the
 tests, the Windows cross-check and the macOS bundle), **`windows-latest`** (the whole Rust
 workspace test suite, the desktop shell's own tests and the NSIS installer) and
 **`ubuntu-latest`** (the frontend's typecheck, unit tests and Chromium checks; cargo-deny, the
