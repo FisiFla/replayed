@@ -3799,9 +3799,13 @@ sleep 30;
                 burst.len()
             ),
             Err(e) => {
-                assert_eq!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock,
+                // Unix calls a write that ran out of time `WouldBlock`, Windows `TimedOut`. How long it
+                // waited is what tells either from a non-blocking socket.
+                assert!(
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ),
                     "a full socket buffer is not a write failure: {e}"
                 );
                 assert!(
