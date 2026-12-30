@@ -3,35 +3,35 @@
 # ---------------------------------------------------------------------------
 # RUNNERS
 # ---------------------------------------------------------------------------
-# Six jobs on three runners, and *what each runner is for* matters as much as what
+# Eight jobs on three runners, and *what each runner is for* matters as much as what
 # runs on it:
 #
-#   - `macos-latest` is this project's development host. The Windows-only code is
-#     cross-checked from there and the macOS bundle is produced there.
+#   - `macos-latest` is this project's development host. It runs on `main` and by hand, not on
+#     pull requests: GitHub cancels a job that waits 15 minutes for a macOS runner, which
+#     failed pull requests whose code was fine. The macOS bundle is produced there.
 #   - `windows-latest` is the only runner that *executes* the Windows code: the whole
 #     workspace test suite runs there natively, and the NSIS installer is built there.
-#   - `ubuntu-latest` runs the frontend's checks and the dependency and secret audits,
-#     which need neither a desktop nor a GPU.
+#   - `ubuntu-latest` runs the same two Rust suites as `macos-latest`, on every pull request
+#     too, and the frontend's checks and the dependency and secret audits.
 #
 # No runner here can capture. A hosted runner has no GPU encoder and no interactive
 # desktop, so the checks that need either are skipped by the tests themselves, honestly,
 # rather than faked.
 #
 # ---------------------------------------------------------------------------
-# THE `test` JOB (macos-latest)
+# THE `test` JOB (ubuntu-latest; macos-latest as well outside pull requests)
 # ---------------------------------------------------------------------------
 # WHAT IT COVERS
 #
 #   - the whole Rust workspace test suite, with the software-encoder feature the suite
 #     needs;
 #   - `cargo fmt --check`, so the tree keeps the shape `cargo fmt` gives it;
-#   - `cargo clippy` over the workspace and over the desktop shell, with warnings fatal, once
+#   - `cargo clippy` over the workspace, with warnings fatal, once
 #     with the test-only encoder features (as the tests build) and once in the production
 #     configuration (as the release builds: `--lib --bins`, no features);
 #   - `cargo clippy --all-targets` for `x86_64-pc-windows-msvc` type-checks
 #     and lints the Windows-only code and tests without linking. The target's
 #     std is enough for the cross-checkable crates;
-#   - the desktop frontend's production build, and then the desktop shell's own Rust tests;
 #   - the software-encoder verification harness.
 #
 # WHAT IT DOES NOT COVER
@@ -47,14 +47,14 @@
 #     `docs/verification-status.md` §10, together with the three test defects it
 #     found and the one thing still broken there. That session was a human running the
 #     suite and a capture by hand. This workflow still executes none of it, and that
-#     is the point: green here is a statement about macOS, about the Windows code's
+#     is the point: green here is a statement about Linux or macOS, about the Windows code's
 #     *type* correctness and its lint-cleanliness, and nothing more.)
 #   - No GUI window. No window is opened, the screen is never captured and no input
 #     is synthesised — the desktop command layer is driven with the Tauri runtime
 #     mocked, exactly as the crate is designed to be testable without a window.
 #   - `replayed-store`, `replayed-recorder`, `replayed-cli` and the desktop shell
 #     are excluded from the Windows cross-check *from this host*: they depend on
-#     rusqlite's bundled SQLite, whose C source cannot be built for MSVC from macOS.
+#     rusqlite's bundled SQLite, whose C source cannot be built for MSVC from here.
 #     They are not unverifiable on Windows, only unverifiable from here — the `windows`
 #     job below builds, tests and lints them there, and §10 of
 #     `docs/verification-status.md` records the whole workspace, bundled SQLite
@@ -66,18 +66,23 @@
 # ---------------------------------------------------------------------------
 # THE OTHER JOBS
 # ---------------------------------------------------------------------------
+#   - `desktop` (on the same runners as `test`): the frontend's production build, then the desktop shell's own Rust
+#     tests and clippy, in both configurations. The shell is a separate Cargo workspace and shares
+#     no build with `test`, so the two run side by side.
 #   - `frontend` (ubuntu-latest): clean install, typecheck (`svelte-check`), unit tests
 #     (`vitest`) and the Chromium UI checks (`npm run shots`).
 #   - `windows` (windows-latest): the same workspace test suite, run natively on the
-#     target the Windows code is written for; the desktop shell's tests; and the clippy
-#     run that lints every `#[cfg(windows)]` block — the store, the recorder, the CLI
-#     and the desktop shell included, which cannot be cross-checked from macOS. This is
-#     the only job that executes the Windows code.
+#     target the Windows code is written for; the export and montage tests again with the
+#     pinned ffmpeg pair; and the clippy run that lints every `#[cfg(windows)]` block — the
+#     store, the recorder and the CLI included, which `test` cannot cross-check.
+#   - `desktop-windows` (windows-latest): the desktop shell's tests and clippy on Windows, and
+#     its media tests again with the pinned ffmpeg pair. These two jobs are the only ones that
+#     execute the Windows code.
 #   - `supply-chain` (ubuntu-latest): `cargo deny` over both workspaces, the anti-cheat
 #     API guard and the tests of the guards and release scripts, the npm audit (blocking at
 #     `moderate`, see the step) and the secret scan. Each step runs even when an earlier one
 #     failed, so one red check does not hide another.
-#   - `package` (macos-latest): a real bundle — the ffmpeg sidecar fetched and
+#   - `package` (macos-latest, not on pull requests): a real bundle — the ffmpeg sidecar fetched and
 #     checksum-verified, the frontend built, Tauri bundling — and then the assertion
 #     that what came out carries the *pinned* sidecar, not merely a file with the right
 #     name.
@@ -141,8 +146,15 @@ env:
 
 jobs:
   test:
-    name: Tests and Windows cross-check
-    runs-on: macos-latest
+    name: Tests and Windows cross-check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux on a pull request; macOS as well on `main` and by hand, so the release's gate still
+        # has it. GitHub cancels a job that waits 15 minutes for a macOS runner and fails the run,
+        # and that is no verdict on the change.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest"]') }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     steps:
       - name: Check out
@@ -165,23 +177,13 @@ jobs:
       - name: Cache the Rust builds
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # Two workspaces: the repo's own (target/) and the desktop shell's, which
-          # is a separate workspace rooted at apps/desktop/src-tauri.
+          # The repository's own workspace. The desktop shell's is the `desktop` job's.
           #
           # Only `main` saves (`save-if`, on every job here). A pull request restores main's
           # cache either way, but its own copy cost up to 3.5 minutes per Windows job to upload
           # and, at about 5 GB per pull request against GitHub's 10 GB limit, evicted main's.
-          workspaces: |
-            . -> target
-            apps/desktop/src-tauri -> target
+          workspaces: . -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Set up Node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: apps/desktop/package-lock.json
 
       - name: Formatting
         # The tree is rustfmt-clean (`style: cargo fmt`, 53b0f27) and this keeps it that
@@ -196,7 +198,8 @@ jobs:
           cargo fmt --all -- --check
           cd apps/desktop/src-tauri && cargo fmt --check
 
-      - name: Install ffmpeg
+      - name: Install ffmpeg (macOS)
+        if: runner.os == 'macOS'
         # The workspace and desktop tests splice, probe and software-encode with a real
         # ffmpeg (`FfmpegBinaries::discover(None)` — the very thing their failure messages
         # tell a developer to do with `brew install ffmpeg`). The runner image ships none,
@@ -206,6 +209,15 @@ jobs:
         env:
           HOMEBREW_NO_AUTO_UPDATE: 1
         run: brew install ffmpeg
+
+      - name: Install ffmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          # The version the macOS job tests with. Only the two programs go on PATH, so nothing
+          # else Homebrew installs can shadow the system's.
+          brew=/home/linuxbrew/.linuxbrew/bin
+          "$brew/brew" install ffmpeg
+          sudo ln -s "$brew/ffmpeg" "$brew/ffprobe" /usr/local/bin/
 
       - name: Rust workspace tests
         # The suite the project treats as its gate. `replayed-encoder/test-encoders`
@@ -235,22 +247,6 @@ jobs:
           --target x86_64-pc-windows-msvc
           -- -D warnings
 
-      - name: Frontend build
-        # `npm run build` produces apps/desktop/dist, which the desktop shell's
-        # `tauri::generate_context!` reads at compile time (a release build panics if
-        # it is missing), so it must exist before the desktop Rust tests below. The
-        # frontend's own checks are the `frontend` job's.
-        working-directory: apps/desktop
-        run: |
-          npm ci
-          npm run build
-
-      - name: Desktop shell Rust tests
-        # The desktop crate is its own workspace, so run its tests from its manifest
-        # directory — after the frontend build above has produced apps/desktop/dist.
-        working-directory: apps/desktop/src-tauri
-        run: cargo test --locked
-
       - name: Clippy (fatal)
         # Warnings are fatal, and no lint is switched off on the command line.
         #
@@ -272,7 +268,6 @@ jobs:
         # reach the library it links.
         run: |
           cargo clippy --locked --workspace --all-targets --features replayed-encoder/test-encoders,replayed-cli/test-encoders -- -D warnings
-          cd apps/desktop/src-tauri && cargo clippy --locked --all-targets -- -D warnings
 
       - name: Clippy (production configuration)
         # Every other cargo step here turns on `replayed-encoder/test-encoders` and
@@ -285,7 +280,6 @@ jobs:
         # dev-dependency's feature from being unified back in.
         run: |
           cargo clippy --locked --workspace --lib --bins -- -D warnings
-          cd apps/desktop/src-tauri && cargo clippy --locked -- -D warnings
 
       - name: Verify the synthetic recording and clip
         # Without --strict only failed checks affect the exit code.
@@ -300,10 +294,85 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: verify-report
+          name: verify-report-${{ matrix.os }}
           path: ${{ runner.temp }}/verify/report.md
           # The harness may have failed before writing anything; that is a result too.
           if-no-files-found: warn
+
+  # The desktop shell is a workspace of its own and shares no build with the `test` job, so the two
+  # run beside each other.
+  desktop:
+    name: Desktop shell tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # As in the `test` job.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up the Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable (branch head)
+        with:
+          toolchain: 1.99.1
+          components: clippy
+
+      - name: Cache the Rust builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Install ffmpeg (macOS)
+        if: runner.os == 'macOS'
+        # As in the `test` job: the desktop tests splice and probe with a real ffmpeg.
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        run: brew install ffmpeg
+
+      - name: Install ffmpeg and the WebKit headers (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          # The version the macOS job tests with. Only the two programs go on PATH, so nothing
+          # else Homebrew installs can shadow the system's.
+          brew=/home/linuxbrew/.linuxbrew/bin
+          "$brew/brew" install ffmpeg
+          sudo ln -s "$brew/ffmpeg" "$brew/ffprobe" /usr/local/bin/
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev
+
+      - name: Frontend build
+        # `npm run build` produces apps/desktop/dist, which the desktop shell's
+        # `tauri::generate_context!` reads at compile time (a release build panics if
+        # it is missing), so it must exist before the desktop Rust tests below. The
+        # frontend's own checks are the `frontend` job's.
+        working-directory: apps/desktop
+        run: |
+          npm ci
+          npm run build
+
+      - name: Desktop shell Rust tests
+        # The desktop crate is its own workspace, so run its tests from its manifest
+        # directory — after the frontend build above has produced apps/desktop/dist.
+        working-directory: apps/desktop/src-tauri
+        run: cargo test --locked
+
+      - name: Clippy
+        # Both configurations, for the reasons given at the workspace's two clippy steps.
+        working-directory: apps/desktop/src-tauri
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked -- -D warnings
 
   # The desktop frontend's own checks. Nothing in them depends on the host, so they run on Linux,
   # beside the macOS job instead of in the middle of it.
@@ -362,15 +431,8 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: |
-            . -> target
-            apps/desktop/src-tauri -> target
+          workspaces: . -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: apps/desktop/package-lock.json
       - name: Install ffmpeg
         # The `ffmpeg.exe` Chocolatey puts on PATH is a shim that runs the real ffmpeg as a child
         # of its own. The encoder admits only the process it spawned to its audio inputs, so the
@@ -397,14 +459,17 @@ jobs:
           name: self-test-log
           path: target/self_test_clip.log
           if-no-files-found: ignore
-      - name: Frontend build
-        working-directory: apps/desktop
-        run: |
-          npm ci
-          npm run build
-      - name: Desktop shell Rust tests
-        working-directory: apps/desktop/src-tauri
-        run: cargo test --locked
+      - name: Fetch the ffmpeg pair the installer ships
+        # After the suite above, which finds its ffmpeg on PATH: `binaries/` is looked in first.
+        # Pinned and checksum-verified. `package-windows` proves that the pair inside the installer
+        # is this one byte for byte, so the media checks run here, on a test build that exists
+        # already, and not there, where they compiled the tests a second time. The release workflow
+        # still runs them on the installer's own copies.
+        run: cargo --locked xtask sidecars fetch --target x86_64-pc-windows-msvc
+      - name: Export and montage checks with the shipped media tools
+        env:
+          REPLAYED_TEST_SIDECARS: ${{ github.workspace }}\binaries
+        run: cargo test --locked --workspace --features replayed-encoder/test-encoders,replayed-cli/test-encoders --test export_audio --test montage
       - name: Clippy (workspace)
         # The host target here *is* `x86_64-pc-windows-msvc`, so this lints the
         # `#[cfg(windows)]` code of every crate — the store, the recorder and the CLI
@@ -413,6 +478,61 @@ jobs:
         # are fatal and no lint is switched off on the command line. The feature flag
         # is the one the test suite above uses, for the reason given there.
         run: cargo clippy --locked --workspace --all-targets --features replayed-encoder/test-encoders,replayed-cli/test-encoders -- -D warnings
+
+  # The desktop shell's half of the Windows suite: its own workspace, its own build, its own runner.
+  desktop-windows:
+    name: Desktop shell tests (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable (branch head)
+        with:
+          toolchain: 1.99.1
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Install ffmpeg
+        # The `ffmpeg.exe` Chocolatey puts on PATH is a shim that runs the real ffmpeg as a child
+        # of its own. The encoder admits only the process it spawned to its audio inputs, so the
+        # real ffmpeg's connection was refused (as any stranger's would be), and every recording
+        # with audio failed at the connect deadline. The real binaries go first on PATH instead.
+        run: |
+          choco install ffmpeg -y --no-progress
+          $bin = Join-Path $env:ChocolateyInstall 'lib\ffmpeg\tools\ffmpeg\bin'
+          if (-not (Test-Path (Join-Path $bin 'ffmpeg.exe'))) { throw "no real ffmpeg.exe in $bin" }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Frontend build
+        working-directory: apps/desktop
+        run: |
+          npm ci
+          npm run build
+      - name: Desktop shell Rust tests
+        working-directory: apps/desktop/src-tauri
+        run: cargo test --locked
+      - name: Fetch the ffmpeg pair the installer ships
+        # After the suite above, which finds its ffmpeg on PATH: `binaries/` is looked in first.
+        # Pinned and checksum-verified. `package-windows` proves that the pair inside the installer
+        # is this one byte for byte, so the media checks run here, on a test build that exists
+        # already, and not there, where they compiled the tests a second time. The release workflow
+        # still runs them on the installer's own copies.
+        run: cargo --locked xtask sidecars fetch --target x86_64-pc-windows-msvc
+      - name: Desktop media checks with the shipped media tools
+        env:
+          REPLAYED_TEST_SIDECARS: ${{ github.workspace }}\binaries
+        working-directory: apps/desktop/src-tauri
+        run: >-
+          cargo test --locked --lib --
+          commands::import::tests commands::clips:: commands::sessions:: commands::staging:: commands::reconnect::
       - name: Clippy (desktop shell)
         working-directory: apps/desktop/src-tauri
         run: cargo clippy --locked --all-targets -- -D warnings
@@ -508,6 +628,9 @@ jobs:
   # Windows runner, which docs/packaging.md §5.7 lists as a separate decision.
   package:
     name: Bundle (sidecars, frontend, Tauri)
+    # Not on pull requests, for the reason the `test` job's matrix gives. Nothing ships from here;
+    # `package-windows` checks the bundle that does, on every pull request.
+    if: github.event_name != 'pull_request'
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
@@ -656,7 +779,8 @@ jobs:
         working-directory: apps/desktop
         run: npm run tauri -- build --target x86_64-pc-windows-msvc --no-sign --config src-tauri/tauri.ci-installer.conf.json -- --locked
 
-      - name: Verify the installed media tools, exports and binary imports
+      - name: Verify the installed media tools and binary imports
+        # The export and desktop media checks run in `windows` and `desktop-windows`, with the same pair.
         shell: pwsh
         run: |
           $dir = "apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis"
@@ -671,12 +795,6 @@ jobs:
           if ($exes.Count -ne 1) { throw "expected one replayed.exe in the installer, found $($exes.Count)" }
           & python -I scripts/check-bundled-sidecars.py $exes[0].Directory.FullName
           if ($LASTEXITCODE -ne 0) { throw "the installer media tools do not match the reviewed pair" }
-          $env:REPLAYED_TEST_SIDECARS = Join-Path $exes[0].Directory.FullName 'binaries'
-          & cargo test --locked -p replayed-media --test export_audio --test montage
-          if ($LASTEXITCODE -ne 0) { throw "the installed media tools failed the export checks" }
-          & cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --lib '--' `
-            commands::import::tests commands::clips:: commands::sessions:: commands::staging:: commands::reconnect::
-          if ($LASTEXITCODE -ne 0) { throw "the installed media tools failed the desktop media checks" }
           & bash scripts/check-forbidden-apis.sh --binary $exes[0].FullName
           if ($LASTEXITCODE -ne 0) {
             throw "the executable the installer ships names a forbidden Windows API (docs/anti-cheat.md)"

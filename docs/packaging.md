@@ -470,10 +470,11 @@ not count). The publish job checks the tag against the same commit again before 
 `python -I scripts/check-bundled-sidecars.py <directory-containing-replayed.exe>` from the
 checkout that fetched the archive. The script rechecks the archive hash in `xtask/sidecars.toml`
 and compares both installed executables to its contents. Missing, duplicate, misplaced or
-modified tools fail the job. Both Windows packaging jobs set `REPLAYED_TEST_SIDECARS`
-to the absolute path of the extracted `binaries` directory. They run the media
+modified tools fail the job. The release's packaging job sets `REPLAYED_TEST_SIDECARS`
+to the absolute path of the extracted `binaries` directory and runs the media
 `export_audio` and `montage` suites plus the desktop import, clip, session, staging and
-reconnect tests. These check the shipped tools with generated media, including
+reconnect tests. CI runs the same tests in its `windows` and `desktop-windows` jobs, with
+the pair fetched from the same archive, whose hash is checked on download. These check the shipped tools with generated media, including
 chapter timing, track removal and measured audio levels. Only test code reads the
 variable. An explicit test directory takes precedence over any system installation.
 The macOS packaging job applies the same hash check to the inert

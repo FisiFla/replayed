@@ -403,7 +403,8 @@ manual clips and optional automatic clips. Live-game verification is still outst
   with `cargo xtask sidecars fetch` (see below). They are not committed.
 
 > **Note:** the *capture path* is Windows-only. The repository builds and its test suite
-> runs on macOS, Linux and Windows (CI runs it on `macos-latest` and on `windows-latest`);
+> runs on macOS, Linux and Windows (CI runs it on Linux and Windows for every pull request, and on macOS
+> as well once it is on `main`);
 > off Windows the pipeline uses a synthetic `StubCapture`, so a green test run proves none
 > of the acceptance criteria — see
 > [`docs/verification-status.md`](docs/verification-status.md).
