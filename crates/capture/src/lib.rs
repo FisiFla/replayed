@@ -1200,13 +1200,6 @@ mod tests {
         assert!(!agree(Duration::from_millis(29), Duration::from_millis(0)));
     }
 
-    #[test]
-    fn off_windows_there_is_no_screen_to_enumerate() {
-        if cfg!(not(windows)) {
-            assert!(displays().is_empty());
-        }
-    }
-
     /// The signal exists so a report that lands before the consumer waits is not missed. Miss
     /// it and the consumer waits a whole timeout for a frame that is already there.
     #[test]

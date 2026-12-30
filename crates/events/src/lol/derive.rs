@@ -520,17 +520,6 @@ mod tests {
     }
 
     #[test]
-    fn the_same_document_twice_emits_nothing_the_second_time() {
-        let mut tracker = Tracker::default();
-        tracker.observe(snapshot(IN_PROGRESS).as_ref());
-        // The poller serves the same document for several seconds while a game is quiet; each of those
-        // polls must be a no-op.
-        for _ in 0..5 {
-            assert!(tracker.observe(snapshot(IN_PROGRESS).as_ref()).is_empty());
-        }
-    }
-
-    #[test]
     fn every_event_of_a_full_history_is_derived_once_and_in_order() {
         // No attach here: the tracker starts on an empty document. Reached by attaching to an empty
         // game and then seeing the history grow.

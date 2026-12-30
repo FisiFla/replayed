@@ -277,10 +277,12 @@ describe('sequence editor', () => {
   });
 
   it('keeps only the latest fifty snapshots and limits splits to 64 cuts', async () => {
-    const { button, click, rows, video, picker } = await render([clip(1)]);
-    for (let i = 1; i < 64; i++) await click('Duplicate');
+    // Every edit re-renders the editor, so start near the cap: 52 edits overflow the history by two.
+    const { button, click, rows, video, picker, choose } = await render(
+      Array.from({ length: 12 }, (_, i) => clip(i + 1)));
+    for (let cuts = 12; cuts < 64; cuts++) await click('Duplicate');
     expect(picker('Action history').options).toHaveLength(51);
-    expect(picker('Action history').options[0]?.textContent).toContain('13 · ');
+    expect(picker('Action history').options[0]?.textContent).toContain('2 · ');
     expect(picker('Library clip').disabled).toBe(true);
     expect(button('Add clip').disabled).toBe(true);
     video().currentTime = 3;
@@ -288,7 +290,7 @@ describe('sequence editor', () => {
     await tick();
     expect(button('Set in here').disabled).toBe(false);
     expect(button('Split here').disabled).toBe(true);
-    for (let i = 0; i < 50; i++) await click('Undo');
+    await choose('Action history', 0);
     expect(button('Undo').disabled).toBe(true);
     expect(rows()).toHaveLength(14);
   });

@@ -1306,11 +1306,34 @@ mod tests {
     fn cutting_from_a_session_row_outside_the_library_is_refused_before_ffmpeg_runs() {
         let f = Fixture::new();
         let elsewhere = tempfile::tempdir().unwrap();
-        let stranger = elsewhere.path().join("movie.mp4");
+        // Resolved, because macOS keeps its temp directory behind a link and links are refused too.
+        let stranger = std::fs::canonicalize(elsewhere.path())
+            .unwrap()
+            .join("movie.mp4");
         std::fs::write(&stranger, b"x").unwrap();
         let scratch = f.paths.clips_dir.parent().unwrap().join("sessions");
         std::fs::create_dir_all(&scratch).unwrap();
-        let id = add_session_row(&f, &scratch, Some(&stranger));
+        // The row agrees with the file about its size, so the size check has nothing to refuse and
+        // only the library boundary stands between the row and ffprobe (which would answer `Media`).
+        let id = f
+            .store
+            .start_session(
+                None,
+                replayed_store::SESSION_MODE_SESSION,
+                WALL_START_MS,
+                &scratch.to_string_lossy(),
+                0,
+            )
+            .unwrap();
+        f.store
+            .end_session(
+                id,
+                WALL_START_MS + 1_000,
+                Some(&stranger.to_string_lossy()),
+                1,
+                1_000,
+            )
+            .unwrap();
 
         let err =
             extract_clip(&f.deps(), id, WALL_START_MS, 0, 500).expect_err("not a session artifact");

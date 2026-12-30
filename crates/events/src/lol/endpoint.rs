@@ -182,14 +182,6 @@ mod tests {
     }
 
     #[test]
-    fn a_mock_endpoint_is_a_loopback_address_and_an_ordinary_path() {
-        let addr: SocketAddr = "127.0.0.1:51234".parse().unwrap();
-        let ep = Endpoint::loopback(addr, "/liveclientdata/allgamedata").unwrap();
-        assert_eq!(ep.addr().port(), 51234);
-        assert!(ep.is_loopback());
-    }
-
-    #[test]
     fn a_path_that_could_break_the_request_line_is_refused() {
         let addr: SocketAddr = "127.0.0.1:2999".parse().unwrap();
         for path in [

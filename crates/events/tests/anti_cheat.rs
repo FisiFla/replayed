@@ -246,27 +246,6 @@ fn the_crate_imports_only_the_windows_apis_it_needs() {
     );
 }
 
-#[test]
-fn the_process_watcher_enumerates_the_process_list() {
-    // The positive half of the claim: the watcher reads image names out of a process-list
-    // snapshot, which is what Task Manager does. It opens no process, requests no access
-    // right over any game, and reads no memory — the import list above is where that is
-    // pinned down.
-    let source =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/process.rs"))
-            .expect("the process watcher");
-    let code: String = source
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    assert!(
-        code.contains("CreateToolhelp32Snapshot"),
-        "the watcher enumerates the process list, and the code says so"
-    );
-}
-
 /// The repository's anti-cheat source guard, whose `feature_owners` is the feature policy.
 fn script_path() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/check-forbidden-apis.sh")

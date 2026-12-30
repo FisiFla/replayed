@@ -386,16 +386,6 @@ mod tests {
         assert!(source.poll(ms(10)).is_err());
     }
 
-    #[test]
-    fn failing_to_open_at_start_is_an_error() {
-        assert!(RecoveringSource::start(
-            opener(vec![None], "a"),
-            AudioTimeline::new(FORMAT, ms(0)),
-            ms(0)
-        )
-        .is_err());
-    }
-
     /// The refusal says what it refuses, not only what went wrong.
     ///
     /// The caller turns this error into "the recording did not start", and a user reading

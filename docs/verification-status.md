@@ -427,10 +427,11 @@ WARN replayed_recorder: encode.fps = 120 is not achievable at 1280x720 on this m
 > tree right now**, and the gate below was reproduced by hand instead: the exact steps, run
 > locally in order, from the tree of that day (§11).
 
-CI (`.github/workflows/ci.yml`) runs five jobs on three runners: **`macos-latest`** (the
-tests, the Windows cross-check and the frontend), **`windows-latest`** (the whole Rust
-workspace test suite, the frontend build and the desktop shell's own tests) and
-**`ubuntu-latest`** (cargo-deny, the anti-cheat API guard, npm audit and gitleaks). The
+CI (`.github/workflows/ci.yml`) runs six jobs on three runners: **`macos-latest`** (the
+tests, the Windows cross-check and the macOS bundle), **`windows-latest`** (the whole Rust
+workspace test suite, the desktop shell's own tests and the NSIS installer) and
+**`ubuntu-latest`** (the frontend's typecheck, unit tests and Chromium checks; cargo-deny, the
+anti-cheat API guard, npm audit and gitleaks). The
 macOS job is the development host; the Windows job exists because the store, the recorder,
 the CLI and the desktop shell cannot be cross-checked for MSVC from macOS at all.
 

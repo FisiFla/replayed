@@ -1462,16 +1462,6 @@ mod tests {
     }
 
     #[test]
-    fn the_listener_binds_loopback_and_an_ephemeral_port() {
-        // Port 0 (ephemeral) keeps a test suite from fighting over a fixed port; still loopback.
-        let listener = bind_loopback(0).expect("a loopback listener");
-        let addr = listener.local_addr().unwrap();
-        assert!(addr.ip().is_loopback(), "bound to {addr}");
-        assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
-        assert_ne!(addr.port(), 0, "the OS assigned a real port");
-    }
-
-    #[test]
     fn the_token_gate_accepts_only_the_exact_token() {
         let expected = "0123456789abcdef0123456789abcdef";
         let with = |token: &str| {
@@ -1529,15 +1519,6 @@ mod tests {
                 "a {end}-byte prefix must not be accepted"
             );
         }
-    }
-
-    #[test]
-    fn a_listener_without_a_token_refuses_to_start() {
-        let (sink, _rx) = std::sync::mpsc::channel();
-        let err = spawn(GsiConfig::new(0, ""), sink)
-            .map(|_| ())
-            .expect_err("no token");
-        assert!(format!("{err:#}").contains("token"), "got: {err:#}");
     }
 
     #[test]

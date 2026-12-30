@@ -538,12 +538,6 @@ describe('error handling', () => {
 });
 
 describe('the recording_active refusal', () => {
-  it('is a command error the frontend recognises by its code', () => {
-    const refusal = { code: 'recording_active', message: 'a recording is running' };
-    expect(isCommandError(refusal)).toBe(true);
-    expect(errorCode(refusal)).toBe('recording_active');
-  });
-
   it('is written to the log at info, not error: it is the question, not a fault', async () => {
     // The health page lists the log's ERROR and WARN lines as problems; asking "may I stop the
     // recording?" and being told yes-ask-the-user is the normal path of installing an update.

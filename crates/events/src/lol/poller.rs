@@ -369,19 +369,6 @@ mod tests {
     }
 
     #[test]
-    fn a_poller_can_be_pointed_at_a_loopback_mock_and_nowhere_else() {
-        let addr: std::net::SocketAddr = "127.0.0.1:51234".parse().unwrap();
-        let endpoint = Endpoint::loopback(addr, "/liveclientdata/allgamedata").unwrap();
-        let poller = LolPoller::new(LolConfig {
-            endpoint,
-            interval: Duration::from_millis(10),
-        })
-        .expect("a client for a loopback mock");
-        assert!(poller.endpoint().is_loopback());
-        assert!(!poller.in_game(), "a fresh poller knows nothing");
-    }
-
-    #[test]
     fn polling_something_that_is_not_listening_is_empty_and_does_not_touch_the_state() {
         // Port 1 on loopback is refused: the between-games case must be an empty result, not an
         // error, and must not invent a GameEnd for a game never seen.

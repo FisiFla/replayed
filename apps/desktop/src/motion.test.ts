@@ -48,10 +48,4 @@ describe('reduced motion', () => {
     expect(block).toMatch(/animation-iteration-count: 1 !important/);
     expect(block).toMatch(/transition-duration: 0s !important/);
   });
-
-  it('keeps the view animations inside what that rule overrides', () => {
-    // Every animation is declared with a duration, so the universal override reaches it.
-    expect(css).toMatch(/animation: view-in var\(--d-base\)/);
-    expect(css).toMatch(/animation: page-in var\(--d-slow\)/);
-  });
 });

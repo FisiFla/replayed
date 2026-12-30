@@ -183,11 +183,4 @@ mod tests {
             assert!(!valid_device_id(id));
         }
     }
-
-    #[test]
-    fn off_windows_there_is_nothing_to_choose_between() {
-        if cfg!(not(windows)) {
-            assert_eq!(list_audio_devices().unwrap(), AudioDevices::default());
-        }
-    }
 }

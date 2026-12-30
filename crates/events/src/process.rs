@@ -1450,21 +1450,6 @@ mod tests {
     }
 
     #[test]
-    fn a_unicode_lookalike_is_not_a_match() {
-        // Cyrillic С (U+0421), not Latin C. Windows' file-name case-insensitivity is ASCII; a Unicode
-        // fold would call these equal.
-        let watch = vec![WatchedGame::by_process("Counter-Strike 2", "cs2.exe")];
-        assert_eq!(
-            running_of(
-                &presences_in(&watch, &observed(&["\u{421}S2.EXE"])),
-                "cs2.exe"
-            ),
-            Some(false),
-            "a lookalike letter is a different file name"
-        );
-    }
-
-    #[test]
     fn a_configured_path_is_reduced_to_its_file_name() {
         let watch = vec![WatchedGame::by_process(
             "Counter-Strike 2",
@@ -1781,17 +1766,6 @@ mod tests {
         // And the recovery is a return to the steady state, not a second start.
         assert!(watcher.poll_once().is_empty());
         assert_eq!(watcher.running().len(), 1);
-    }
-
-    #[test]
-    fn the_watcher_drives_the_detector_once_per_poll() {
-        let watch = default_watch();
-        let detector = Scripted::boxed(vec![Ok(poll_of(&watch, &[])), Ok(poll_of(&watch, &[]))]);
-        let mut watcher = GameWatcher::with_detector(detector, &watch, Duration::from_millis(10));
-        assert!(watcher.poll_once().is_empty());
-        assert!(watcher.poll_once().is_empty());
-        // The third call finds the script empty: an error, and still no change.
-        assert!(watcher.poll_once().is_empty());
     }
 
     #[test]

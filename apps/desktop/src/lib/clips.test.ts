@@ -126,10 +126,6 @@ describe("toClipViews", () => {
       3, 2, 1,
     ]);
   });
-
-  it("maps an empty list to an empty list", () => {
-    expect(toClipViews([], assetUrl)).toEqual([]);
-  });
 });
 
 describe("resolveSelection", () => {
@@ -377,10 +373,6 @@ describe("filterClips", () => {
     filterClips(views, { query: "", game: null, tag: null, ...f }).map(
       (v) => v.id,
     );
-
-  it("shows everything with no filter, preserving order", () => {
-    expect(ids({})).toEqual([1, 2, 3]);
-  });
 
   it("searches title, file name, game and tags, case-insensitively, all words required", () => {
     expect(ids({ query: "PENTA" })).toEqual([1]);

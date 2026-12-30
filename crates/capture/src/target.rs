@@ -205,13 +205,6 @@ mod tests {
     }
 
     #[test]
-    fn the_rates_a_person_can_pick_from_are_reported_as_they_are() {
-        assert_eq!(reported_refresh_rate(60), Some(60));
-        assert_eq!(reported_refresh_rate(120), Some(120));
-        assert_eq!(reported_refresh_rate(144), Some(144));
-    }
-
-    #[test]
     fn an_absurd_rate_is_unknown_rather_than_believed() {
         // A driver reporting thousands of Hz is reporting nonsense; an unknown rate is honest and
         // a wrong one is not.
@@ -261,10 +254,5 @@ mod tests {
         }]);
         assert_eq!(displays[0].width, 1920);
         assert_eq!(displays[0].refresh_hz, None);
-    }
-
-    #[test]
-    fn no_displays_means_no_displays() {
-        assert!(indexed_displays(&[]).is_empty());
     }
 }

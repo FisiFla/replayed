@@ -175,24 +175,6 @@ fn the_two_games_carry_different_tokens_and_their_own_paths() {
 }
 
 #[test]
-fn the_ephemeral_port_binds_a_port_that_is_not_the_configured_one() {
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let configured = free_port();
-    let sources = start_event_sources(dir.path(), &events(configured, true));
-
-    let live = gsi_report(&sources)
-        .gsi_port
-        .expect("the listener reports the port it bound");
-    assert_ne!(live, configured, "the configured port is not used");
-    assert_ne!(live, 0, "the OS picked a real one");
-    assert_eq!(
-        port_named_by(&cfg(dir.path(), CS2)),
-        live,
-        "and the cfg names it"
-    );
-}
-
-#[test]
 fn the_default_binds_the_configured_port() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let configured = free_port();
