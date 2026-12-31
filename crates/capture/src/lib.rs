@@ -114,6 +114,13 @@ pub(crate) fn clock_base() -> std::time::Instant {
     *BASE.get_or_init(std::time::Instant::now)
 }
 
+/// The current moment on the capture clock: the clock [`Frame::pts`] and [`AudioBuffer::pts`]
+/// are on, so a consumer can tell how long ago a frame was captured.
+#[cfg(windows)]
+pub fn clock_now() -> std::time::Duration {
+    clock_base().elapsed()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
     /// Windows Graphics Capture delivers BGRA8.

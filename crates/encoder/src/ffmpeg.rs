@@ -88,7 +88,10 @@
 //! after it ran behind. [`crate::timeline::AudioOrigin`] fixes the origin to the first frame's
 //! capture time: audio from before it is cut away, and audio that starts after it is preceded by
 //! silence for the gap. The audio is held until the first frame is *submitted* (not read, which
-//! would deadlock against issue #78) and the hold is bounded.
+//! would deadlock against issue #78) and the hold is bounded. On the hardware-encoder path the
+//! first frame is the one the encoder starts from once it has opened, not the one it opened on:
+//! the open takes hundreds of milliseconds, and frames that went stale during it are skipped
+//! (see `crate::mft::MftFeed::first_frame`).
 //!
 //! The nominal rate is declared with the rawvideo demuxer's own `-framerate`, never the CLI's
 //! input `-r`: `-r` makes ffmpeg re-stamp every frame onto a rigid 1/fps grid, throwing the
@@ -850,6 +853,25 @@ impl FfmpegEncoder {
         queued.map_err(|e| self.explain_dead_writer(e))
     }
 
+    /// On the hardware-encoder path, release the audio once the encoder has taken its first frame,
+    /// at that frame's capture time.
+    ///
+    /// Not at the first frame *submitted*: the encoder opens on that frame, the open takes hundreds
+    /// of milliseconds, and the frame it then starts from is a fresher one (see
+    /// [`crate::mft::MftFeed::first_frame`]). The video's timeline begins when that frame reaches
+    /// ffmpeg, so an audio origin at the first submitted frame put the sound late by the open's
+    /// length for the whole recording. Checked on every submit, so the release follows the
+    /// encoder's choice by at most one audio block; it never waits on ffmpeg (issue #78).
+    fn start_audio_at_first_encoded(&mut self) -> Result<()> {
+        #[cfg(windows)]
+        if !self.video_started {
+            if let Some(origin) = self.mft.as_ref().and_then(|mft| mft.first_frame()) {
+                return self.start_audio_at(origin);
+            }
+        }
+        Ok(())
+    }
+
     fn audio_inputs(&mut self) -> impl Iterator<Item = &mut AudioInput> {
         [
             &mut self.game_audio,
@@ -1237,7 +1259,7 @@ impl Encoder for FfmpegEncoder {
             if self.mft.is_none() {
                 bail!("this encoder does not accept GPU textures (or is already finished)");
             }
-            self.start_audio_at(frame.pts)?;
+            self.start_audio_at_first_encoded()?;
             self.encode_texture(texture, frame.pts)?;
             return Ok(());
         }
@@ -1270,12 +1292,14 @@ impl Encoder for FfmpegEncoder {
     /// Queue an audio block, or drop it if the queue is full; same reasoning as
     /// [`Encoder::submit_video`], counted in `Encoder::dropped_audio_blocks`.
     fn submit_audio(&mut self, audio: AudioBuffer) -> Result<()> {
+        self.start_audio_at_first_encoded()?;
         let input = require_game_audio(self.game_audio.as_mut())?;
         input.validate(&audio)?;
         input.submit(audio).map_err(|e| self.explain_dead_writer(e))
     }
 
     fn submit_mic_audio(&mut self, audio: AudioBuffer) -> Result<()> {
+        self.start_audio_at_first_encoded()?;
         let input = self
             .mic_audio
             .as_mut()
@@ -1285,6 +1309,7 @@ impl Encoder for FfmpegEncoder {
     }
 
     fn submit_app_audio(&mut self, audio: AudioBuffer) -> Result<()> {
+        self.start_audio_at_first_encoded()?;
         let input = self
             .app_audio
             .as_mut()

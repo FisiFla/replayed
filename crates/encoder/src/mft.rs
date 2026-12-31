@@ -2245,6 +2245,23 @@ const OPEN_RETRY_PAUSE: Duration = Duration::from_millis(500);
 /// of an encoder that is not answering) is fatal.
 const REFUSAL_LIMIT: u32 = 3;
 
+/// The oldest a frame may be when it becomes the stream's first frame.
+///
+/// The encoder opens on the first texture, and the open takes hundreds of milliseconds. The frames
+/// captured meanwhile are that much older than the moment they could be encoded, and ffmpeg's
+/// video timeline starts at the moment the first one reaches it, while the audio starts at that
+/// frame's capture time. Starting from a stale frame therefore made the sound late by the open's
+/// length for the whole recording (measured: 440 ms on an RTX 4080 at 4K). Older than this, the
+/// first frame is replaced by a fresher one (see [`fresh_first_frame`]). About one frame at 60 fps:
+/// whatever age is let through still delays the sound by that much.
+const FIRST_FRAME_MAX_AGE: Duration = Duration::from_millis(20);
+
+/// How long to wait for a fresh first frame after the open before restamping the newest one.
+///
+/// Capture delivers a frame only when the picture changes, so on a still display none may come.
+/// Then the newest frame is still what is on the screen, and it is stamped with the current time.
+const FIRST_FRAME_WAIT: Duration = Duration::from_millis(250);
+
 /// The hardware encoder on its own thread, fed through a queue that never blocks.
 ///
 /// `submit` is called from the capture pump, and the transform's synchronous calls take ~30 ms
@@ -2263,6 +2280,8 @@ pub struct MftFeed {
     /// exits, read by [`MftFeed::submit`] and [`MftFeed::failure`], so the death of the encoder is
     /// something the pump is told rather than something it infers from missing video.
     failure: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// The capture time of the first frame the encoder was given, once it has been.
+    first_frame: std::sync::Arc<std::sync::OnceLock<Duration>>,
 }
 
 impl MftFeed {
@@ -2276,11 +2295,13 @@ impl MftFeed {
         let stop = std::sync::Arc::clone(&stopping);
         let failure = std::sync::Arc::new(std::sync::Mutex::new(None));
         let failed = std::sync::Arc::clone(&failure);
+        let first_frame = std::sync::Arc::new(std::sync::OnceLock::new());
+        let first = std::sync::Arc::clone(&first_frame);
         let handle = std::thread::Builder::new()
             .name("replayed-mft".to_string())
             .spawn(move || {
                 let _scheduling = replayed_capture::platform::enter_capture_task();
-                encode_loop(rx, out, counter, params, stop, failed)
+                encode_loop(rx, out, counter, params, stop, failed, &first)
             })
             .expect("spawning the hardware encoder thread");
         Self {
@@ -2289,7 +2310,17 @@ impl MftFeed {
             dropped,
             stopping,
             failure,
+            first_frame,
         }
+    }
+
+    /// The capture time of the first frame the encoder was given, which is where the stream
+    /// starts; `None` until the encoder has opened and taken it.
+    ///
+    /// The audio starts here, not at the first frame submitted: frames submitted while the encoder
+    /// was opening may have been replaced (see [`FIRST_FRAME_MAX_AGE`]).
+    pub fn first_frame(&self) -> Option<Duration> {
+        self.first_frame.get().copied()
     }
 
     /// Hand a frame to the encoder. Never blocks and never queues deeper than [`QUEUE_DEPTH`]: a
@@ -2480,6 +2511,58 @@ fn open_and_start(
     Ok(Some(opened))
 }
 
+/// The frame a stream starts from, chosen by [`fresh_first_frame`].
+struct FirstFrame<T> {
+    frame: (T, Duration),
+    /// Frames queued while the encoder opened, passed over for a fresher one.
+    replaced: usize,
+    /// No fresh frame came, and the newest one was stamped with the current time.
+    restamped: bool,
+    /// How long before the choice the chosen frame was captured.
+    age: Duration,
+}
+
+/// Choose the stream's first frame once the encoder has opened on `opened_on`.
+///
+/// The frames queued during the open are stale by its length (see [`FIRST_FRAME_MAX_AGE`]), so
+/// the newest one is taken and, if that is still too old, the next frame captured, for up to
+/// [`FIRST_FRAME_WAIT`]. When none comes the picture has not changed since the newest frame, so
+/// it is still what is on the screen and is stamped `now()`.
+fn fresh_first_frame<T>(
+    rx: &std::sync::mpsc::Receiver<(T, Duration)>,
+    opened_on: (T, Duration),
+    now: impl Fn() -> Duration,
+) -> FirstFrame<T> {
+    let mut frame = opened_on;
+    let mut replaced = 0;
+    while let Ok(newer) = rx.try_recv() {
+        frame = newer;
+        replaced += 1;
+    }
+    let mut restamped = false;
+    if now().saturating_sub(frame.1) > FIRST_FRAME_MAX_AGE {
+        match rx.recv_timeout(FIRST_FRAME_WAIT) {
+            Ok(newer) => {
+                frame = newer;
+                replaced += 1;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                frame.1 = frame.1.max(now());
+                restamped = true;
+            }
+            // Shutting down: the frame in hand is as good as any.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+        }
+    }
+    let age = now().saturating_sub(frame.1);
+    FirstFrame {
+        frame,
+        replaced,
+        restamped,
+        age,
+    }
+}
+
 /// The encoder thread's body.
 ///
 /// It ends for one of four reasons, and only the second is silent: the queue closed (shutdown), the
@@ -2494,6 +2577,7 @@ fn encode_loop(
     params: MftEncoderParams,
     stopping: std::sync::Arc<std::sync::atomic::AtomicBool>,
     failure: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    first_frame: &std::sync::OnceLock<Duration>,
 ) {
     // Opened on the first texture, because the device and size come from it; opening here also keeps
     // the open off the capture path.
@@ -2505,6 +2589,8 @@ fn encode_loop(
     let mut unqueued: u64 = 0;
     let mut open_strikes = crate::Strikes::new(OPEN_ATTEMPTS);
     let mut frame_strikes = crate::Strikes::new(REFUSAL_LIMIT);
+    // Set when the first frame was restamped to the current time (see `fresh_first_frame`).
+    let mut restamp_floor: Option<Duration> = None;
     let mut fatal = false;
     let give_up = |reason: String| {
         tracing::error!("the hardware encoder is giving up: {reason}");
@@ -2601,6 +2687,31 @@ fn encode_loop(
             }
         }
         let mft = encoder.as_mut().expect("just opened");
+        if let Some(floor) = restamp_floor {
+            // Captured before the moment the first frame was restamped to: it is older than the
+            // picture the stream already starts with.
+            if captured_at <= floor {
+                continue;
+            }
+            restamp_floor = None;
+        }
+        let (texture, captured_at) = if first_frame.get().is_none() {
+            let started =
+                fresh_first_frame(&rx, (texture, captured_at), replayed_capture::clock_now);
+            let _ = first_frame.set(started.frame.1);
+            if started.restamped {
+                restamp_floor = Some(started.frame.1);
+            }
+            tracing::info!(
+                replaced = started.replaced,
+                restamped = started.restamped,
+                "the stream starts from a frame captured {:.0} ms before it was encoded",
+                started.age.as_secs_f64() * 1000.0
+            );
+            started.frame
+        } else {
+            (texture, captured_at)
+        };
         // The frame's own time is the encoder's timestamp for it: the stream the encoder sees is
         // the capture's own timeline, and the finished frame carries that time back to the pipe.
         // The keyframe cadence is a count, not a time: it is the segmenter's business, and it must
@@ -3521,6 +3632,58 @@ pub fn describe_adapters() -> Vec<String> {
 mod tests {
     use super::*;
 
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// Frames queued during the open are stale: the newest one is taken, not the one opened on.
+    #[test]
+    fn first_frame_skips_frames_queued_while_the_encoder_opened() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        for (i, at) in [1_017u64, 1_033, 1_350].into_iter().enumerate() {
+            tx.send((i + 1, ms(at))).unwrap();
+        }
+        let first = fresh_first_frame(&rx, (0usize, ms(1_000)), || ms(1_360));
+        assert_eq!(first.frame, (3, ms(1_350)));
+        assert_eq!(first.replaced, 3);
+        assert!(!first.restamped);
+        assert_eq!(first.age, ms(10));
+    }
+
+    /// Everything queued is too old: the next frame captured starts the stream.
+    #[test]
+    fn first_frame_waits_for_a_fresh_frame() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(ms(20));
+            tx.send((1usize, ms(1_370))).unwrap();
+        });
+        let first = fresh_first_frame(&rx, (0usize, ms(1_000)), || ms(1_380));
+        sender.join().unwrap();
+        assert_eq!(first.frame, (1, ms(1_370)));
+        assert!(!first.restamped);
+    }
+
+    /// A still display delivers nothing new: the picture is unchanged, so it is stamped now.
+    #[test]
+    fn first_frame_on_a_still_display_is_stamped_now() {
+        let (_tx, rx) = std::sync::mpsc::sync_channel::<(usize, Duration)>(8);
+        let first = fresh_first_frame(&rx, (0usize, ms(1_000)), || ms(1_400));
+        assert_eq!(first.frame, (0, ms(1_400)));
+        assert!(first.restamped);
+        assert_eq!(first.age, Duration::ZERO);
+    }
+
+    /// A frame that is already fresh is used as it is, without waiting.
+    #[test]
+    fn a_fresh_first_frame_is_kept() {
+        let (_tx, rx) = std::sync::mpsc::sync_channel::<(usize, Duration)>(8);
+        let first = fresh_first_frame(&rx, (0usize, ms(1_000)), || ms(1_020));
+        assert_eq!(first.frame, (0, ms(1_000)));
+        assert_eq!(first.replaced, 0);
+        assert!(!first.restamped);
+    }
+
     #[test]
     fn codec_properties_use_the_documented_encoder_types() {
         use windows::Win32::Foundation::VARIANT_TRUE;
@@ -3576,21 +3739,34 @@ mod tests {
         let (out, rx) = std::sync::mpsc::sync_channel(4);
         let mut feed = MftFeed::spawn(params, out);
         let idle = (|| -> Result<()> {
-            feed.submit(slots[0].clone(), Duration::ZERO)?;
-            // Submit the whole ring without waiting for the worker to take its first input.
-            feed.submit(slots[1].clone(), Duration::from_millis(33))?;
-            feed.submit(slots[2].clone(), Duration::from_millis(66))?;
+            feed.submit(slots[0].clone(), replayed_capture::clock_now())?;
             let header = rx
                 .recv_timeout(Duration::from_secs(5))
                 .context("sequence header")?;
             anyhow::ensure!(header.captured_at.is_none(), "expected a sequence header");
+            // Frames queued while the encoder opens are stale and skipped (see
+            // `fresh_first_frame`), so the rest of the ring follows its choice of a first frame.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let start = loop {
+                if let Some(start) = feed.first_frame() {
+                    break start;
+                }
+                anyhow::ensure!(Instant::now() < deadline, "no first frame was chosen");
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            let next = replayed_capture::clock_now().max(start) + Duration::from_millis(1);
+            feed.submit(slots[1].clone(), next)?;
+            feed.submit(slots[2].clone(), next + Duration::from_millis(16))?;
             let first = rx
                 .recv_timeout(MFT_TIMEOUT)
                 .context("first frame while capture is idle")?;
             anyhow::ensure!(
-                first.captured_at == Some(Duration::ZERO) && !first.bytes.is_empty(),
-                "missing first frame"
+                first.captured_at == Some(start) && !first.bytes.is_empty(),
+                "missing first frame: {:?} ({} bytes), expected {start:?}",
+                first.captured_at,
+                first.bytes.len()
             );
+
             let deadline = Instant::now() + MFT_TIMEOUT;
             while !slots.iter_mut().any(GpuTexture::is_exclusive) {
                 anyhow::ensure!(
