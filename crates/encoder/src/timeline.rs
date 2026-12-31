@@ -344,8 +344,9 @@ fn duration_to_frames(span: Duration, sample_rate: u32) -> usize {
 /// # The hold
 ///
 /// Until the origin is known the blocks are *held*, not written, because a block cannot be cut
-/// at a time that is not known yet. The hold ends when the first frame is *submitted*
-/// ([`AudioOrigin::open`]), never when ffmpeg reads it: ffmpeg reads the audio input's header
+/// at a time that is not known yet. The hold ends when the first frame is *submitted* (on the
+/// hardware-encoder path, taken by the opened encoder) ([`AudioOrigin::open`]), never when
+/// ffmpeg reads it: ffmpeg reads the audio input's header
 /// before it looks at the video (issue #78), so tying the release to ffmpeg's read would have
 /// each side waiting for the other. The hold is bounded by [`AUDIO_HOLD_LIMIT`].
 #[derive(Debug, Default)]

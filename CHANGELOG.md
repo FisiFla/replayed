@@ -8,6 +8,10 @@ what has and has not been *verified* on real hardware, read
 
 ## [Unreleased]
 
+- Fixed game audio trailing the picture by the hardware encoder's start-up time
+  (about 300–450 ms on an RTX 4080) for the whole recording. The stream now starts
+  from a frame captured after the encoder opened, and the audio starts at that frame.
+
 - Added a one-off screen recorder, game-only audio that stays silent without a
   matching process, opt-in mono microphone audio, a camera overlay, second-screen
   dashboards and separate clip and event notifications. Configure four global
